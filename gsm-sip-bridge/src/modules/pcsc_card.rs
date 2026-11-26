@@ -151,6 +151,11 @@ pub(crate) fn real_reader_candidates(readers: &[String]) -> Vec<&String> {
 }
 
 impl PcscTransport {
+    /// The USIM application's AID, as the probe in `connect` found it.
+    pub fn aid(&self) -> &[u8] {
+        &self.aid
+    }
+
     /// Connects to whichever non-vpcd PC/SC reader holds a card whose own
     /// EF_IMSI matches `target_imsi` — this line's configured IMSI
     /// (`imsi_override` is mandatory on every `pcsc_reader` line precisely so
@@ -303,6 +308,15 @@ impl ApduTransport for PcscTransport {
     ) -> BridgeResult<usim::AkaResult> {
         let aid = self.aid.clone();
         self.with_transaction(|t| usim::select_and_authenticate(t, &aid, rand, autn))
+    }
+
+    /// The reader is shared with charon's `eap-sim-pcsc` (and sibling lines),
+    /// so a SELECT-then-READ/UPDATE runs inside one card transaction.
+    fn atomically(
+        &mut self,
+        f: &mut dyn FnMut(&mut dyn ApduTransport) -> BridgeResult<()>,
+    ) -> BridgeResult<()> {
+        self.with_transaction(|tx| f(tx))
     }
 }
 

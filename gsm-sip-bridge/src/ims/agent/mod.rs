@@ -42,6 +42,8 @@ mod registration_refresh;
 mod registration_tests;
 mod reinvite;
 mod session_refresh;
+mod sms_counter;
+mod sms_outbound;
 mod veth;
 pub(crate) mod watchdog;
 
@@ -58,10 +60,10 @@ use crate::ims::observability;
 use crate::ims::sdp;
 use crate::ims::session::{
     attempt_renewal, evaluate_reg_notify, extract_caller, header_uri, log_superseded_notify,
-    map_registration_error, map_registration_status_code, next_backoff, register_checked, respond,
-    respond_notify, send_reg_subscribe, send_sms_delivery_report, start_inbound, to_unix,
-    unresolved_caller_diagnostic, DeregEvent, Deregistration, Inbound, RegisterFailure, SubState,
-    SubscribeRefresh, SubscribeRequest,
+    map_registration_error, map_registration_status_code, next_backoff, register_checked_with,
+    respond, respond_notify, send_reg_subscribe, send_sms_delivery_report, send_sms_submit,
+    start_inbound, to_unix, unresolved_caller_diagnostic, DeregEvent, Deregistration, Inbound,
+    RegisterFailure, SubState, SubscribeRefresh, SubscribeRequest,
 };
 use crate::ims::sip_client::{
     build_200_ok_message, build_415_unsupported_media, build_486_busy_here,
@@ -96,6 +98,7 @@ use pcscf_pool::{cause_of, FailureCause, PcscfPool, SelectReason};
 use ping::{cseq_method, parse_cseq_number, probe_gm_connection, PingState};
 use reg_subscription::{EndpointFailureCause, NotifyMatch, RegSubscription, SubAction, SubKind};
 use session_refresh::{RefreshVerdict, Refresher};
+use sms_outbound::{Outbox, SharedOutbox, SubmitAnswer};
 
 pub(crate) use call::AttachmentHook;
 pub use probe::{probe_inbound, InboundProbeReport};
@@ -430,6 +433,7 @@ fn run_inner(
         // Already this line's value: discovery applied any `[[vowifi.line]]`
         // override to the per-line config.
         reg_rejected_cooldown: Duration::from_secs(config.reg_rejected_cooldown_sec),
+        sms_rp_ack_timeout: Duration::from_secs(config.sms_rp_ack_timeout_sec),
         // The Wi-Fi path keeps its long-standing answer ordering (FR-020) and
         // has no attachment of its own to refresh.
         answer_preference: sdp::AnswerPreference::legacy(),
@@ -826,6 +830,10 @@ pub(crate) struct InboundParams<'a> {
     /// This line's resolved `reg_rejected_cooldown_sec` (specs/089) — each
     /// caller resolves its own section and per-line override.
     pub reg_rejected_cooldown: Duration,
+    /// See `config::VowifiConfig::sms_rp_ack_timeout_sec` /
+    /// `config::VolteConfig::sms_rp_ack_timeout_sec` — each caller supplies
+    /// its own section's value.
+    pub sms_rp_ack_timeout: Duration,
     pub answer_preference: sdp::AnswerPreference,
     /// Port the telephone-side half dials for its leg. The two halves must
     /// agree; see `inbound::handle_invite`.
@@ -905,6 +913,7 @@ pub(crate) fn serve_inbound(p: InboundParams) -> BridgeResult<()> {
         gm_options_keepalive,
         amr_mode_set,
         reg_rejected_cooldown,
+        sms_rp_ack_timeout,
         answer_preference,
         veth_sip_port,
         pre_renewal,
@@ -1011,7 +1020,10 @@ pub(crate) fn serve_inbound(p: InboundParams) -> BridgeResult<()> {
         match register_via_pool(
             &mut pcscf_pool,
             reg_cfg,
-            |cfg| register_checked(cfg, "IMS registration failed"),
+            // The line's first registration reads the SIM's SMS counter;
+            // no later one does (`sms_counter`). Not with SMS switched off
+            // (`[sms].enabled = false`): nothing will be sent to number.
+            |cfg| register_checked_with(cfg, "IMS registration failed", app_config.sms.enabled),
             |addr| crate::ims::route_to(addr, reg_cfg.pcscf_port).is_ok(),
             || {
                 pcscf_source
@@ -1071,12 +1083,36 @@ pub(crate) fn serve_inbound(p: InboundParams) -> BridgeResult<()> {
     obs.set_registration_expiry(SystemTime::now() + Duration::from_secs(granted_expires as u64));
 
     let (place_call_tx, place_call_rx) = mpsc::channel();
+    // SMS this line sends (TS 24.341 §5.3.1): accepted by the status
+    // listener, sent and confirmed by the dispatch loop. Seeded with the
+    // service centre now so the very first submission can be accepted.
+    let outbox: SharedOutbox = Arc::new(Mutex::new(Outbox::new(
+        sms_rp_ack_timeout,
+        app_config.sms.outbox_capacity,
+    )));
+    {
+        let mut outbox = outbox.lock().unwrap_or_else(|e| e.into_inner());
+        outbox.set_smsc(session.smsc());
+        let (last_used, writer) = sim_sms_counter(&session, reg_cfg, modem_lock.clone());
+        outbox.continue_sim_counter(last_used, writer);
+    }
     {
         let status_for_listener = status.clone();
+        let sms_intake = SmsIntake {
+            line: card_id.to_string(),
+            // `[sms].enabled = false` switches SMS off for the whole bridge,
+            // sending included, whoever asks the agent to send.
+            enabled: app_config.sms.enabled,
+            outbox: Arc::clone(&outbox),
+        };
         std::thread::spawn(move || {
-            if let Err(e) =
-                run_status_listener(local_ip, status_port, status_for_listener, place_call_tx)
-            {
+            if let Err(e) = run_status_listener(
+                local_ip,
+                status_port,
+                status_for_listener,
+                place_call_tx,
+                &sms_intake,
+            ) {
                 tracing::warn!(error = %e, "registration-status listener failed");
             }
         });
@@ -1099,6 +1135,7 @@ pub(crate) fn serve_inbound(p: InboundParams) -> BridgeResult<()> {
             modem_lock: modem_lock.as_ref(),
             dedupe: &dedupe,
             reassembly: &reassembly,
+            outbox: &outbox,
             sms_delivery_report,
             sms_report_pcscf_route,
             // Still read from `[vowifi]` on both paths deliberately, unlike
@@ -1136,6 +1173,113 @@ pub(crate) struct PendingPlaceCall {
     destination: String,
 }
 
+/// What the status listener needs to take `SendSms` requests.
+/// The SIM's SMS counter as this line's first registration read it, and the
+/// writer that saves every number the outbox gives out back to the SIM
+/// ([`sms_counter`]). No writer for a card without EF_SMSS, or when the
+/// counter was not read (SMS switched off: nothing is sent). A counter that
+/// could not be read leaves the numbering at random, but still gets a
+/// writer: the SIM then takes the line's numbers from the first one sent.
+///
+/// On a modem line each write takes `modem_lock` first, like every other user
+/// of the AT port in this agent (registration, the modem's SMS sweep), so it
+/// waits its turn instead of racing them for the port; a lock not granted in
+/// time counts as the card out of reach.
+fn sim_sms_counter(
+    session: &crate::ims::RegisteredSession,
+    reg_cfg: &ImsRegisterConfig,
+    modem_lock: Option<Arc<crate::modules::modem_lock::ModemLock>>,
+) -> (Option<u8>, Option<sms_counter::TpMrWriter>) {
+    let last_used = match session.sms_counter() {
+        crate::ims::SimSmsCounter::Last(last) => Some(last),
+        crate::ims::SimSmsCounter::Unreadable => None,
+        crate::ims::SimSmsCounter::Missing | crate::ims::SimSmsCounter::NotRead => {
+            return (None, None)
+        }
+    };
+    let cfg = reg_cfg.clone();
+    let aid = session.usim_aid().to_vec();
+    let writer = sms_counter::TpMrWriter::spawn(last_used, move |value| {
+        let _guard = match &modem_lock {
+            Some(lock) => match lock.lock() {
+                Some(guard) => Some(guard),
+                None => {
+                    return Err(sms_counter::WriteError::Unreachable(
+                        "another user of the modem held it beyond the timeout".into(),
+                    ))
+                }
+            },
+            None => None,
+        };
+        match crate::ims::write_sms_counter(&cfg, &aid, value) {
+            Ok(crate::modules::usim::CardWrite::Written) => Ok(()),
+            Ok(crate::modules::usim::CardWrite::Refused(sw)) => {
+                Err(sms_counter::WriteError::Refused(sw))
+            }
+            Err(e) => Err(sms_counter::WriteError::Unreachable(e.to_string())),
+        }
+    });
+    (last_used, Some(writer))
+}
+
+struct SmsIntake {
+    /// This agent's line (card id): the only one it sends from.
+    line: String,
+    /// `[sms].enabled`; when false every request is refused.
+    enabled: bool,
+    outbox: SharedOutbox,
+}
+
+/// What a submitter is told when SMS is switched off: worded for a person,
+/// like every `SmsSubmitRejected` reason.
+pub(crate) const SMS_DISABLED_REASON: &str =
+    "SMS is switched off on this bridge ([sms].enabled = false)";
+
+/// The answer to one `SendSms`. A request for another line is refused before
+/// anything else is looked at: this agent's registration is its own line's,
+/// so queueing it would send the text from the wrong number. With SMS
+/// switched off (`[sms].enabled = false`) every request is refused next.
+fn answer_send_sms(
+    card_id: &str,
+    sms_enabled: bool,
+    outbox: &SharedOutbox,
+    line_id: &str,
+    destination: &str,
+    text: &str,
+    now: Instant,
+) -> ControlMessage {
+    if line_id != card_id {
+        tracing::warn!(
+            requested = %line_id,
+            serves = %card_id,
+            "refused an SMS submission addressed to another line; the submitter reached the wrong agent"
+        );
+        return ControlMessage::SmsSubmitWrongLine {
+            serves: card_id.to_string(),
+        };
+    }
+    if !sms_enabled {
+        tracing::info!("refused an SMS submission: SMS is switched off ([sms].enabled = false)");
+        return ControlMessage::SmsSubmitRejected {
+            reason: SMS_DISABLED_REASON.to_string(),
+        };
+    }
+    match outbox
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .submit(destination, text, now)
+    {
+        Ok(accepted) => ControlMessage::SmsSubmitAccepted {
+            id: accepted.id,
+            parts: u32::try_from(accepted.parts).unwrap_or(u32::MAX),
+        },
+        Err(reason) => {
+            tracing::info!(reason = %reason, "refused an SMS submission");
+            ControlMessage::SmsSubmitRejected { reason }
+        }
+    }
+}
+
 /// Answers `vowifi-status`/`volte-status` queries (`ControlMessage::StatusQuery`
 /// → `RegistrationStatusReply`) on `status_port` for as long as the agent
 /// runs. A separate, always-listening connection from the main dispatch
@@ -1149,11 +1293,19 @@ pub(crate) struct PendingPlaceCall {
 /// `place_call_tx` rather than answered inline here. The dispatch loop does
 /// the actual work single-threadedly, since it is the sole owner of
 /// `session` — this thread's only job is accepting and routing.
+///
+/// `SendSms` (from any submitter; today the daemon, for its web UI) is
+/// answered here, at once, by [`answer_send_sms`]: the message is
+/// validated, encoded and queued in `outbox`, or refused with the reason —
+/// or refused outright when it names another line or SMS is switched off
+/// ([`SmsIntake`]). Sending and confirming it is the dispatch loop's work
+/// ([`drive_outbox`]), so the answer never waits on the network.
 fn run_status_listener(
     veth_local_ip: IpAddr,
     status_port: u16,
     status: Arc<Mutex<crate::ims::RegistrationStatus>>,
     place_call_tx: mpsc::Sender<PendingPlaceCall>,
+    sms: &SmsIntake,
 ) -> BridgeResult<()> {
     let listener = std::net::TcpListener::bind((veth_local_ip, status_port))
         .map_err(|e| BridgeError::Ims(format!("status listener bind failed: {e}")))?;
@@ -1183,6 +1335,24 @@ fn run_status_listener(
                     .is_err()
                 {
                     tracing::warn!("dispatch loop gone, dropping outbound call request");
+                }
+            }
+            Ok(ControlMessage::SendSms {
+                line_id,
+                destination,
+                text,
+            }) => {
+                let reply = answer_send_sms(
+                    &sms.line,
+                    sms.enabled,
+                    &sms.outbox,
+                    &line_id,
+                    &destination,
+                    &text,
+                    Instant::now(),
+                );
+                if let Err(e) = write_msg(&mut stream, &reply) {
+                    tracing::warn!(error = %e, "could not answer an SMS submission");
                 }
             }
             Ok(ControlMessage::StatusQuery) => {
@@ -1413,18 +1583,26 @@ fn handle_message(
     // whichever acknowledgement point this message reaches.
     //
     // An RP-ACK or RP-ERROR is not a decode failure and not a message either
-    // — see `sms_pdu::DecodedRp`'s docs. There is nothing to relay or record
-    // for either: this bridge never submits an RP-DATA over IMS itself, so a
-    // well-behaved peer never sends them, and treating one as a message would
-    // put a "message" nobody sent in front of the operator (specs/041's
-    // sibling review, SMS-01). Acknowledge the SIP transaction and stop.
+    // — see `sms_pdu::DecodedRp`'s docs. It is the service centre's verdict
+    // on an SMS this line submitted (TS 24.341 §5.3.1.3), so it goes to the
+    // outbox, which matches it by RP-MR. There is nothing to relay or record:
+    // treating one as a message would put a "message" nobody sent in front of
+    // the operator (specs/041's sibling review, SMS-01). The SIP transaction
+    // is answered `200 OK` either way — one that matches nothing of ours (a
+    // late answer to an attempt already retried) was still received.
     let decoded = match decode_pdu_body(req) {
         Some(crate::ims::sms_pdu::DecodedRp::Message(sms)) => Some(sms),
         Some(crate::ims::sms_pdu::DecodedRp::Ack { rp_mr }) => {
+            let ours = p
+                .outbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .on_rp_answer(SubmitAnswer::Ack { rp_mr }, Instant::now());
             tracing::info!(
                 sender = %sender,
                 rp_mr,
-                "received an RP-ACK on the SMS transport; not a deliverable message"
+                ours,
+                "received an RP-ACK for a submitted SMS"
             );
             respond(
                 sink,
@@ -1433,12 +1611,30 @@ fn handle_message(
             );
             return;
         }
-        Some(crate::ims::sms_pdu::DecodedRp::Error { rp_mr, cause }) => {
+        Some(crate::ims::sms_pdu::DecodedRp::Error {
+            rp_mr,
+            cause,
+            tp_fcs,
+        }) => {
+            let ours = p
+                .outbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .on_rp_answer(
+                    SubmitAnswer::Error {
+                        rp_mr,
+                        cause,
+                        tp_fcs,
+                    },
+                    Instant::now(),
+                );
             tracing::warn!(
                 sender = %sender,
                 rp_mr,
                 cause = ?cause,
-                "received an RP-ERROR on the SMS transport; not a deliverable message"
+                tp_fcs = ?tp_fcs,
+                ours,
+                "received an RP-ERROR for a submitted SMS"
             );
             respond(
                 sink,
@@ -1942,6 +2138,24 @@ fn inbound_call_id(req: &SipRequest) -> Option<&str> {
     id
 }
 
+/// One dispatch pass of the SMS outbox ([`sms_outbound`]): keeps its service
+/// centre in step with the registration (re-read from the SIM by every full
+/// registration), then lets it time out, retry and send. Each submission is
+/// built from `session` as it is now (`send_sms_submit`), so a part resent
+/// after a renewal carries the new association's `Via` and `Security-Verify`.
+fn drive_outbox(session: &mut crate::ims::RegisteredSession, p: &DispatchParams) {
+    let mut outbox = p.outbox.lock().unwrap_or_else(|e| e.into_inner());
+    outbox.set_smsc(session.smsc());
+    if outbox.is_empty() {
+        return;
+    }
+    let access_network_info = p.reg_cfg.access_network_info.as_str();
+    let pcscf_route = p.sms_report_pcscf_route;
+    outbox.service(Instant::now(), &mut |smsc, rp_data| {
+        send_sms_submit(session, smsc, rp_data, access_network_info, pcscf_route)
+    });
+}
+
 /// How many unanswered delivery reports are remembered; the oldest is
 /// forgotten beyond this.
 const REPORTS_IN_FLIGHT_CAP: usize = 32;
@@ -2030,6 +2244,11 @@ struct DispatchParams<'a> {
     /// specs/047-offerless-invite-sms-reassembly (SMS-05) — see
     /// `InboundParams::reassembly`.
     reassembly: &'a Arc<Mutex<crate::volte::sms::Reassembly>>,
+    /// The SMS this line is submitting ([`sms_outbound`]): driven every pass
+    /// by [`drive_outbox`], answered by the SIP responses
+    /// (`handle_carrier_response`) and the RP-ACK/RP-ERROR requests
+    /// ([`handle_message`]) the network sends back.
+    outbox: &'a SharedOutbox,
     /// See `config::VowifiConfig::sms_delivery_report`; consumed by
     /// [`acknowledge`].
     sms_delivery_report: bool,
@@ -2834,6 +3053,13 @@ fn dispatch_loop(
         // Every pass, not only idle ones: continuous call traffic must not
         // starve a refresh's retransmission or its Timer F.
         st.begin_pass(session, &p.refresh_ctx(), &mut *inbound)?;
+        // Outgoing SMS, on the same terms as the refresh: not while messages
+        // taken off the queue after a blocking handler are still unhandled,
+        // so an RP-ACK that arrived in time is not overtaken by a timeout
+        // that passed while the loop was parked.
+        if st.held.is_empty() {
+            drive_outbox(session, p);
+        }
 
         // Poll fast enough to notice a PBX-side hangup promptly while a call is
         // up — or a caller hangup / veth leg while an origination is in flight
@@ -4209,6 +4435,22 @@ impl LoopState {
                 return;
             }
         }
+        // The network's answer to an SMS this line submitted. Likewise before
+        // the keepalive: matched by `Call-ID`, which is fresh per submission.
+        if let Some(call_id) = resp.header("Call-ID").filter(|_| {
+            resp.header("CSeq")
+                .and_then(cseq_method)
+                .is_some_and(|m| m.eq_ignore_ascii_case("MESSAGE"))
+        }) {
+            let ours = p
+                .outbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .on_sip_response(call_id, resp.status, &resp.reason, Instant::now());
+            if ours {
+                return;
+            }
+        }
         // Is this a response to an outbound INVITE we are placing (specs/029)?
         // These arrive here, on `inbound.rx`, instead of being read from the
         // carrier socket directly inside a blocking helper — matched by
@@ -4521,6 +4763,14 @@ impl LoopState {
                 // A renewal negotiates a fresh Gm SA on fresh ports, so the old
                 // listeners are now bound to dead ones.
                 *inbound = start_inbound(session)?;
+                // Nor can the SIP answer to an SMS part's MESSAGE still
+                // unanswered: send those parts again on the new binding. Parts
+                // the network already accepted keep waiting — their RP-ACK is
+                // routed to the new binding (`sms_outbound` module docs).
+                p.outbox
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .on_registration_replaced(Instant::now());
                 // Re-read the granted lifetime on every renewal: a registrar is free to
                 // grant a different one each time, and carrying the first
                 // response's value forever would eventually mis-time renewal.

@@ -1825,6 +1825,9 @@ mod tests {
             imei: "000000000000000".to_string(),
             registration_cseq: 2,
             registration_auth: None,
+            smsc: None,
+            usim_aid: Vec::new(),
+            sms_counter: crate::ims::SimSmsCounter::NotRead,
         }
     }
 

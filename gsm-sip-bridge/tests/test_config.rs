@@ -1050,6 +1050,26 @@ fn test_sms_retry_out_of_range_is_rejected() {
     }
 }
 
+/// `[sms].outbox_capacity`: how many SMS each line's IMS agent holds at once.
+#[test]
+fn test_sms_outbox_capacity_defaults_to_32_and_is_range_checked() {
+    let f = write_config(&sms_config_with(""));
+    let cfg = load_config(f.path()).expect("config must load");
+    assert_eq!(cfg.sms.outbox_capacity, 32);
+
+    for value in [1, 1024] {
+        let f = write_config(&sms_config_with(&format!("outbox_capacity = {value}")));
+        let cfg = load_config(f.path()).expect("in range");
+        assert_eq!(cfg.sms.outbox_capacity, value);
+    }
+    for value in [0, 1025] {
+        let f = write_config(&sms_config_with(&format!("outbox_capacity = {value}")));
+        let err = load_config(f.path()).expect_err("out of range").to_string();
+        assert!(err.contains("sms.outbox_capacity"), "{value}: {err}");
+        assert!(err.contains("1..=1024"), "{value}: {err}");
+    }
+}
+
 #[test]
 fn test_sms_unknown_key_still_rejected() {
     let f = write_config(&sms_config_with("retry_forever = true"));

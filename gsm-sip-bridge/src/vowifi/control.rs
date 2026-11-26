@@ -260,6 +260,31 @@ pub enum ControlMessage {
     /// `specs/025-outbound-calling/contracts/sip-dialout.md`) and does not
     /// attempt to bridge.
     CallFailed { call_id: String, reason: String },
+    /// Any submitter (today the daemon, for its web UI) → Agent A, on Agent
+    /// A's status port: send an SMS over IMS (TS 24.341 §5.3.1) from line
+    /// `line_id` — the card id the line is known by (`discover`'s resolution,
+    /// the VoLTE manifest). The agent sends only from its own line: a request
+    /// naming another is answered `SmsSubmitWrongLine` and not queued, so a
+    /// submitter that reached the wrong agent can never send from the wrong
+    /// number. Otherwise answered at once with `SmsSubmitAccepted` or
+    /// `SmsSubmitRejected`; delivery itself carries on in the agent
+    /// (`ims::agent::sms_outbound`), part by part, until the network has
+    /// confirmed every part.
+    SendSms {
+        line_id: String,
+        destination: String,
+        text: String,
+    },
+    /// Agent A → requester: the message is queued. `id` names it in the
+    /// agent's log; `parts` is how many SMS it was split into.
+    SmsSubmitAccepted { id: u64, parts: u32 },
+    /// Agent A → requester: the message was not queued, and why — a bad
+    /// number or text, a line that cannot send, or a full queue.
+    SmsSubmitRejected { reason: String },
+    /// Agent A → requester: `SendSms` named a line this agent does not
+    /// serve; nothing was queued. `serves` is the agent's own line. A
+    /// routing fault on the requester's side, not a verdict on the message.
+    SmsSubmitWrongLine { serves: String },
 }
 
 impl ControlMessage {
@@ -285,7 +310,11 @@ impl ControlMessage {
             ControlMessage::StatusQuery
             | ControlMessage::RegistrationStatusReply { .. }
             | ControlMessage::CallHistoryReply { .. }
-            | ControlMessage::SmsReceived { .. } => None,
+            | ControlMessage::SmsReceived { .. }
+            | ControlMessage::SendSms { .. }
+            | ControlMessage::SmsSubmitAccepted { .. }
+            | ControlMessage::SmsSubmitRejected { .. }
+            | ControlMessage::SmsSubmitWrongLine { .. } => None,
         }
     }
 }
@@ -394,6 +423,27 @@ mod tests {
         write_msg(&mut buf, msg).unwrap();
         let mut cursor = Cursor::new(buf);
         read_msg(&mut cursor).unwrap()
+    }
+
+    #[test]
+    fn sms_submission_messages_roundtrip() {
+        for msg in [
+            ControlMessage::SendSms {
+                line_id: "card-1".to_string(),
+                destination: "+919000000001".to_string(),
+                text: "Привет".to_string(),
+            },
+            ControlMessage::SmsSubmitAccepted { id: 7, parts: 2 },
+            ControlMessage::SmsSubmitRejected {
+                reason: "no service centre".to_string(),
+            },
+            ControlMessage::SmsSubmitWrongLine {
+                serves: "card-2".to_string(),
+            },
+        ] {
+            assert_eq!(roundtrip(&msg), msg);
+            assert_eq!(msg.call_id(), None);
+        }
     }
 
     #[test]

@@ -257,6 +257,8 @@ pub(crate) fn run(
             line.reg_rejected_cooldown_sec
                 .unwrap_or(app_config.volte.reg_rejected_cooldown_sec),
         ),
+        // `[volte]`, itself inheriting `[vowifi]` when unset.
+        sms_rp_ack_timeout: std::time::Duration::from_secs(app_config.volte.sms_rp_ack_timeout_sec),
         answer_preference: sdp::AnswerPreference::cellular(),
         // Must equal the telephony line's `sip_leg_port`. They come from this
         // line's single derivation so they cannot drift apart.

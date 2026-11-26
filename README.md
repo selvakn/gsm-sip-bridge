@@ -53,8 +53,8 @@ the one-time modem setup.
 - **HD voice over VoWiFi.** Wideband audio (AMR-WB in, G.722 out) stays
   wideband end to end.
 - **SMS** on every path, stored locally and optionally posted to Discord.
-- **A read-only web UI** for line health, call history and messages. It also
-  shows one-time codes with a copy button.
+- **A web UI** for line health, call history and messages. It also shows
+  one-time codes with a copy button, and sends SMS from VoWiFi and VoLTE lines.
 - **Alerts** to Discord when a line drops or recovers, plus Prometheus
   metrics and a Grafana dashboard.
 - **Recovers by itself** from USB disconnects, lost registrations and stuck

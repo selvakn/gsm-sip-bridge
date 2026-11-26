@@ -21,6 +21,7 @@ struct SmsHarness {
     status: Arc<Mutex<crate::ims::RegistrationStatus>>,
     dedupe: Arc<Mutex<Dedupe>>,
     reassembly: Arc<Mutex<Reassembly>>,
+    outbox: SharedOutbox,
     obs: observability::AgentObservability,
     progress: Arc<watchdog::Progress>,
 }
@@ -54,6 +55,10 @@ impl SmsHarness {
             status: Arc::new(Mutex::new(crate::ims::RegistrationStatus::default())),
             dedupe: Arc::new(Mutex::new(Dedupe::default())),
             reassembly: Arc::new(Mutex::new(Reassembly::default())),
+            outbox: Arc::new(Mutex::new(Outbox::new(
+                Duration::from_secs(crate::config::DEFAULT_SMS_RP_ACK_TIMEOUT_SEC),
+                crate::config::DEFAULT_SMS_OUTBOX_CAPACITY,
+            ))),
             obs,
             progress: Arc::new(watchdog::Progress::new("sms-test")),
         }
@@ -83,6 +88,7 @@ impl SmsHarness {
             modem_lock: None,
             dedupe: &self.dedupe,
             reassembly: &self.reassembly,
+            outbox: &self.outbox,
             sms_delivery_report: true,
             sms_report_pcscf_route: true,
             originating_headers: Default::default(),
@@ -570,4 +576,183 @@ fn sms_handler_expiry_flush_retries_and_confirms_the_original_timestamped_keys()
     h.expect_no_ack();
     h.flush_reassembly(control_addr);
     assert_no_control_message(&listener);
+}
+
+/// The network's RP-ACK (TS 24.341 §5.3.1.3) for the submission whose RP-MR
+/// is `rp_mr`: a `MESSAGE` of its own from the service centre.
+fn rp_answer_request(rp: &[u8]) -> SipRequest {
+    let mut raw = format!(
+        "MESSAGE sip:subscriber@example.test SIP/2.0\r\n\
+         Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKrpack\r\n\
+         From: <sip:smsc@example.test>;tag=smsc\r\n\
+         To: <sip:subscriber@example.test>\r\n\
+         Call-ID: rp-answer@example.test\r\n\
+         CSeq: 1 MESSAGE\r\n\
+         Content-Type: application/vnd.3gpp.sms\r\n\
+         Content-Length: {}\r\n\r\n",
+        rp.len()
+    )
+    .into_bytes();
+    raw.extend_from_slice(rp);
+    SipRequest::try_parse(&raw).unwrap().unwrap().0
+}
+
+/// End to end through the production handlers: a queued SMS goes out as a
+/// `MESSAGE` to the service centre carrying an RP-DATA, the `202` keeps it
+/// held, and only the RP-ACK the service centre sends back removes it.
+#[test]
+fn a_submitted_sms_is_sent_to_the_smsc_and_released_only_by_its_rp_ack() {
+    let mut h = SmsHarness::new();
+    let smsc = h
+        .session
+        .smsc()
+        .cloned()
+        .expect("the test session has an SMSC");
+    h.outbox.lock().unwrap().set_smsc(Some(&smsc));
+    h.outbox
+        .lock()
+        .unwrap()
+        .submit("+919000000001", "Hello", Instant::now())
+        .unwrap();
+    let control_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    h.with_dispatch_params(control_addr, |session, params, _, _| {
+        drive_outbox(session, params);
+    });
+
+    let mut buf = [0u8; 4096];
+    let n = h
+        .peer
+        .recv(&mut buf)
+        .expect("expected the SMS-SUBMIT MESSAGE");
+    let (submit, _) = SipRequest::try_parse(&buf[..n]).unwrap().unwrap();
+    assert_eq!(submit.method, "MESSAGE");
+    assert_eq!(submit.header("To"), Some("<tel:+919000000009>"));
+    assert_eq!(submit.header("Request-Disposition"), Some("no-fork"));
+    assert_eq!(submit.header("P-Access-Network-Info"), Some("3GPP-WLAN"));
+    assert_eq!(
+        submit.header("Content-Type"),
+        Some("application/vnd.3gpp.sms")
+    );
+    let rp = &submit.body_bytes;
+    assert_eq!(rp[0], 0x00, "RP-DATA, MS to network");
+    let rp_mr = rp[1];
+
+    // The SIP answer alone does not confirm the message.
+    let call_id = submit.header("Call-ID").unwrap().to_string();
+    assert!(h
+        .outbox
+        .lock()
+        .unwrap()
+        .on_sip_response(&call_id, 202, "Accepted", Instant::now()));
+    assert_eq!(h.outbox.lock().unwrap().len(), 1);
+
+    // The service centre's RP-ACK does, and is answered 200 OK.
+    let ack = rp_answer_request(&[0x03, rp_mr]);
+    h.receive(control_addr, &ack);
+    let n = h
+        .peer
+        .recv(&mut buf)
+        .expect("expected 200 OK to the RP-ACK");
+    let Some(SipMessage::Response(response)) =
+        crate::ims::sip_client::parse_datagram(std::str::from_utf8(&buf[..n]).unwrap()).unwrap()
+    else {
+        panic!("expected a SIP response");
+    };
+    assert_eq!(response.status, 200);
+    assert_eq!(h.outbox.lock().unwrap().len(), 0);
+    // An RP-ACK is never relayed, and owes no delivery report of its own.
+    h.expect_no_ack();
+}
+
+/// The agent sends only from its own line: a `SendSms` naming another line
+/// (a submitter that reached the wrong agent) is refused and queues nothing.
+#[test]
+fn an_sms_submission_for_another_line_is_refused_and_not_queued() {
+    let h = SmsHarness::new();
+    let smsc = h
+        .session
+        .smsc()
+        .cloned()
+        .expect("the test session has an SMSC");
+    h.outbox.lock().unwrap().set_smsc(Some(&smsc));
+
+    let reply = answer_send_sms(
+        "card-1",
+        true,
+        &h.outbox,
+        "card-2",
+        "+919000000001",
+        "Hello",
+        Instant::now(),
+    );
+    assert_eq!(
+        reply,
+        ControlMessage::SmsSubmitWrongLine {
+            serves: "card-1".into()
+        }
+    );
+    assert!(h.outbox.lock().unwrap().is_empty());
+
+    let reply = answer_send_sms(
+        "card-1",
+        true,
+        &h.outbox,
+        "card-1",
+        "+919000000001",
+        "Hello",
+        Instant::now(),
+    );
+    assert_eq!(reply, ControlMessage::SmsSubmitAccepted { id: 1, parts: 1 });
+    assert_eq!(h.outbox.lock().unwrap().len(), 1);
+}
+
+/// `[sms].enabled = false` switches sending off at the agent itself, so no
+/// submitter can send around it: the request is refused and nothing is
+/// queued.
+#[test]
+fn an_sms_submission_is_refused_and_not_queued_when_sms_is_switched_off() {
+    let h = SmsHarness::new();
+    let smsc = h
+        .session
+        .smsc()
+        .cloned()
+        .expect("the test session has an SMSC");
+    h.outbox.lock().unwrap().set_smsc(Some(&smsc));
+
+    let reply = answer_send_sms(
+        "card-1",
+        false,
+        &h.outbox,
+        "card-1",
+        "+919000000001",
+        "Hello",
+        Instant::now(),
+    );
+    assert_eq!(
+        reply,
+        ControlMessage::SmsSubmitRejected {
+            reason: SMS_DISABLED_REASON.into()
+        }
+    );
+    assert!(h.outbox.lock().unwrap().is_empty());
+}
+
+/// The line continues the SIM's counter when its first registration read
+/// one, and saves its numbers back unless the card has no EF_SMSS.
+#[test]
+fn the_sims_sms_counter_is_continued_and_saved_only_when_the_card_has_one() {
+    use crate::ims::SimSmsCounter;
+    let cfg = crate::ims::test_register_config();
+    let addr: SocketAddr = "127.0.0.1:5060".parse().unwrap();
+    let mut session = crate::ims::test_session_with_sa(None, addr, None);
+    for (counter, last_used, writes) in [
+        (SimSmsCounter::Last(0x6D), Some(0x6D), true),
+        (SimSmsCounter::Unreadable, None, true),
+        (SimSmsCounter::Missing, None, false),
+        (SimSmsCounter::NotRead, None, false),
+    ] {
+        session.sms_counter = counter;
+        let (got, writer) = sim_sms_counter(&session, &cfg, None);
+        assert_eq!((got, writer.is_some()), (last_used, writes), "{counter:?}");
+    }
 }

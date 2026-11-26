@@ -149,6 +149,7 @@ section! {
         pub retry_enabled: bool,
         pub retry_interval_sec: u64,
         pub retry_max_age_sec: u64,
+        pub outbox_capacity: usize,
     }
 }
 
@@ -161,6 +162,7 @@ impl Default for RawSms {
             retry_enabled: true,
             retry_interval_sec: 3600,
             retry_max_age_sec: 604_800,
+            outbox_capacity: super::DEFAULT_SMS_OUTBOX_CAPACITY,
         }
     }
 }
@@ -495,6 +497,9 @@ section! {
         /// How long a reg-event `rejected` holds registration off. See
         /// `VowifiConfig::reg_rejected_cooldown_sec`.
         pub reg_rejected_cooldown_sec: u64,
+        /// How long a sent SMS part waits for its RP-ACK. See
+        /// `VowifiConfig::sms_rp_ack_timeout_sec`.
+        pub sms_rp_ack_timeout_sec: u64,
         pub tunnel_engine: String,
         /// `"dual"` (default), `"ipv4"` or `"ipv6"`. See
         /// `VowifiConfig::tunnel_address_family`.
@@ -545,6 +550,7 @@ impl Default for RawVowifi {
             dpd_delay_sec: crate::config::DEFAULT_DPD_DELAY_SEC,
             underlay_guard: true,
             reg_rejected_cooldown_sec: crate::config::DEFAULT_REG_REJECTED_COOLDOWN_SEC,
+            sms_rp_ack_timeout_sec: crate::config::DEFAULT_SMS_RP_ACK_TIMEOUT_SEC,
             tunnel_engine: "strongswan".to_string(),
             tunnel_address_family: "dual".to_string(),
             vpcd_host: "127.0.0.1".to_string(),
@@ -608,6 +614,9 @@ section! {
         /// Same meaning as `RawVowifi::reg_rejected_cooldown_sec`. `None`
         /// inherits `[vowifi]`'s value, like `sms_delivery_report` above.
         pub reg_rejected_cooldown_sec: Option<u64>,
+        /// Same meaning as `RawVowifi::sms_rp_ack_timeout_sec`. `None`
+        /// inherits `[vowifi]`'s value, like `sms_delivery_report` above.
+        pub sms_rp_ack_timeout_sec: Option<u64>,
         /// `[[volte.line]]` — see [`RawVowifi::line`] on the naming.
         pub line: Vec<RawVolteLine>,
     }
@@ -631,6 +640,7 @@ impl Default for RawVolte {
             sms_report_pcscf_route: None,
             respect_caller_privacy: None,
             reg_rejected_cooldown_sec: None,
+            sms_rp_ack_timeout_sec: None,
             line: Vec::new(),
         }
     }

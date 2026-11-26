@@ -51,6 +51,7 @@ impl Rig {
             retry_enabled: enabled,
             retry_interval_sec: 3600,
             retry_max_age_sec: max_age,
+            outbox_capacity: gsm_sip_bridge::config::DEFAULT_SMS_OUTBOX_CAPACITY,
         };
         let client = DiscordClient::new(Secret::new(self.server.uri()), "test".into()).unwrap();
         SmsForwarder::new(client, &cfg, HashMap::new())

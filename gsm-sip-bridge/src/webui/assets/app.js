@@ -323,7 +323,115 @@
     return isNaN(ago) ? "—" : fmtDuration(ago) + " ago";
   }
 
-  function lineCard(line, revealed, rerender) {
+  // ------------------------------------------------------- send SMS --
+
+  // Client-side estimate only, for the counter under the box: the agent
+  // makes the real split (ims::sms_submit) and its answer says how many parts
+  // it sent. Same rules: GSM 7-bit when every character has a GSM7 form
+  // (extension characters take two septets), UCS-2 otherwise.
+  var GSM7_BASIC = "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?" +
+    "¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà";
+  var GSM7_EXTENSION = "^{}\\[~]|€";
+
+  function smsEstimate(text) {
+    var septets = 0;
+    for (var i = 0; i < text.length; i++) {
+      var c = text.charAt(i);
+      if (GSM7_BASIC.indexOf(c) >= 0) {
+        septets += 1;
+      } else if (GSM7_EXTENSION.indexOf(c) >= 0) {
+        septets += 2;
+      } else {
+        septets = -1;
+        break;
+      }
+    }
+    if (septets >= 0) {
+      return { coding: "GSM 7-bit", size: septets, parts: septets <= 160 ? 1 : Math.ceil(septets / 153) };
+    }
+    var units = text.length; // UTF-16 code units, as UCS-2 sends them
+    return { coding: "UCS-2", size: units, parts: units <= 70 ? 1 : Math.ceil(units / 67) };
+  }
+
+  function postJson(path, body) {
+    return fetch(path, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify(body)
+    }).then(function (response) {
+      if (response.status === 401) {
+        window.location.assign("/login");
+        throw new ApiError(401, null);
+      }
+      return response.json().catch(function () { return null; }).then(function (data) {
+        return { status: response.status, body: data };
+      });
+    });
+  }
+
+  // One form per line, kept across the overview's periodic redraws so a
+  // half-typed message and the last result survive them.
+  function smsForm(line, forms) {
+    if (forms[line.id]) return forms[line.id];
+    var to = el("input", { type: "tel", name: "to", placeholder: "Number, e.g. +919000000000",
+      autocomplete: "off", required: true, "aria-label": "Recipient number" });
+    var text = el("textarea", { name: "text", rows: "2", placeholder: "Message", required: true,
+      "aria-label": "Message text" });
+    var counter = el("span", { class: "muted small" });
+    var button = el("button", { class: "btn primary small", type: "submit", text: "Send SMS" });
+    var status = el("p", { class: "form-status small", role: "status" });
+
+    function updateCounter() {
+      if (!text.value) {
+        counter.textContent = "";
+        return;
+      }
+      var e = smsEstimate(text.value);
+      counter.textContent = e.size + (e.coding === "UCS-2" ? " chars" : " septets") + " · " + e.coding +
+        " · " + e.parts + " SMS";
+    }
+    text.addEventListener("input", updateCounter);
+
+    var form = el("form", { class: "send-sms" },
+      el("div", { class: "k small", text: "Send SMS" }),
+      to, text,
+      el("div", { class: "send-row" }, counter, button),
+      status);
+
+    form.addEventListener("submit", function (event) {
+      event.preventDefault();
+      if (!to.value.trim() || !text.value) return;
+      button.disabled = true;
+      status.className = "form-status small";
+      status.textContent = "Sending…";
+      postJson("/api/lines/" + encodeURIComponent(line.id) + "/sms", { to: to.value.trim(), text: text.value })
+        .then(function (r) {
+          if (r.status === 202) {
+            var parts = r.body && r.body.parts;
+            status.className = "form-status small ok";
+            status.textContent = "Queued as " + parts + " SMS" + (parts === 1 ? "" : " parts") +
+              ". The line keeps resending until the network confirms every part.";
+            text.value = "";
+            updateCounter();
+          } else {
+            status.className = "form-status small bad";
+            status.textContent = (r.body && r.body.detail) || ("Not sent (" + r.status + ").");
+          }
+        })
+        .catch(function (err) {
+          if (err instanceof ApiError) return;
+          status.className = "form-status small bad";
+          status.textContent = "Could not reach the server.";
+        })
+        .then(function () { button.disabled = false; });
+    });
+
+    forms[line.id] = form;
+    return form;
+  }
+
+  function lineCard(line, revealed, rerender, forms, smsEnabled) {
     var number = line.msisdn;
     var shown = revealed[line.id] ? number : maskNumber(number);
     var numberEl = el("span", null, shown || "—");
@@ -378,6 +486,11 @@
       body.push(el("div", { class: "row small muted" }, el("span", { class: "k", text: "Last report" }),
         el("span", { text: fmtDuration(line.last_report_age_seconds) + " ago" })));
     }
+    // SMS can be sent over IMS only, so only VoWiFi and VoLTE lines get the box,
+    // and none at all while SMS is switched off ([sms].enabled = false).
+    if (smsEnabled && (line.transport === "vowifi" || line.transport === "volte")) {
+      body.push(smsForm(line, forms));
+    }
     return el("article", { class: "panel card health-" + line.health }, body);
   }
 
@@ -391,7 +504,9 @@
       var alerts = el("div");
       var cards = el("div", { class: "cards" });
       var revealed = {};
+      var forms = {};
       var last = null;
+      var cardsDeferred = false;
 
       container.appendChild(el("h1", { text: "Lines" }));
       container.appendChild(header);
@@ -420,12 +535,32 @@
           alerts.appendChild(el("div", { class: "banner bad" }, "Active alerts", list));
         }
 
+        // Rebuilding the cards would take the focus out of a send box someone
+        // is typing in; wait until they leave it (see the focusout below).
+        if (typing()) {
+          cardsDeferred = true;
+          return;
+        }
+        cardsDeferred = false;
         clear(cards);
         if (!data.lines.length) {
           cards.appendChild(el("div", { class: "empty" }, "No lines yet. Cards appear once a modem or an agent reports in."));
         }
-        data.lines.forEach(function (line) { cards.appendChild(lineCard(line, revealed, function () { draw(last); })); });
+        var smsEnabled = !!(data.bridge && data.bridge.sms_enabled);
+        data.lines.forEach(function (line) { cards.appendChild(lineCard(line, revealed, function () { draw(last); }, forms, smsEnabled)); });
       }
+
+      function typing() {
+        var active = document.activeElement;
+        return !!(active && cards.contains(active) && active.closest && active.closest(".send-sms"));
+      }
+
+      cards.addEventListener("focusout", function () {
+        // The next element has focus only after this event; check then.
+        window.setTimeout(function () {
+          if (cardsDeferred && last && !typing()) draw(last);
+        }, 0);
+      });
 
       var timer = window.setInterval(function () {
         Array.prototype.forEach.call(container.querySelectorAll("[data-countdown]"), function (node) {

@@ -39,7 +39,7 @@ pub(crate) const AKA_RESPONSE_BUDGET: ResponseBudget = ResponseBudget {
 /// only transport until specs/023-omnikey-pcsc-vowifi) and a real PC/SC
 /// reader (`modules::pcsc_card::PcscTransport`) — so the SELECT/READ
 /// RECORD/AUTHENTICATE logic below runs unchanged over either one.
-pub trait ApduTransport {
+pub trait ApduTransport: AsApduTransport {
     fn transmit_apdu(&mut self, apdu_hex: &str) -> BridgeResult<String>;
 
     /// Runs AKA AUTHENTICATE for a network challenge. This is the only way
@@ -64,6 +64,30 @@ pub trait ApduTransport {
     /// A card reader keeps the default.
     fn transmit_aka_apdu(&mut self, apdu_hex: &str) -> BridgeResult<String> {
         self.transmit_apdu(apdu_hex)
+    }
+
+    /// Runs `f` with no other client's APDU in between, for a sequence that
+    /// depends on its own SELECT surviving to the READ or UPDATE after it.
+    /// A modem's `AT+CSIM` is already exclusive (the serial port is opened
+    /// exclusively), so this is just `f` unless a transport overrides it: a
+    /// shared PC/SC reader wraps it in a card transaction.
+    fn atomically(
+        &mut self,
+        f: &mut dyn FnMut(&mut dyn ApduTransport) -> BridgeResult<()>,
+    ) -> BridgeResult<()> {
+        f(self.as_apdu_transport())
+    }
+}
+
+/// Lets [`ApduTransport::atomically`]'s default hand `self` on as a trait
+/// object; implemented for every transport.
+pub trait AsApduTransport {
+    fn as_apdu_transport(&mut self) -> &mut dyn ApduTransport;
+}
+
+impl<T: ApduTransport> AsApduTransport for T {
+    fn as_apdu_transport(&mut self) -> &mut dyn ApduTransport {
+        self
     }
 }
 
@@ -282,6 +306,76 @@ pub fn read_mnc_length(at: &mut dyn ApduTransport) -> BridgeResult<u8> {
         )));
     }
     Ok(mnc_len)
+}
+
+/// Reads the first record of EF_SMSP (`6F42`, TS 31.102 §4.2.27) from the
+/// currently-selected USIM ADF (`select_usim` must run first): the SMS
+/// parameters a handset submits with, the service-centre address among them
+/// (decoded by `ims::sms_codec::smsc_from_smsp_record`). `None` when the card
+/// has no such record. Selecting an EF leaves the USIM application current,
+/// so the AKA `AUTHENTICATE` that follows is unaffected.
+pub fn read_smsp_record(at: &mut dyn ApduTransport) -> BridgeResult<Option<Vec<u8>>> {
+    select_fid(at, 0x6F42)?;
+    read_record(at, 1)?.map(|hex| hex_decode(&hex)).transpose()
+}
+
+/// EF_SMSS (TS 31.102 §4.2.28) under the USIM ADF: byte 1 is the TP-MR of
+/// the last SMS-SUBMIT sent with this SIM (TS 23.040 §9.2.3.6), byte 2 the
+/// memory-capacity-exceeded flag, which is never touched here.
+const EF_SMSS: u16 = 0x6F43;
+
+/// Sends one APDU and splits the answer into its data and status word.
+fn transmit_sw(at: &mut dyn ApduTransport, apdu: &str) -> BridgeResult<(String, String)> {
+    let resp = at.transmit_apdu(apdu)?;
+    if resp.len() < 4 {
+        return Err(BridgeError::Ims(format!(
+            "APDU answer too short for a status word: {resp}"
+        )));
+    }
+    let (data, sw) = resp.split_at(resp.len() - 4);
+    Ok((data.to_string(), sw.to_uppercase()))
+}
+
+/// Reads the last TP-MR used with this SIM from EF_SMSS, with the USIM ADF
+/// selected. `Ok(None)` when the card has no EF_SMSS (its SELECT is refused);
+/// `Err` when the card could not be reached or the read itself failed.
+pub fn read_last_tp_mr(at: &mut dyn ApduTransport) -> BridgeResult<Option<u8>> {
+    let (_, sw) = transmit_sw(at, &format!("00A4000C02{EF_SMSS:04X}"))?;
+    if sw != SW_SUCCESS {
+        tracing::debug!(sw = %sw, "SELECT EF_SMSS refused");
+        return Ok(None);
+    }
+    let data = read_binary(at, 1)?;
+    data.first()
+        .copied()
+        .map(Some)
+        .ok_or_else(|| BridgeError::Ims("READ BINARY of EF_SMSS returned no data".into()))
+}
+
+/// What the card said to an update of EF_SMSS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CardWrite {
+    Written,
+    /// The card refused the SELECT or the UPDATE BINARY with this status
+    /// word: no such file, or no right to update it. Retrying will not help.
+    Refused(String),
+}
+
+/// Writes `last_used` as the last TP-MR used with this SIM (byte 1 of
+/// EF_SMSS), with the USIM ADF selected. `Err` when the card could not be
+/// reached; a refusal by the card is [`CardWrite::Refused`].
+pub fn write_last_tp_mr(at: &mut dyn ApduTransport, last_used: u8) -> BridgeResult<CardWrite> {
+    let (_, sw) = transmit_sw(at, &format!("00A4000C02{EF_SMSS:04X}"))?;
+    if sw != SW_SUCCESS {
+        return Ok(CardWrite::Refused(format!("SELECT EF_SMSS: SW={sw}")));
+    }
+    let (_, sw) = transmit_sw(at, &format!("00D6000001{last_used:02X}"))?;
+    if sw != SW_SUCCESS {
+        return Ok(CardWrite::Refused(format!(
+            "UPDATE BINARY EF_SMSS: SW={sw}"
+        )));
+    }
+    Ok(CardWrite::Written)
 }
 
 const USIM_RID: &str = "A0000000871002";
@@ -612,6 +706,66 @@ mod tests {
             "AUTHENTICATE sent after a failed SELECT: {:?}",
             t.sent
         );
+    }
+
+    #[test]
+    fn the_last_tp_mr_is_byte_one_of_ef_smss() {
+        let mut t = RecordingTransport::new(&["9000", "6D9000"]);
+        assert_eq!(read_last_tp_mr(&mut t).unwrap(), Some(0x6D));
+        assert_eq!(t.sent, ["00A4000C026F43", "00B0000001"]);
+    }
+
+    #[test]
+    fn a_reader_that_wants_another_le_still_reads_ef_smss() {
+        let mut t = RecordingTransport::new(&["9000", "6C02", "6DFF9000"]);
+        assert_eq!(read_last_tp_mr(&mut t).unwrap(), Some(0x6D));
+        assert_eq!(t.sent[2], "00B0000002");
+    }
+
+    #[test]
+    fn a_card_without_ef_smss_has_no_counter() {
+        let mut t = RecordingTransport::new(&["6A82"]);
+        assert_eq!(read_last_tp_mr(&mut t).unwrap(), None);
+    }
+
+    #[test]
+    fn an_unreachable_card_is_an_error_not_a_missing_counter() {
+        let mut t = RecordingTransport::new(&[]);
+        assert!(read_last_tp_mr(&mut t).is_err());
+        assert!(write_last_tp_mr(&mut t, 1).is_err());
+    }
+
+    #[test]
+    fn writing_the_counter_updates_byte_one_only() {
+        let mut t = RecordingTransport::new(&["9000", "9000"]);
+        assert_eq!(write_last_tp_mr(&mut t, 0x6E).unwrap(), CardWrite::Written);
+        assert_eq!(t.sent, ["00A4000C026F43", "00D60000016E"]);
+    }
+
+    #[test]
+    fn a_refused_update_is_reported_as_the_card_refusing() {
+        let mut t = RecordingTransport::new(&["9000", "6982"]);
+        assert_eq!(
+            write_last_tp_mr(&mut t, 1).unwrap(),
+            CardWrite::Refused("UPDATE BINARY EF_SMSS: SW=6982".into())
+        );
+        let mut t = RecordingTransport::new(&["6A82"]);
+        assert!(matches!(
+            write_last_tp_mr(&mut t, 1).unwrap(),
+            CardWrite::Refused(_)
+        ));
+    }
+
+    #[test]
+    fn atomically_runs_the_sequence_on_the_transport_itself() {
+        let mut t = RecordingTransport::new(&["9000", "6D9000"]);
+        let mut got = None;
+        t.atomically(&mut |card| {
+            got = read_last_tp_mr(card)?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got, Some(0x6D));
     }
 
     #[test]

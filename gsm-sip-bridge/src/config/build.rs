@@ -25,6 +25,15 @@ use crate::error::{BridgeError, BridgeResult};
 /// `reg_rejected_cooldown_sec`'s accepted range (specs/089 contracts/config.md):
 /// the floor keeps an operator from configuring the #124 loop back in.
 const REG_REJECTED_COOLDOWN_RANGE: std::ops::RangeInclusive<u64> = 60..=86400;
+/// `sms_rp_ack_timeout_sec`'s accepted range. The floor keeps a value typed
+/// as if in minutes from resending every SMS part before its RP-ACK can
+/// come back — which is how a part gets delivered twice.
+const SMS_RP_ACK_TIMEOUT_RANGE: std::ops::RangeInclusive<u64> = 30..=3600;
+/// `[sms].outbox_capacity`'s accepted range. A line needs room for at least
+/// one message; the ceiling only keeps a typo from holding an unbounded backlog
+/// in an agent's memory. The outbox's RP-MRs do not depend on it: at most
+/// `MAX_PARTS_IN_FLIGHT` parts are out at once however many messages wait.
+const SMS_OUTBOX_CAPACITY_RANGE: std::ops::RangeInclusive<usize> = 1..=1024;
 
 fn in_range<T>(value: T, key: &str, range: std::ops::RangeInclusive<T>) -> BridgeResult<T>
 where
@@ -349,6 +358,11 @@ fn build_sms(raw: RawSms) -> BridgeResult<SmsConfig> {
             raw.retry_max_age_sec,
             "sms.retry_max_age_sec",
             3_600..=2_592_000,
+        )?,
+        outbox_capacity: in_range(
+            raw.outbox_capacity,
+            "sms.outbox_capacity",
+            SMS_OUTBOX_CAPACITY_RANGE,
         )?,
     })
 }
@@ -964,6 +978,11 @@ fn build_vowifi(raw: RawVowifi) -> BridgeResult<VowifiConfig> {
             "vowifi.reg_rejected_cooldown_sec",
             REG_REJECTED_COOLDOWN_RANGE,
         )?,
+        sms_rp_ack_timeout_sec: in_range(
+            raw.sms_rp_ack_timeout_sec,
+            "vowifi.sms_rp_ack_timeout_sec",
+            SMS_RP_ACK_TIMEOUT_RANGE,
+        )?,
         originating_headers: {
             let mut set = crate::config::OriginatingHeaders::default();
             for token in &raw.originating_headers {
@@ -1103,6 +1122,11 @@ fn build_volte(raw: RawVolte, vowifi: &VowifiConfig) -> BridgeResult<VolteConfig
             })
             .transpose()?
             .unwrap_or(vowifi.reg_rejected_cooldown_sec),
+        sms_rp_ack_timeout_sec: raw
+            .sms_rp_ack_timeout_sec
+            .map(|v| in_range(v, "volte.sms_rp_ack_timeout_sec", SMS_RP_ACK_TIMEOUT_RANGE))
+            .transpose()?
+            .unwrap_or(vowifi.sms_rp_ack_timeout_sec),
         ..d
     })
 }
