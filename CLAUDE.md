@@ -1,7 +1,7 @@
 <!-- SPECKIT START -->
 For additional context about technologies to be used, project structure,
 shell commands, and other important information, read the current plan at
-`specs/165-modem-open-bounded/plan.md`.
+`specs/166-ims-sms-send/plan.md`.
 <!-- SPECKIT END -->
 
 ## Pre-commit Checklist
