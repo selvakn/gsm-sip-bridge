@@ -1,8 +1,21 @@
 use crate::error::{BridgeError, BridgeResult};
 use rusqlite::Connection;
 
-const SCHEMA_VERSION: &str = "6";
+const SCHEMA_VERSION: &str = "7";
 
+/// Connection settings, applied on every open.
+const PRAGMAS_SQL: &str = r#"
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous  = NORMAL;
+PRAGMA foreign_keys = OFF;
+"#;
+
+/// The schema version that renamed `sms` to `sms_inbox`.
+const SMS_INBOX_SINCE: u32 = 7;
+
+/// The v1 schema, which every migration below starts from. Not applied to a
+/// store at [`SMS_INBOX_SINCE`] or later: v7 renamed its `sms` table to
+/// `sms_inbox`, so running it there would bring back an empty `sms` beside it.
 const SCHEMA_SQL: &str = r#"
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous  = NORMAL;
@@ -260,6 +273,98 @@ CREATE VIEW recent_calls AS
     LIMIT 200;
 "#;
 
+/// SMS this bridge sends (the web UI's "Send SMS" on an IMS line): one row per
+/// message, however many parts it was split into. Received texts move to
+/// `sms_inbox` beside it, and `recent_sms` lists both.
+///
+/// Modelled on `sms` (now `sms_inbox`) with what sending needs instead of receiving:
+/// `destination` for `sender`, `created_at` (when the line queued it) for
+/// `received_at`, the message's own outcome (`send_status`, `send_error`,
+/// `completed_at`) and its part counters. `send_status` is `queued` while the
+/// line's agent holds the message with no part sent yet (it waits its turn
+/// behind earlier messages' parts), `sending` from its first part on, then
+/// `sent` or `failed`. `parts_sent` counts parts the
+/// service centre confirmed; a resent part counts once.
+///
+/// The Discord notification of the outcome is tracked exactly as for a received
+/// text (specs/121-sms-alert-retry): the same `forwarding_status` values, lease
+/// and retry columns. `retry_eligible` stays 0 while the message is still being
+/// sent, so the retry sweep never posts an outcome that is not known yet.
+const SCHEMA_V7_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS sms_outbox (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    module_id           TEXT    NOT NULL,
+    destination         TEXT    NOT NULL,
+    body                TEXT    NOT NULL,
+    created_at          TEXT    NOT NULL,
+    transport           TEXT    NOT NULL CHECK (transport IN ('cs','vowifi','volte')),
+    parts_total         INTEGER NOT NULL CHECK (parts_total >= 1),
+    parts_sent          INTEGER NOT NULL DEFAULT 0 CHECK (parts_sent >= 0),
+    send_status         TEXT    NOT NULL DEFAULT 'queued' CHECK (send_status IN ('queued','sending','sent','failed')),
+    send_error          TEXT,
+    completed_at        TEXT,
+    forwarding_status   TEXT    NOT NULL DEFAULT 'pending' CHECK (forwarding_status IN ('pending','sent','failed','skipped','abandoned')),
+    forwarded_at        TEXT,
+    discord_status_code INTEGER,
+    attempt_count       INTEGER NOT NULL DEFAULT 0,
+    last_attempt_at     INTEGER,
+    last_error          TEXT,
+    first_seen_at       INTEGER NOT NULL DEFAULT 0,
+    claimed_until       INTEGER,
+    retry_eligible      INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_sms_outbox_created_at ON sms_outbox(created_at);
+CREATE INDEX IF NOT EXISTS idx_sms_outbox_module     ON sms_outbox(module_id);
+CREATE INDEX IF NOT EXISTS idx_sms_outbox_send       ON sms_outbox(send_status);
+CREATE INDEX IF NOT EXISTS idx_sms_outbox_retry      ON sms_outbox(retry_eligible, forwarding_status, claimed_until);
+
+-- Received texts: `sms` becomes `sms_inbox`, its indexes renamed to match.
+-- SQLite cannot rename an index, so each is dropped and created again; the
+-- view goes first so the rename has nothing to rewrite. Renamed in legacy
+-- mode, which renames the table only: the modern one also re-checks every
+-- other view in the schema, so an unrelated view that no longer compiles
+-- would stop the whole upgrade.
+DROP VIEW IF EXISTS recent_sms;
+DROP INDEX IF EXISTS idx_sms_received_at;
+DROP INDEX IF EXISTS idx_sms_module;
+DROP INDEX IF EXISTS idx_sms_status;
+DROP INDEX IF EXISTS idx_sms_transport;
+DROP INDEX IF EXISTS idx_sms_retry;
+PRAGMA legacy_alter_table = ON;
+ALTER TABLE sms RENAME TO sms_inbox;
+PRAGMA legacy_alter_table = OFF;
+CREATE INDEX IF NOT EXISTS idx_sms_inbox_received_at ON sms_inbox(received_at);
+CREATE INDEX IF NOT EXISTS idx_sms_inbox_module      ON sms_inbox(module_id);
+CREATE INDEX IF NOT EXISTS idx_sms_inbox_status      ON sms_inbox(forwarding_status);
+CREATE INDEX IF NOT EXISTS idx_sms_inbox_transport   ON sms_inbox(transport);
+CREATE INDEX IF NOT EXISTS idx_sms_inbox_retry       ON sms_inbox(retry_eligible, forwarding_status, claimed_until);
+
+-- The 200 latest SMS of both kinds. `direction` says which table a row is
+-- from (`id` is unique only within it); `contact` is the sender of a received
+-- text or the recipient of a sent one, `timestamp` when it was received or
+-- queued.
+CREATE VIEW recent_sms AS
+    SELECT direction, id, module_id, contact, body, timestamp, forwarding_status, forwarded_at,
+           discord_status_code, transport, attempt_count, last_attempt_at, last_error,
+           first_seen_at, claimed_until, retry_eligible
+    FROM (
+        SELECT 'inbound' AS direction, id, module_id, sender AS contact, body,
+               received_at AS timestamp, forwarding_status, forwarded_at, discord_status_code,
+               transport, attempt_count, last_attempt_at, last_error, first_seen_at,
+               claimed_until, retry_eligible
+        FROM sms_inbox
+        UNION ALL
+        SELECT 'outbound', id, module_id, destination, body,
+               created_at, forwarding_status, forwarded_at, discord_status_code,
+               transport, attempt_count, last_attempt_at, last_error, first_seen_at,
+               claimed_until, retry_eligible
+        FROM sms_outbox
+    )
+    ORDER BY timestamp DESC, id DESC
+    LIMIT 200;
+"#;
+
 /// Every migration, in order: `(from_version, to_version, sql)`.
 ///
 /// To add one: append `SCHEMA_V<N+1>_SQL`, add a row here, and bump
@@ -272,6 +377,7 @@ const MIGRATIONS: &[(&str, &str, &str)] = &[
     ("3", "4", SCHEMA_V4_SQL),
     ("4", "5", SCHEMA_V5_SQL),
     ("5", "6", SCHEMA_V6_SQL),
+    ("6", "7", SCHEMA_V7_SQL),
 ];
 
 fn read_version(conn: &Connection) -> BridgeResult<String> {
@@ -284,8 +390,30 @@ fn read_version(conn: &Connection) -> BridgeResult<String> {
 }
 
 pub fn init_schema(conn: &Connection) -> BridgeResult<()> {
-    conn.execute_batch(SCHEMA_SQL)
-        .map_err(|e| BridgeError::Store(format!("failed to initialize schema: {e}")))?;
+    conn.execute_batch(PRAGMAS_SQL)
+        .map_err(|e| BridgeError::Store(format!("failed to configure the store: {e}")))?;
+    // The v1 schema goes onto a new database, and onto one from before v7 as
+    // it always has (each statement is `IF NOT EXISTS` / `OR IGNORE`, so it
+    // only fills in what is missing). From v7 on it would bring back the
+    // `sms` table that v7 renamed (see `SCHEMA_SQL`), so it is skipped.
+    let has_meta: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| BridgeError::Store(format!("failed to inspect schema: {e}")))?;
+    // A `meta` without its version row is a v1 schema cut short: let the v1
+    // statements finish it.
+    let renamed_sms = has_meta
+        && read_version(conn)
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_some_and(|v| v >= SMS_INBOX_SINCE);
+    if !renamed_sms {
+        conn.execute_batch(SCHEMA_SQL)
+            .map_err(|e| BridgeError::Store(format!("failed to initialize schema: {e}")))?;
+    }
 
     let mut version = read_version(conn)?;
 
@@ -349,7 +477,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_fresh_schema_is_v6() {
+    fn test_fresh_schema_is_v7() {
         let conn = Connection::open_in_memory().unwrap();
         init_schema(&conn).unwrap();
         let ver: String = conn
@@ -359,7 +487,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "6");
+        assert_eq!(ver, "7");
         // Verify new tables exist
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM card_slots", [], |r| r.get(0))
@@ -368,7 +496,7 @@ mod tests {
     }
 
     #[test]
-    fn test_v1_to_v6_migration() {
+    fn test_v1_to_v7_migration() {
         let conn = Connection::open_in_memory().unwrap();
         // Bootstrap a v1 schema manually
         conn.execute_batch(SCHEMA_SQL).unwrap();
@@ -381,7 +509,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "6");
+        assert_eq!(ver, "7");
         // Tables should exist after migration
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM card_mode_prefs", [], |r| r.get(0))
@@ -423,7 +551,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "6");
+        assert_eq!(ver, "7");
 
         let call_transport: String = conn
             .query_row("SELECT transport FROM calls LIMIT 1", [], |r| r.get(0))
@@ -431,7 +559,7 @@ mod tests {
         assert_eq!(call_transport, "cs");
 
         let sms_transport: String = conn
-            .query_row("SELECT transport FROM sms LIMIT 1", [], |r| r.get(0))
+            .query_row("SELECT transport FROM sms_inbox LIMIT 1", [], |r| r.get(0))
             .unwrap();
         assert_eq!(sms_transport, "cs");
 
@@ -483,7 +611,7 @@ mod tests {
         )
         .expect("a volte call must be recordable");
         conn.execute(
-            "INSERT INTO sms (module_id, sender, body, received_at, forwarding_status, transport)
+            "INSERT INTO sms_inbox (module_id, sender, body, received_at, forwarding_status, transport)
              VALUES ('volte', '+919000000000', 'Hello', '2026-07-23T00:00:00Z', 'sent', 'volte')",
             [],
         )
@@ -515,7 +643,7 @@ mod tests {
         init_schema(&conn).unwrap();
 
         conn.execute(
-            "INSERT INTO sms (module_id, sender, body, received_at, forwarding_status, transport)
+            "INSERT INTO sms_inbox (module_id, sender, body, received_at, forwarding_status, transport)
              VALUES ('volte', '+919000000000', 'Hello', '2026-07-23T00:00:00Z', 'sent', 'volte')",
             [],
         )
@@ -576,5 +704,181 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
             .unwrap();
         assert_eq!(events, 0);
+    }
+
+    #[test]
+    fn test_v6_to_v7_adds_sms_outbox_and_keeps_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+        for sql in [
+            SCHEMA_V2_SQL,
+            SCHEMA_V3_SQL,
+            SCHEMA_V4_SQL,
+            SCHEMA_V5_SQL,
+            SCHEMA_V6_SQL,
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute(
+            "UPDATE meta SET value = '6' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sms (module_id, sender, body, received_at, forwarding_status, transport)
+             VALUES ('line-a', '+919000000001', 'Hello', '2026-11-01T00:00:00Z', 'sent', 'vowifi')",
+            [],
+        )
+        .unwrap();
+        let refused = conn.execute("SELECT COUNT(*) FROM sms_outbox", []);
+        assert!(refused.is_err(), "a v6 store has no outbox yet");
+
+        init_schema(&conn).unwrap();
+
+        let ver: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ver, "7");
+        let kept: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sms_inbox", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, 1, "received texts survive the rename");
+        let tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'sms%'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(!tables.iter().any(|n| n == "sms"), "{tables:?}");
+        let indexes: Vec<String> = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'sms_inbox'",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for idx in [
+            "idx_sms_inbox_received_at",
+            "idx_sms_inbox_module",
+            "idx_sms_inbox_status",
+            "idx_sms_inbox_transport",
+            "idx_sms_inbox_retry",
+        ] {
+            assert!(
+                indexes.iter().any(|n| n == idx),
+                "missing {idx}: {indexes:?}"
+            );
+        }
+        assert!(
+            !indexes
+                .iter()
+                .any(|n| n.starts_with("idx_sms_") && !n.starts_with("idx_sms_inbox_")),
+            "an index kept its old name: {indexes:?}"
+        );
+
+        conn.execute(
+            "INSERT INTO sms_outbox (module_id, destination, body, created_at, transport, parts_total)
+             VALUES ('line-a', '+919000000001', 'Hi', '2026-11-01T00:00:00Z', 'volte', 2)",
+            [],
+        )
+        .unwrap();
+        let (send, fwd, sent, eligible): (String, String, i64, i64) = conn
+            .query_row(
+                "SELECT send_status, forwarding_status, parts_sent, retry_eligible FROM sms_outbox",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (send.as_str(), fwd.as_str(), sent, eligible),
+            ("queued", "pending", 0, 0)
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO sms_outbox (module_id, destination, body, created_at, transport, parts_total)
+                 VALUES ('line-a', '+919000000001', 'Hi', '2026-11-01T00:00:00Z', 'volte', 0)",
+                [],
+            )
+            .is_err(),
+            "a message has at least one part"
+        );
+    }
+
+    #[test]
+    fn test_restarting_on_a_v7_store_does_not_bring_back_sms() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        init_schema(&conn).unwrap();
+        let old: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name IN \
+                 ('sms', 'idx_sms_received_at', 'idx_sms_module', 'idx_sms_status', \
+                  'idx_sms_transport', 'idx_sms_retry')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            old, 0,
+            "the v1 schema must not run again on an existing store"
+        );
+    }
+
+    #[test]
+    fn test_recent_sms_lists_both_tables_newest_first() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO sms_inbox (module_id, sender, body, received_at, forwarding_status, transport)
+             VALUES ('line-a', '+919000000001', 'oldest, received', '2026-11-16T10:00:00Z', 'sent', 'vowifi'),
+                    ('line-a', '+919000000002', 'newest, received', '2026-11-16T10:02:00Z', 'skipped', 'vowifi');
+             INSERT INTO sms_outbox (module_id, destination, body, created_at, transport, parts_total)
+             VALUES ('line-b', '+919000000003', 'middle, sent', '2026-11-16T10:01:00Z', 'volte', 1);",
+        )
+        .unwrap();
+        let rows: Vec<(String, String, String, String)> = conn
+            .prepare("SELECT direction, contact, body, timestamp FROM recent_sms")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let summary: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|(d, c, _, _)| (d.as_str(), c.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("inbound", "+919000000002"),
+                ("outbound", "+919000000003"),
+                ("inbound", "+919000000001"),
+            ]
+        );
+        assert_eq!(rows[1].3, "2026-11-16T10:01:00Z", "created_at as timestamp");
+
+        // At most 200 rows, the newest.
+        for i in 0..250 {
+            conn.execute(
+                "INSERT INTO sms_outbox (module_id, destination, body, created_at, transport, parts_total)
+                 VALUES ('line-b', '+919000000003', 'bulk', ?1, 'volte', 1)",
+                [format!("2026-11-17T00:{:02}:{:02}Z", i / 60, i % 60)],
+            )
+            .unwrap();
+        }
+        let (n, oldest): (i64, String) = conn
+            .query_row("SELECT COUNT(*), MIN(timestamp) FROM recent_sms", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(n, 200);
+        assert_eq!(oldest, "2026-11-17T00:00:50Z");
     }
 }

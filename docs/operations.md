@@ -69,14 +69,17 @@ Useful queries:
 -- Recent calls
 SELECT * FROM recent_calls;
 
--- Recent SMS
+-- Recent SMS, received and sent
 SELECT * FROM recent_sms;
+
+-- Sent SMS with their outcome and part counts
+SELECT * FROM sms_outbox ORDER BY id DESC LIMIT 20;
 
 -- Calls by module
 SELECT * FROM calls WHERE module_id = 'ec20-A1B2C3' ORDER BY id DESC LIMIT 20;
 
 -- Failed SMS forwards
-SELECT * FROM sms WHERE forwarding_status = 'failed';
+SELECT * FROM sms_inbox WHERE forwarding_status = 'failed';
 
 -- IMEI → slot assignments
 SELECT slot, imei, assigned_at FROM card_slots ORDER BY slot;
@@ -91,7 +94,8 @@ The bridge does not auto-prune. Run periodically:
 
 ```sql
 DELETE FROM calls WHERE started_at < datetime('now', '-365 days');
-DELETE FROM sms WHERE received_at < datetime('now', '-365 days');
+DELETE FROM sms_inbox WHERE received_at < datetime('now', '-365 days');
+DELETE FROM sms_outbox WHERE created_at < datetime('now', '-365 days');
 VACUUM;
 ```
 
@@ -885,11 +889,17 @@ gsm-sip-bridge --config /etc/gsm-sip-bridge/config.toml sms-status --json  # for
 ```
 
 It shows delivered / pending / failed / abandoned counts, the age of the oldest
-undelivered text, and the last undelivered rows with their `last_error`
+undelivered notification, and the last undelivered rows with their `last_error`
 (`unreachable`, `timeout`, `rejected:<code>`, `rate_limited`,
 `server_error:<code>`). Message bodies are never printed. `rejected:404` or
 `rejected:401` means the webhook URL is wrong or was deleted; fix
 `[sms].discord_webhook_url` and restart, and the backlog drains by itself.
+
+The outcome of an SMS sent from the web UI is a notification too, retried the
+same way. Once any exists, the counts are split into `received SMS` and `sent
+SMS outcomes` lines, each row's `kind` says which it is, and `--json` carries
+the split as `by_direction` and a `direction` field per row (for a sent SMS,
+`sender` is the recipient). A message still queued or being sent is not counted.
 
 Check:
 1. Webhook URL valid (test with curl)

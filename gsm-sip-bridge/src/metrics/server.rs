@@ -130,12 +130,18 @@ async fn refresh_sms_delivery() {
     .await;
     match read {
         Ok(Ok(sum)) => {
-            super::SMS_UNDELIVERED
-                .with_label_values(&["pending"])
-                .set(sum.counts.pending as f64);
-            super::SMS_UNDELIVERED
-                .with_label_values(&["failed"])
-                .set(sum.counts.failed as f64);
+            for (direction, counts) in [
+                ("inbound", &sum.by_direction.inbound),
+                ("outbound", &sum.by_direction.outbound),
+            ] {
+                super::SMS_UNDELIVERED
+                    .with_label_values(&["pending", direction])
+                    .set(counts.pending as f64);
+                super::SMS_UNDELIVERED
+                    .with_label_values(&["failed", direction])
+                    .set(counts.failed as f64);
+            }
+            // Both kinds together: one number to alert on.
             super::SMS_ABANDONED.set(sum.counts.abandoned as f64);
             super::SMS_OLDEST_UNDELIVERED_AGE_SECONDS.set(sum.oldest_undelivered_age_sec as f64);
         }

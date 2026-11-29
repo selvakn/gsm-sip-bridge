@@ -1512,6 +1512,7 @@ fn apply_event(agent: AgentKind, module_id: &str, event: &ObservedEvent) {
             outcome,
             module: row_module,
             transport: row_transport,
+            direction,
         } => {
             let outcome_str = match outcome {
                 SmsOutcome::Sent => "sent",
@@ -1522,6 +1523,9 @@ fn apply_event(agent: AgentKind, module_id: &str, event: &ObservedEvent) {
                     row_module.as_deref().unwrap_or(module_id),
                     outcome_str,
                     row_transport.as_deref().unwrap_or(transport),
+                    direction
+                        .unwrap_or(crate::store::sms::SmsDirection::Inbound)
+                        .as_str(),
                 ])
                 .inc();
         }
@@ -1803,6 +1807,39 @@ mod tests {
             .with_label_values(&["ims", "test-ingest-dropped"])
             .get();
         assert_eq!(after, before + 7.0);
+    }
+
+    #[test]
+    fn test_sms_forwarded_carries_its_direction() {
+        let module_id = "test-ingest-sms-direction".to_string();
+        let count = |direction: &str| {
+            metrics::SMS_FORWARDED_TOTAL
+                .with_label_values(&[module_id.as_str(), "sent", "volte", direction])
+                .get()
+        };
+        let (inbound, outbound) = (count("inbound"), count("outbound"));
+        let forwarded = |direction| ObservedEvent::SmsForwarded {
+            outcome: SmsOutcome::Sent,
+            module: None,
+            transport: Some("volte".to_string()),
+            direction,
+        };
+        apply_report(&AgentReport {
+            agent: AgentKind::VolteSip,
+            module_id: module_id.clone(),
+            epoch: 9010,
+            seq: 1,
+            state: AgentState::default(),
+            events: vec![
+                forwarded(Some(crate::store::sms::SmsDirection::Outbound)),
+                // An older agent says nothing: it only forwarded received texts.
+                forwarded(None),
+            ],
+            dropped: 0,
+            details: None,
+        });
+        assert_eq!(count("outbound"), outbound + 1.0);
+        assert_eq!(count("inbound"), inbound + 1.0);
     }
 
     #[test]

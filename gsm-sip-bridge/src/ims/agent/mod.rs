@@ -44,6 +44,7 @@ mod reinvite;
 mod session_refresh;
 mod sms_counter;
 mod sms_outbound;
+mod sms_outbox_record;
 mod veth;
 pub(crate) mod watchdog;
 
@@ -99,6 +100,7 @@ use ping::{cseq_method, parse_cseq_number, probe_gm_connection, PingState};
 use reg_subscription::{EndpointFailureCause, NotifyMatch, RegSubscription, SubAction, SubKind};
 use session_refresh::{RefreshVerdict, Refresher};
 use sms_outbound::{Outbox, SharedOutbox, SubmitAnswer};
+use sms_outbox_record::OutboxRecorder;
 
 pub(crate) use call::AttachmentHook;
 pub use probe::{probe_inbound, InboundProbeReport};
@@ -1096,6 +1098,17 @@ pub(crate) fn serve_inbound(p: InboundParams) -> BridgeResult<()> {
         let (last_used, writer) = sim_sms_counter(&session, reg_cfg, modem_lock.clone());
         outbox.continue_sim_counter(last_used, writer);
     }
+    // Each message is one `sms_outbox` row. Whatever a previous agent of this
+    // line was still sending died with it: settle those rows first.
+    let outbox_record = Arc::new(OutboxRecorder::new(
+        app_config,
+        card_id,
+        transport,
+        control_addr,
+        CONTROL_TIMEOUT,
+        obs.store_sender(),
+    ));
+    outbox_record.fail_interrupted();
     {
         let status_for_listener = status.clone();
         let sms_intake = SmsIntake {
@@ -1104,6 +1117,7 @@ pub(crate) fn serve_inbound(p: InboundParams) -> BridgeResult<()> {
             // sending included, whoever asks the agent to send.
             enabled: app_config.sms.enabled,
             outbox: Arc::clone(&outbox),
+            record: Arc::clone(&outbox_record),
         };
         std::thread::spawn(move || {
             if let Err(e) = run_status_listener(
@@ -1136,6 +1150,7 @@ pub(crate) fn serve_inbound(p: InboundParams) -> BridgeResult<()> {
             dedupe: &dedupe,
             reassembly: &reassembly,
             outbox: &outbox,
+            outbox_record: &outbox_record,
             sms_delivery_report,
             sms_report_pcscf_route,
             // Still read from `[vowifi]` on both paths deliberately, unlike
@@ -1161,6 +1176,29 @@ pub(crate) fn serve_inbound(p: InboundParams) -> BridgeResult<()> {
     session.unregister();
     session.cleanup();
     result
+}
+
+/// Validates and splits one submission, stores it, then queues it under its
+/// row's `id`. The outbox lock is not held across the store write, so a slow
+/// store never stalls the dispatch loop (see [`Outbox::prepare`]).
+fn accept_sms(
+    outbox: &SharedOutbox,
+    record: &OutboxRecorder,
+    destination: &str,
+    text: &str,
+) -> Result<sms_outbound::Accepted, String> {
+    let prepared = outbox
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .prepare(destination, text)?;
+    let created_at = jiff::Timestamp::now().to_string();
+    let id = record.insert(&prepared, &created_at)?;
+    Ok(outbox.lock().unwrap_or_else(|e| e.into_inner()).enqueue(
+        prepared,
+        id,
+        created_at,
+        Instant::now(),
+    ))
 }
 
 /// A `PlaceCall` (specs/025-outbound-calling) handed off by
@@ -1228,6 +1266,7 @@ struct SmsIntake {
     /// `[sms].enabled`; when false every request is refused.
     enabled: bool,
     outbox: SharedOutbox,
+    record: Arc<OutboxRecorder>,
 }
 
 /// What a submitter is told when SMS is switched off: worded for a person,
@@ -1237,16 +1276,17 @@ pub(crate) const SMS_DISABLED_REASON: &str =
 
 /// The answer to one `SendSms`. A request for another line is refused before
 /// anything else is looked at: this agent's registration is its own line's,
-/// so queueing it would send the text from the wrong number. With SMS
-/// switched off (`[sms].enabled = false`) every request is refused next.
+/// so queueing it would send the text from the wrong number — and nothing is
+/// stored for it. With SMS switched off (`[sms].enabled = false`) every
+/// request is refused next, likewise unstored.
 fn answer_send_sms(
     card_id: &str,
     sms_enabled: bool,
     outbox: &SharedOutbox,
+    record: &OutboxRecorder,
     line_id: &str,
     destination: &str,
     text: &str,
-    now: Instant,
 ) -> ControlMessage {
     if line_id != card_id {
         tracing::warn!(
@@ -1264,11 +1304,7 @@ fn answer_send_sms(
             reason: SMS_DISABLED_REASON.to_string(),
         };
     }
-    match outbox
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .submit(destination, text, now)
-    {
+    match accept_sms(outbox, record, destination, text) {
         Ok(accepted) => ControlMessage::SmsSubmitAccepted {
             id: accepted.id,
             parts: u32::try_from(accepted.parts).unwrap_or(u32::MAX),
@@ -1295,11 +1331,12 @@ fn answer_send_sms(
 /// `session` — this thread's only job is accepting and routing.
 ///
 /// `SendSms` (from any submitter; today the daemon, for its web UI) is
-/// answered here, at once, by [`answer_send_sms`]: the message is
-/// validated, encoded and queued in `outbox`, or refused with the reason —
-/// or refused outright when it names another line or SMS is switched off
-/// ([`SmsIntake`]). Sending and confirming it is the dispatch loop's work
-/// ([`drive_outbox`]), so the answer never waits on the network.
+/// answered here, at once, by [`answer_send_sms`]: the message is validated
+/// and split, stored as one `sms_outbox` row whose `id` the answer carries,
+/// and queued in `outbox` — or refused with the reason, or refused outright
+/// when it names another line or SMS is switched off ([`SmsIntake`]).
+/// Sending and confirming it is the dispatch loop's work ([`drive_outbox`]),
+/// so the answer never waits on the network.
 fn run_status_listener(
     veth_local_ip: IpAddr,
     status_port: u16,
@@ -1346,10 +1383,10 @@ fn run_status_listener(
                     &sms.line,
                     sms.enabled,
                     &sms.outbox,
+                    &sms.record,
                     &line_id,
                     &destination,
                     &text,
-                    Instant::now(),
                 );
                 if let Err(e) = write_msg(&mut stream, &reply) {
                     tracing::warn!(error = %e, "could not answer an SMS submission");
@@ -1593,11 +1630,9 @@ fn handle_message(
     let decoded = match decode_pdu_body(req) {
         Some(crate::ims::sms_pdu::DecodedRp::Message(sms)) => Some(sms),
         Some(crate::ims::sms_pdu::DecodedRp::Ack { rp_mr }) => {
-            let ours = p
-                .outbox
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .on_rp_answer(SubmitAnswer::Ack { rp_mr }, Instant::now());
+            let ours = with_outbox(p, |outbox| {
+                outbox.on_rp_answer(SubmitAnswer::Ack { rp_mr }, Instant::now())
+            });
             tracing::info!(
                 sender = %sender,
                 rp_mr,
@@ -1616,18 +1651,16 @@ fn handle_message(
             cause,
             tp_fcs,
         }) => {
-            let ours = p
-                .outbox
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .on_rp_answer(
+            let ours = with_outbox(p, |outbox| {
+                outbox.on_rp_answer(
                     SubmitAnswer::Error {
                         rp_mr,
                         cause,
                         tp_fcs,
                     },
                     Instant::now(),
-                );
+                )
+            });
             tracing::warn!(
                 sender = %sender,
                 rp_mr,
@@ -2144,16 +2177,31 @@ fn inbound_call_id(req: &SipRequest) -> Option<&str> {
 /// built from `session` as it is now (`send_sms_submit`), so a part resent
 /// after a renewal carries the new association's `Via` and `Security-Verify`.
 fn drive_outbox(session: &mut crate::ims::RegisteredSession, p: &DispatchParams) {
-    let mut outbox = p.outbox.lock().unwrap_or_else(|e| e.into_inner());
-    outbox.set_smsc(session.smsc());
-    if outbox.is_empty() {
-        return;
-    }
     let access_network_info = p.reg_cfg.access_network_info.as_str();
     let pcscf_route = p.sms_report_pcscf_route;
-    outbox.service(Instant::now(), &mut |smsc, rp_data| {
-        send_sms_submit(session, smsc, rp_data, access_network_info, pcscf_route)
+    with_outbox(p, |outbox| {
+        outbox.set_smsc(session.smsc());
+        if outbox.is_empty() {
+            return;
+        }
+        outbox.service(Instant::now(), &mut |smsc, rp_data| {
+            send_sms_submit(session, smsc, rp_data, access_network_info, pcscf_route)
+        });
     });
+}
+
+/// Runs `f` on the outbox, then — with the lock released — records what it
+/// reported: confirmed parts and finished messages (`sms_outbox_record`).
+fn with_outbox<T>(p: &DispatchParams, f: impl FnOnce(&mut Outbox) -> T) -> T {
+    let (result, events) = {
+        let mut outbox = p.outbox.lock().unwrap_or_else(|e| e.into_inner());
+        let result = f(&mut outbox);
+        (result, outbox.take_events())
+    };
+    if !events.is_empty() {
+        p.outbox_record.apply(events);
+    }
+    result
 }
 
 /// How many unanswered delivery reports are remembered; the oldest is
@@ -2249,6 +2297,9 @@ struct DispatchParams<'a> {
     /// (`handle_carrier_response`) and the RP-ACK/RP-ERROR requests
     /// ([`handle_message`]) the network sends back.
     outbox: &'a SharedOutbox,
+    /// Records what `outbox` reports in `sms_outbox` and hands each outcome
+    /// to Agent B ([`with_outbox`]).
+    outbox_record: &'a OutboxRecorder,
     /// See `config::VowifiConfig::sms_delivery_report`; consumed by
     /// [`acknowledge`].
     sms_delivery_report: bool,
@@ -4442,11 +4493,9 @@ impl LoopState {
                 .and_then(cseq_method)
                 .is_some_and(|m| m.eq_ignore_ascii_case("MESSAGE"))
         }) {
-            let ours = p
-                .outbox
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .on_sip_response(call_id, resp.status, &resp.reason, Instant::now());
+            let ours = with_outbox(p, |outbox| {
+                outbox.on_sip_response(call_id, resp.status, &resp.reason, Instant::now())
+            });
             if ours {
                 return;
             }

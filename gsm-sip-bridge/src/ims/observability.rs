@@ -220,6 +220,12 @@ impl AgentObservability {
         }
     }
 
+    /// The store's writer, for rows this agent records besides calls (the
+    /// SMS it sends). `None` when the store could not be opened.
+    pub fn store_sender(&self) -> Option<crossbeam_channel::Sender<StoreCommand>> {
+        self.store.as_ref().map(StoreHandle::sender)
+    }
+
     /// Reports this registration's wording and age from `status`, the
     /// dispatch loop's own record -- the same one `vowifi-status` answers
     /// from, so the web UI and the CLI cannot disagree (FR-012).

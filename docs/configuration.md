@@ -48,7 +48,7 @@ The bridge reads a single TOML configuration file specified via `--config`.
 | `db_path` | string | `/var/lib/gsm-sip-bridge/store.db` | Store path |
 | `retry_enabled` | boolean | true | Retry Discord notifications that failed to deliver. `false` records the failure and never retries |
 | `retry_interval_sec` | integer | 3600 | Interval of the background retry sweep, per process that owns an SMS Discord client (range 60-86400) |
-| `retry_max_age_sec` | integer | 604800 | A text still undelivered this long after it was received is marked `abandoned` (range 3600-2592000) |
+| `retry_max_age_sec` | integer | 604800 | A notification still undelivered this long is marked `abandoned` and never posted: a received text counted from when it was received, a sent SMS's outcome from when its sending ended. With `retry_enabled = false` nothing is abandoned: a failed post stays `failed` (range 3600-2592000) |
 | `outbox_capacity` | integer | 32 | How many SMS each VoWiFi or VoLTE line holds at once while sending them, queued or being sent. One more is refused, not queued: `POST /api/lines/{id}/sms` answers `422` with `<N> messages are already waiting to be confirmed on this line; try again later`. Each line's IMS agent has its own, so it is a limit per line, not for the whole bridge; however many messages wait, a line sends at most 4 parts at once (range 1-1024) |
 
 **Retry behaviour.** A text whose Discord post fails stays in the store as
@@ -58,6 +58,14 @@ each retried notification is titled `[Late] SMS from …` and carries an
 `Originally received` field. Delivered texts are never re-sent. Texts that
 failed before this feature existed are not retried. Retry is on by default —
 upgrading changes behaviour for installs that never set these keys.
+
+**Sent SMS.** An SMS sent from the web UI is reported to the same webhook once
+its outcome is known: `SMS to … sent` when the service centre has confirmed
+every part, `SMS to … not sent` when it was given up, with `Parts sent` and
+`Parts total` fields (whole numbers, on every message) and the reason when it
+failed. The same keys govern it and the same retry applies (`[Late] SMS to …`,
+with an `Originally finished` field). Nothing is posted while the message is
+still queued or being sent.
 
 ### `[alerts]`
 
@@ -105,7 +113,7 @@ category without one falls back to `[alerts].discord_webhook_url`. See
 
 ### `[webui]`
 
-The management web UI. Off unless `enabled = true`. It shows one card per line (registration, tunnel, signal, calls in progress), call history, received SMS with a copy button for one-time codes, a timeline of alerts and recoveries, and the configuration the bridge started with, secrets redacted. Each VoWiFi or VoLTE line's card also has a box to send an SMS from that line over IMS (`POST /api/lines/{id}/sms`, where `{id}` is the line's card id); the line's IMS agent splits a long text into parts and resends each part until the network confirms it. The request to the agent names the line too, and an agent serving another line refuses it (`502 wrong_line_agent`), so a stale line table cannot send from the wrong number. With `[sms].enabled = false` the box is not shown and the route answers `403 sms_disabled`. Apart from that it cannot place a call, restart a card or change anything: the only other writes are login and logout.
+The management web UI. Off unless `enabled = true`. It shows one card per line (registration, tunnel, signal, calls in progress), call history, received SMS (SMS Inbox) with a copy button for one-time codes, sent SMS (SMS Outbox) with each message's outcome, a timeline of alerts and recoveries, and the configuration the bridge started with, secrets redacted. Each VoWiFi or VoLTE line's card also has a box to send an SMS from that line over IMS (`POST /api/lines/{id}/sms`); the line's IMS agent stores the message as one `sms_outbox` row, whose `id` the answer returns, splits a long text into parts and resends each part until the network confirms it. The request to the agent names the line too, and an agent serving another line refuses it (`502 wrong_line_agent`), so a stale line table cannot send from the wrong number. With `[sms].enabled = false` the box is not shown and the route answers `403 sms_disabled`. Apart from that it cannot place a call, restart a card or change anything: the only other writes are login and logout.
 
 ```toml
 [webui]

@@ -522,7 +522,7 @@ pub(crate) fn run_telephony_side(
     // Same `[sms].db_path` sqlite file the circuit-switched daemon writes to
     // (WAL mode, see `store::schema`, is exactly what makes two independent
     // processes safely sharing one file work) — so VoWiFi SMS lands in the
-    // same `sms` table/history as AT-command SMS, not a separate store.
+    // same `sms_inbox` table/history as AT-command SMS, not a separate store.
     let store = StoreHandle::open(Path::new(&config.sms.db_path))
         .map_err(|e| BridgeError::Ims(format!("failed to open SMS store: {e}")))?;
     crate::store::events::install_sink(store.sender());
@@ -1773,9 +1773,22 @@ fn handle_connection(
             );
             return Ok(());
         }
+        ControlMessage::SmsSendReport { report } => {
+            // The outcome of an SMS this line sent: posted like a received
+            // text, to the same webhook, and recorded on its `sms_outbox` row.
+            sms::forward_outbox_report(
+                sms_runtime.handle(),
+                store_tx,
+                discord_client.clone(),
+                *report,
+                line_msisdn.map(str::to_string),
+                Some(reporter.clone()),
+            );
+            return Ok(());
+        }
         other => {
             return Err(BridgeError::Ims(format!(
-                "expected IncomingCall, StatusQuery, or SmsReceived as the first message on a control connection, got {other:?}"
+                "expected IncomingCall, StatusQuery, SmsReceived or SmsSendReport as the first message on a control connection, got {other:?}"
             )));
         }
     };
@@ -2047,7 +2060,7 @@ fn handle_connection(
 
 /// Persists a relayed VoWiFi `MESSAGE` and forwards it to Discord, via the
 /// same `sms::record_and_forward` the circuit-switched flow's AT-command SMS
-/// uses (`modules::mod`'s `BridgeEvent::SmsReceived` handler) — one `sms`
+/// uses (`modules::mod`'s `BridgeEvent::SmsReceived` handler) — one `sms_inbox`
 /// table, one forwarding/retry/status-update implementation, regardless of
 /// which transport the message arrived on. Runs on `sms_runtime`
 /// (`run_inner`'s dedicated small runtime, since this whole accept loop is

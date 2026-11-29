@@ -100,7 +100,7 @@ impl Rig {
         let id = conn.last_insert_rowid();
         let seen = jiff::Timestamp::now().as_second() - age_secs;
         conn.execute(
-            "UPDATE sms SET forwarding_status='failed', last_error='http_400', claimed_until=NULL, \
+            "UPDATE sms_inbox SET forwarding_status='failed', last_error='http_400', claimed_until=NULL, \
              first_seen_at=?1 WHERE id=?2",
             rusqlite::params![seen, id],
         )
@@ -111,7 +111,7 @@ impl Rig {
     fn row(&self, id: i64) -> (String, i64, Option<String>, Option<i64>) {
         self.conn()
             .query_row(
-                "SELECT forwarding_status, attempt_count, last_error, claimed_until FROM sms WHERE id=?1",
+                "SELECT forwarding_status, attempt_count, last_error, claimed_until FROM sms_inbox WHERE id=?1",
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
@@ -166,7 +166,7 @@ async fn receive(rig: &Rig, store: &StoreHandle, fwd: Option<SmsForwarder>, body
         let st: Option<String> = rig
             .conn()
             .query_row(
-                "SELECT forwarding_status FROM sms WHERE body=?1",
+                "SELECT forwarding_status FROM sms_inbox WHERE body=?1",
                 [body],
                 |r| r.get(0),
             )
@@ -191,7 +191,9 @@ async fn a_failed_text_is_recorded_then_delivered_once_by_a_sweep() {
     receive(&rig, &store, Some(rig.forwarder()), "first").await;
     let id: i64 = rig
         .conn()
-        .query_row("SELECT id FROM sms WHERE body='first'", [], |r| r.get(0))
+        .query_row("SELECT id FROM sms_inbox WHERE body='first'", [], |r| {
+            r.get(0)
+        })
         .unwrap();
     let (st, attempts, err, lease) = rig.row(id);
     assert_eq!(st, "failed");
@@ -279,7 +281,7 @@ async fn with_retry_disabled_nothing_is_ever_retried() {
     let eligible: i64 = rig
         .conn()
         .query_row(
-            "SELECT retry_eligible FROM sms WHERE body='once'",
+            "SELECT retry_eligible FROM sms_inbox WHERE body='once'",
             [],
             |r| r.get(0),
         )
@@ -309,7 +311,7 @@ async fn texts_received_without_a_webhook_are_skipped_forever() {
     // The insert goes through the store's writer thread, in the background.
     wait_until("the writer thread inserts the text", || {
         rig.conn()
-            .query_row("SELECT COUNT(*) FROM sms", [], |r| r.get::<_, i64>(0))
+            .query_row("SELECT COUNT(*) FROM sms_inbox", [], |r| r.get::<_, i64>(0))
             .unwrap()
             == 1
     })
@@ -320,7 +322,7 @@ async fn texts_received_without_a_webhook_are_skipped_forever() {
     assert_eq!(retry::sweep(&rig.forwarder(), &None).await.attempted, 0);
     let st: String = rig
         .conn()
-        .query_row("SELECT forwarding_status FROM sms", [], |r| r.get(0))
+        .query_row("SELECT forwarding_status FROM sms_inbox", [], |r| r.get(0))
         .unwrap();
     assert_eq!(st, "skipped");
     assert!(rig.bodies().await.is_empty());
@@ -399,12 +401,12 @@ async fn a_row_orphaned_by_a_crash_is_picked_up_once_its_lease_expires() {
     let now = jiff::Timestamp::now().as_second();
     let conn = rig.conn();
     conn.execute(
-        "UPDATE sms SET forwarding_status='pending', claimed_until=?1 WHERE id=?2",
+        "UPDATE sms_inbox SET forwarding_status='pending', claimed_until=?1 WHERE id=?2",
         rusqlite::params![now - 5, dead],
     )
     .unwrap();
     conn.execute(
-        "UPDATE sms SET forwarding_status='pending', claimed_until=?1 WHERE id=?2",
+        "UPDATE sms_inbox SET forwarding_status='pending', claimed_until=?1 WHERE id=?2",
         rusqlite::params![now + 100, live],
     )
     .unwrap();

@@ -89,8 +89,11 @@ re-bridging audio the modem has already decoded.
   retried (5 s doubling to 5 min) while the modem or reader cannot be
   reached; with SMS switched off the counter is left alone. Today messages are
   submitted from the web UI's line cards. `[sms].enabled = false` switches
-  sending off along with the rest of SMS.
-- SQLite store: calls (caller ID, line, duration, outcome), SMS, card slots and
+  sending off along with the rest of SMS. Each message is one row in the
+  store's `sms_outbox` table, with its outcome and how many parts were
+  confirmed, and the outcome is posted to the SMS Discord webhook like a
+  received text.
+- SQLite store: calls (caller ID, line, duration, outcome), received and sent SMS, card slots and
   per-slot network mode. sqlite-web is included for read-only browsing.
 - Discord webhooks: SMS as embeds, plus alerts for module/SIM lifecycle,
   registration loss, tunnel failure, missed calls, line discovery failure and Gm
@@ -98,7 +101,7 @@ re-bridging audio the modem has already decoded.
   and sends a recovery notice when the condition clears.
 - Prometheus metrics endpoint and a Grafana dashboard. See
   [observability.md](observability.md).
-- A web UI for line health, calls, SMS, events and the loaded config, with a
+- A web UI for line health, calls, SMS Inbox and SMS Outbox, events and the loaded config, with a
   box on each IMS line's card to send an SMS from it. Off by default. See [configuration.md](configuration.md#webui).
 
 ## Operation

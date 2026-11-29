@@ -5,9 +5,10 @@
 //! message, naming the line, over the agent's status port
 //! (`ControlMessage::SendSms`) — the
 //! same port, reached the same way, as `vowifi-status`, `volte-status` and the
-//! container healthcheck. The agent validates, splits and queues the message
-//! and answers at once; it then keeps the parts in memory and sends them
-//! until the network has confirmed every one (`ims::agent::sms_outbound`).
+//! container healthcheck. The agent validates and splits the message, stores
+//! it as one `sms_outbox` row and queues it, and answers with that row's id;
+//! it then keeps the parts in memory and sends them until the network has
+//! confirmed every one (`ims::agent::sms_outbound`).
 //! An agent that serves another line refuses the message, so an address
 //! that went stale (a line table rewritten under a running daemon) fails
 //! loudly instead of sending from the wrong number.
@@ -23,9 +24,11 @@ use std::time::Duration;
 
 /// How long to wait for the agent to accept the connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long to wait for its verdict. The agent answers from memory, without
-/// touching the network, so this only bounds an agent that is wedged.
-const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long to wait for its verdict. The agent answers without touching the
+/// network, but only once the message is stored, and that write may wait up
+/// to the store's 5 s busy timeout for the lock (another process writing). So
+/// this is twice that: it only bounds an agent that is wedged.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longest text accepted from the browser, in characters. Comfortably above
 /// what 255 concatenated parts can hold (255 × 153), so the agent's own
 /// split is what refuses an oversized message, with its own wording; this
@@ -43,8 +46,9 @@ pub enum AgentLookup {
 /// The agent's verdict, or why there was none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubmitOutcome {
+    /// `id` is the message's `sms_outbox` row.
     Accepted {
-        id: u64,
+        id: i64,
         parts: u32,
     },
     Rejected(String),

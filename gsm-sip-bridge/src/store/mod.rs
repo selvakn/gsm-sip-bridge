@@ -3,6 +3,7 @@ pub mod events;
 pub mod schema;
 pub mod slots;
 pub mod sms;
+pub mod sms_outbox;
 
 use crate::error::{BridgeError, BridgeResult};
 use crate::modules::at_commander::NetworkMode;
@@ -21,7 +22,7 @@ use std::time::Duration;
 /// it, and a VoWiFi call completing at the same moment as an unrelated write
 /// elsewhere would be silently dropped from history rather than merely
 /// delayed by a few milliseconds.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Which path carried a call or SMS: the circuit-switched daemon, or one of
 /// the VoWiFi agents (specs/014-vowifi-metrics-restore). Persisted as the
@@ -70,6 +71,19 @@ pub enum StoreCommand {
     InsertSms(sms::SmsRecord),
     UpdateSmsForwarding(sms::SmsForwardingUpdate),
     UpdateSmsForwardingByTime(sms::SmsForwardingByTimeUpdate),
+    /// Parts of a sent SMS the service centre has confirmed so far.
+    UpdateOutboxProgress {
+        id: i64,
+        parts_sent: u32,
+    },
+    /// The first part of a queued SMS is going out (`sms_outbox::mark_sending`).
+    MarkOutboxSending {
+        id: i64,
+    },
+    /// The outcome of a sent SMS as a whole.
+    FinishOutboxSms(sms_outbox::Completion),
+    /// The first Discord attempt for a sent SMS's outcome.
+    UpdateOutboxForwarding(sms_outbox::FirstAttempt),
     UpsertSlot {
         imei: String,
         usb_serial: String,
@@ -175,6 +189,27 @@ fn writer_loop(conn: Connection, rx: Receiver<StoreCommand>) {
             StoreCommand::UpdateSmsForwardingByTime(update) => {
                 if let Err(e) = sms::update_sms_forwarding_by_time(&conn, &update) {
                     tracing::error!(error = %e, "failed to update SMS forwarding status");
+                }
+            }
+            StoreCommand::MarkOutboxSending { id } => {
+                if let Err(e) = sms_outbox::mark_sending(&conn, id) {
+                    tracing::error!(error = %e, sms_id = id, "failed to mark a queued SMS sending");
+                }
+            }
+            StoreCommand::UpdateOutboxProgress { id, parts_sent } => {
+                if let Err(e) = sms_outbox::record_progress(&conn, id, parts_sent) {
+                    tracing::error!(error = %e, sms_id = id, "failed to record sent SMS progress");
+                }
+            }
+            StoreCommand::FinishOutboxSms(completion) => {
+                let now = jiff::Timestamp::now().as_second();
+                if let Err(e) = sms_outbox::finish(&conn, &completion, now) {
+                    tracing::error!(error = %e, sms_id = completion.id, "failed to record sent SMS outcome");
+                }
+            }
+            StoreCommand::UpdateOutboxForwarding(attempt) => {
+                if let Err(e) = sms_outbox::update_first_attempt(&conn, &attempt) {
+                    tracing::error!(error = %e, sms_id = attempt.id, "failed to update sent SMS forwarding status");
                 }
             }
             StoreCommand::UpsertSlot { imei, usb_serial } => {

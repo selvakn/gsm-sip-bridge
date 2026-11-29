@@ -191,6 +191,24 @@ pub async fn sms(State(state): State<WebuiState>, Query(params): Query<SmsParams
     }
 }
 
+/// `GET /api/sms/outbox`: the SMS sent from IMS lines, newest first, with the
+/// same filters and paging as `GET /api/sms`.
+pub async fn sms_outbox(
+    State(state): State<WebuiState>,
+    Query(params): Query<SmsParams>,
+) -> Response {
+    let filter = SmsFilter {
+        line: params.line,
+        q: params.q,
+    };
+    let page = Page::new(params.page, params.per_page);
+    let store = state.store.clone();
+    match blocking(move || store.list_sms_outbox(&filter, page)).await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(()) => store_unavailable(),
+    }
+}
+
 #[derive(Deserialize)]
 pub struct SendSmsBody {
     to: String,
@@ -198,8 +216,9 @@ pub struct SendSmsBody {
 }
 
 /// `POST /api/lines/{id}/sms`: hands one SMS to the line's IMS agent
-/// ([`super::sms_send`]). `202` once the agent has queued it (it is then sent
-/// and retried until every part is confirmed), `422` with the agent's reason
+/// ([`super::sms_send`]). `202` once the agent has stored and queued it, with
+/// `id` its `sms_outbox` row (it is then sent and retried until every part is
+/// confirmed, and the row shows how that ends), `422` with the agent's reason
 /// when it refused, `404` for a line that is not an IMS line, `502` when the
 /// agent could not be asked. With `[sms].enabled = false`, `403
 /// sms_disabled` before anything else, the body included, is looked at.

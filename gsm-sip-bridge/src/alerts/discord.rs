@@ -9,6 +9,7 @@
 use crate::alerts::{AlertCategory, CriticalEvent, CriticalEventKind};
 use crate::config::secret::Secret;
 use crate::error::{BridgeError, BridgeResult};
+use crate::store::sms_outbox::{OutboxReport, SendStatus};
 use std::time::Duration;
 
 const MAX_DESCRIPTION_LEN: usize = 4090;
@@ -121,11 +122,7 @@ impl DiscordClient {
         phone_number: Option<&str>,
         late: bool,
     ) -> Result<u16, PostError> {
-        let description = if body.len() > MAX_DESCRIPTION_LEN {
-            format!("{}…", &body[..MAX_DESCRIPTION_LEN])
-        } else {
-            body.to_string()
-        };
+        let description = truncate_description(body);
 
         let mut fields = vec![
             serde_json::json!({ "name": "Module", "value": module_id, "inline": true }),
@@ -160,6 +157,65 @@ impl DiscordClient {
             .await
     }
 
+    /// The outcome of an SMS this bridge sent (`sms_outbox`): green when the
+    /// service centre confirmed every part, red when it was given up. Shaped
+    /// like [`DiscordClient::forward_sms`]'s embed, with `To` for `Sender`,
+    /// and posted to the same `[sms]` webhook. `late` marks a retried post,
+    /// as there.
+    pub async fn forward_sms_report(
+        &self,
+        report: &OutboxReport,
+        phone_number: Option<&str>,
+        late: bool,
+    ) -> Result<u16, PostError> {
+        let sent = report.status == SendStatus::Sent;
+        let mut fields = vec![
+            serde_json::json!({ "name": "Module", "value": report.module_id, "inline": true }),
+            serde_json::json!({ "name": "To", "value": report.destination, "inline": true }),
+            serde_json::json!({ "name": "Phone", "value": phone_field(phone_number), "inline": true }),
+            // Two plain numbers, on every message, so a program reading the
+            // webhook need not parse an "n/N" string or miss the fields.
+            serde_json::json!({ "name": "Parts sent", "value": report.parts_sent.to_string(), "inline": true }),
+            serde_json::json!({ "name": "Parts total", "value": report.parts_total.to_string(), "inline": true }),
+        ];
+        if let Some(error) = report.error.as_deref().filter(|e| !e.is_empty()) {
+            fields.push(serde_json::json!({
+                "name": "Error",
+                "value": error.chars().take(1000).collect::<String>(),
+                "inline": false
+            }));
+        }
+        if late {
+            fields.push(serde_json::json!({
+                "name": "Originally finished",
+                "value": report.completed_at,
+                "inline": false
+            }));
+        }
+        let title = format!(
+            "{}SMS to {} {}",
+            if late { "[Late] " } else { "" },
+            report.destination,
+            if sent { "sent" } else { "not sent" }
+        );
+        // An empty `timestamp` is refused by Discord; a row finished before
+        // completion times were stored has none.
+        let mut embed = serde_json::json!({
+            "title": title,
+            "description": truncate_description(&report.body),
+            "color": if sent { 3066993 } else { 15158332 },
+            "fields": fields,
+            "footer": self.footer()
+        });
+        if !report.completed_at.is_empty() {
+            embed["timestamp"] = serde_json::json!(report.completed_at);
+        }
+        let payload = serde_json::json!({ "embeds": [embed] });
+
+        self.post_with_retry(self.webhook_url.expose_secret(), payload)
+            .await
+    }
+
     /// Generic critical-event alert (specs/022-discord-critical-alerts),
     /// used by every category except `Sms`. `webhook_url` is the already
     /// -resolved target (`alerts::resolve_webhook`'s result) — this method
@@ -176,11 +232,7 @@ impl DiscordClient {
         };
         let title = format!("{title_prefix}: {}", category_title(event.category));
 
-        let description = if event.description.len() > MAX_DESCRIPTION_LEN {
-            format!("{}…", &event.description[..MAX_DESCRIPTION_LEN])
-        } else {
-            event.description.clone()
-        };
+        let description = truncate_description(&event.description);
 
         let mut fields = vec![serde_json::json!({
             "name": "Category",
@@ -298,6 +350,20 @@ impl DiscordClient {
     }
 }
 
+/// An embed description of at most [`MAX_DESCRIPTION_LEN`] bytes, cut on a
+/// character boundary: slicing at a fixed byte offset panics inside a
+/// multi-byte character, which any non-Latin text longer than the limit has.
+fn truncate_description(text: &str) -> String {
+    if text.len() <= MAX_DESCRIPTION_LEN {
+        return text.to_string();
+    }
+    let mut end = MAX_DESCRIPTION_LEN;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
 /// The value for an embed's `Phone` field (specs/034-alert-identity, FR-005):
 /// the resolved number when present and non-empty, else the literal
 /// `unknown` — never a fabricated or empty-looking value.
@@ -318,5 +384,21 @@ fn category_title(category: AlertCategory) -> &'static str {
         AlertCategory::LineDiscoveryFailed => "VoWiFi Line Discovery Failed",
         AlertCategory::GmConnectionLost => "Carrier Signaling Connection Lost",
         AlertCategory::PcscfPoolExhausted => "VoWiFi P-CSCF Pool Exhausted",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_non_latin_description_is_cut_on_a_character_boundary() {
+        // Two-byte characters put byte MAX_DESCRIPTION_LEN - 1 mid-character
+        // once a one-byte prefix shifts them; a fixed byte slice panicked.
+        let text = format!("x{}", "я".repeat(MAX_DESCRIPTION_LEN));
+        let cut = truncate_description(&text);
+        assert!(cut.ends_with('…'));
+        assert!(cut.len() <= MAX_DESCRIPTION_LEN + '…'.len_utf8());
+        assert_eq!(truncate_description("short"), "short");
     }
 }

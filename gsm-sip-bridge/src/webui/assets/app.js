@@ -127,7 +127,8 @@
   var NAV = [
     ["overview", "Overview"],
     ["calls", "Calls"],
-    ["sms", "SMS"],
+    ["sms-inbox", "SMS Inbox"],
+    ["sms-outbox", "SMS Outbox"],
     ["events", "Events"],
     ["config", "Config"]
   ];
@@ -410,8 +411,9 @@
           if (r.status === 202) {
             var parts = r.body && r.body.parts;
             status.className = "form-status small ok";
-            status.textContent = "Queued as " + parts + " SMS" + (parts === 1 ? "" : " parts") +
-              ". The line keeps resending until the network confirms every part.";
+            status.textContent = "Queued as #" + (r.body && r.body.id) + ", " + parts + " SMS" +
+              (parts === 1 ? "" : " parts") +
+              ". The line keeps resending until the network confirms every part; SMS Outbox shows how it ends.";
             text.value = "";
             updateCounter();
           } else {
@@ -626,7 +628,8 @@
     sent: ["ok", "Forwarded"],
     failed: ["bad", "Forward failed"],
     pending: ["info", "Forwarding"],
-    skipped: ["stale", "Not forwarded"]
+    skipped: ["stale", "Not forwarded"],
+    abandoned: ["bad", "Forward abandoned"]
   };
 
   function smsCard(m) {
@@ -685,46 +688,98 @@
     };
   }
 
-  pages.sms = {
-    mount: function (container) {
-      var state = { page: 1 };
-      var results = el("div");
-      var line = lineSelect(function () { state.page = 1; load(); });
-      var search = el("input", { type: "search", placeholder: "Search sender or text", "aria-label": "Search" });
-      search.addEventListener("input", debounce(function () { state.page = 1; load(); }, 300));
-
-      container.appendChild(el("h1", { text: "SMS" }));
-      container.appendChild(el("div", { class: "filters" }, line, search));
-      container.appendChild(results);
-
-      var seq = 0;
-      function load() {
-        var mine = ++seq;
-        api("/api/sms" + query({ line: line.value, q: search.value, page: state.page })).then(function (data) {
-          if (mine !== seq) return;
-          if (pastTheEnd(state, data)) { load(); return; }
-          clear(results);
-          if (!data.items.length) {
-            results.appendChild(el("div", { class: "empty", text: "No messages match." }));
-            return;
-          }
-          var list = el("div", { class: "sms-list" });
-          data.items.forEach(function (m) { list.appendChild(smsCard(m)); });
-          results.appendChild(list);
-          results.appendChild(pager(data, function (p) { state.page = p; load(); }));
-        }).catch(function (err) { if (mine === seq) errorBanner(results, err); });
-      }
-
-      return {
-        refresh: function () {
-          // Leave the list alone while it is being read or copied from.
-          var selecting = window.getSelection && !window.getSelection().isCollapsed;
-          if (state.page === 1 && !selecting && document.activeElement !== search) load();
-          else if (!results.firstChild) load();
-        }
-      };
-    }
+  // How a sent SMS stands as a whole; resent parts are not shown.
+  var SEND = {
+    queued: ["info", "Queued"],
+    sending: ["info", "Sending"],
+    sent: ["ok", "Sent"],
+    failed: ["bad", "Not sent"]
   };
+
+  function outboxCard(m) {
+    var send = SEND[m.send_status] || ["stale", m.send_status];
+    var fwd = FORWARD[m.forwarding_status] || ["stale", m.forwarding_status];
+    var head = el("div", { class: "sms-head" },
+      el("span", { class: "from", text: m.destination }),
+      el("span", { text: "← " + m.module_id }),
+      el("span", { class: "chip", text: TRANSPORT[m.transport] || m.transport }),
+      el("span", { text: fmtTime(m.created_at) }),
+      el("span", { class: "badge " + send[0], text: send[1] }));
+    // Only a message split into several parts shows its part count.
+    if (m.parts_total > 1) {
+      head.appendChild(el("span", { class: "parts", text: m.parts_sent + "/" + m.parts_total + " parts sent" }));
+    }
+    // The outcome is posted only once the last part is out, so a `pending`
+    // notification of a message still queued or sending is not being
+    // forwarded yet: it gets no badge until then.
+    var unfinished = m.send_status === "queued" || m.send_status === "sending";
+    if (!(unfinished && m.forwarding_status === "pending")) {
+      head.appendChild(el("span", { class: "badge " + fwd[0], text: fwd[1] }));
+    }
+    var parts = [head, el("div", { class: "sms-body", text: m.body })];
+    if (m.send_status === "failed" && m.send_error) {
+      parts.push(el("div", { class: "sms-error small", text: m.send_error }));
+    }
+    return el("article", { class: "panel sms" + (m.send_status === "failed" ? " failed" : "") }, parts);
+  }
+
+  // The inbox and the outbox are the same page over different lists.
+  function smsListPage(opts) {
+    return {
+      mount: function (container) {
+        var state = { page: 1 };
+        var results = el("div");
+        var line = lineSelect(function () { state.page = 1; load(); });
+        var search = el("input", { type: "search", placeholder: opts.placeholder, "aria-label": "Search" });
+        search.addEventListener("input", debounce(function () { state.page = 1; load(); }, 300));
+
+        container.appendChild(el("h1", { text: opts.title }));
+        container.appendChild(el("div", { class: "filters" }, line, search));
+        container.appendChild(results);
+
+        var seq = 0;
+        function load() {
+          var mine = ++seq;
+          api(opts.endpoint + query({ line: line.value, q: search.value, page: state.page })).then(function (data) {
+            if (mine !== seq) return;
+            if (pastTheEnd(state, data)) { load(); return; }
+            clear(results);
+            if (!data.items.length) {
+              results.appendChild(el("div", { class: "empty", text: "No messages match." }));
+              return;
+            }
+            var list = el("div", { class: "sms-list" });
+            data.items.forEach(function (m) { list.appendChild(opts.card(m)); });
+            results.appendChild(list);
+            results.appendChild(pager(data, function (p) { state.page = p; load(); }));
+          }).catch(function (err) { if (mine === seq) errorBanner(results, err); });
+        }
+
+        return {
+          refresh: function () {
+            // Leave the list alone while it is being read or copied from.
+            var selecting = window.getSelection && !window.getSelection().isCollapsed;
+            if (state.page === 1 && !selecting && document.activeElement !== search) load();
+            else if (!results.firstChild) load();
+          }
+        };
+      }
+    };
+  }
+
+  pages["sms-inbox"] = smsListPage({
+    title: "SMS Inbox",
+    endpoint: "/api/sms",
+    placeholder: "Search sender or text",
+    card: smsCard
+  });
+
+  pages["sms-outbox"] = smsListPage({
+    title: "SMS Outbox",
+    endpoint: "/api/sms/outbox",
+    placeholder: "Search recipient or text",
+    card: outboxCard
+  });
 
   // -------------------------------------------------------------- calls --
 

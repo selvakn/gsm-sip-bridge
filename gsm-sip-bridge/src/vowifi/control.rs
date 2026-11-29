@@ -275,9 +275,10 @@ pub enum ControlMessage {
         destination: String,
         text: String,
     },
-    /// Agent A → requester: the message is queued. `id` names it in the
-    /// agent's log; `parts` is how many SMS it was split into.
-    SmsSubmitAccepted { id: u64, parts: u32 },
+    /// Agent A → requester: the message is queued. `id` is its `sms_outbox`
+    /// row, stored before this answer; `parts` is how many SMS it was split
+    /// into.
+    SmsSubmitAccepted { id: i64, parts: u32 },
     /// Agent A → requester: the message was not queued, and why — a bad
     /// number or text, a line that cannot send, or a full queue.
     SmsSubmitRejected { reason: String },
@@ -285,6 +286,14 @@ pub enum ControlMessage {
     /// serve; nothing was queued. `serves` is the agent's own line. A
     /// routing fault on the requester's side, not a verdict on the message.
     SmsSubmitWrongLine { serves: String },
+    /// Agent A → Agent B, on the control channel like `SmsReceived`: an SMS
+    /// this line sent has its outcome (every part confirmed, or given up).
+    /// Agent B posts it to Discord, as it does a received text, and records
+    /// the attempt on the message's `sms_outbox` row. Fire-and-forget: no
+    /// reply.
+    SmsSendReport {
+        report: Box<crate::store::sms_outbox::OutboxReport>,
+    },
 }
 
 impl ControlMessage {
@@ -314,7 +323,8 @@ impl ControlMessage {
             | ControlMessage::SendSms { .. }
             | ControlMessage::SmsSubmitAccepted { .. }
             | ControlMessage::SmsSubmitRejected { .. }
-            | ControlMessage::SmsSubmitWrongLine { .. } => None,
+            | ControlMessage::SmsSubmitWrongLine { .. }
+            | ControlMessage::SmsSendReport { .. } => None,
         }
     }
 }
@@ -439,6 +449,21 @@ mod tests {
             },
             ControlMessage::SmsSubmitWrongLine {
                 serves: "card-2".to_string(),
+            },
+            ControlMessage::SmsSendReport {
+                report: Box::new(crate::store::sms_outbox::OutboxReport {
+                    id: 12,
+                    module_id: "line-a".to_string(),
+                    destination: "+919000000001".to_string(),
+                    body: "Привет".to_string(),
+                    created_at: "2026-11-16T10:00:00+00:00".to_string(),
+                    completed_at: "2026-11-16T10:00:05+00:00".to_string(),
+                    transport: "vowifi".to_string(),
+                    status: crate::store::sms_outbox::SendStatus::Failed,
+                    parts_sent: 1,
+                    parts_total: 2,
+                    error: Some("part 2/2: refused".to_string()),
+                }),
             },
         ] {
             assert_eq!(roundtrip(&msg), msg);

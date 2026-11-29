@@ -89,7 +89,7 @@
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 28 },
       "targets": [
         { "expr": "rate(gsm_sip_bridge_sms_received_total[5m])", "legendFormat": "received {{module}}" },
-        { "expr": "rate(gsm_sip_bridge_sms_forwarded_total[5m])", "legendFormat": "forwarded {{outcome}}" }
+        { "expr": "rate(gsm_sip_bridge_sms_forwarded_total[5m])", "legendFormat": "forwarded {{direction}} {{outcome}}" }
       ]
     },
     {

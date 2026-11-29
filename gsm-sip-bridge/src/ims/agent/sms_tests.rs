@@ -22,6 +22,13 @@ struct SmsHarness {
     dedupe: Arc<Mutex<Dedupe>>,
     reassembly: Arc<Mutex<Reassembly>>,
     outbox: SharedOutbox,
+    /// Records sent SMS in a throwaway store and relays their outcomes to
+    /// `report_listener`, standing in for Agent B.
+    outbox_record: OutboxRecorder,
+    report_listener: TcpListener,
+    store: crate::store::StoreHandle,
+    db_path: std::path::PathBuf,
+    _dir: tempfile::TempDir,
     obs: observability::AgentObservability,
     progress: Arc<watchdog::Progress>,
 }
@@ -46,6 +53,22 @@ impl SmsHarness {
             "sip:pbx@example.test".into(),
             Transport::Vowifi,
         );
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("store.db");
+        let store = crate::store::StoreHandle::open(&db_path).unwrap();
+        let report_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let outbox_record = OutboxRecorder::from_parts(
+            db_path.to_string_lossy().into_owned(),
+            "sms-test",
+            Transport::Vowifi,
+            crate::store::sms_outbox::Forwarding {
+                forward: true,
+                retry_eligible: true,
+            },
+            report_listener.local_addr().unwrap(),
+            Duration::from_secs(2),
+            Some(store.sender()),
+        );
         Self {
             session,
             sink,
@@ -59,6 +82,11 @@ impl SmsHarness {
                 Duration::from_secs(crate::config::DEFAULT_SMS_RP_ACK_TIMEOUT_SEC),
                 crate::config::DEFAULT_SMS_OUTBOX_CAPACITY,
             ))),
+            outbox_record,
+            report_listener,
+            store,
+            db_path,
+            _dir: dir,
             obs,
             progress: Arc::new(watchdog::Progress::new("sms-test")),
         }
@@ -89,6 +117,7 @@ impl SmsHarness {
             dedupe: &self.dedupe,
             reassembly: &self.reassembly,
             outbox: &self.outbox,
+            outbox_record: &self.outbox_record,
             sms_delivery_report: true,
             sms_report_pcscf_route: true,
             originating_headers: Default::default(),
@@ -597,9 +626,12 @@ fn rp_answer_request(rp: &[u8]) -> SipRequest {
     SipRequest::try_parse(&raw).unwrap().unwrap().0
 }
 
-/// End to end through the production handlers: a queued SMS goes out as a
+/// End to end through the production handlers: a submission is stored as one
+/// `sms_outbox` row whose `id` the listener answers with, it goes out as a
 /// `MESSAGE` to the service centre carrying an RP-DATA, the `202` keeps it
-/// held, and only the RP-ACK the service centre sends back removes it.
+/// held, and only the RP-ACK the service centre sends back removes it — which
+/// records the confirmed part and the outcome on the row and hands the outcome
+/// to Agent B.
 #[test]
 fn a_submitted_sms_is_sent_to_the_smsc_and_released_only_by_its_rp_ack() {
     let mut h = SmsHarness::new();
@@ -609,15 +641,31 @@ fn a_submitted_sms_is_sent_to_the_smsc_and_released_only_by_its_rp_ack() {
         .cloned()
         .expect("the test session has an SMSC");
     h.outbox.lock().unwrap().set_smsc(Some(&smsc));
-    h.outbox
-        .lock()
+    let accepted = accept_sms(&h.outbox, &h.outbox_record, "+919000000001", "Hello").unwrap();
+    assert_eq!(accepted.parts, 1);
+    let row = |h: &SmsHarness| -> (String, u32, u32, String) {
+        let conn = rusqlite::Connection::open(&h.db_path).unwrap();
+        conn.query_row(
+            "SELECT send_status, parts_sent, parts_total, body FROM sms_outbox WHERE id = ?1",
+            [accepted.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
         .unwrap()
-        .submit("+919000000001", "Hello", Instant::now())
-        .unwrap();
+    };
+    assert_eq!(
+        row(&h),
+        ("queued".to_string(), 0, 1, "Hello".to_string()),
+        "the row exists before the answer, with the id the answer carries"
+    );
     let control_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
     h.with_dispatch_params(control_addr, |session, params, _, _| {
         drive_outbox(session, params);
     });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while row(&h).0 == "queued" && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(row(&h).0, "sending", "its part has gone out");
 
     let mut buf = [0u8; 4096];
     let n = h
@@ -662,10 +710,122 @@ fn a_submitted_sms_is_sent_to_the_smsc_and_released_only_by_its_rp_ack() {
     assert_eq!(h.outbox.lock().unwrap().len(), 0);
     // An RP-ACK is never relayed, and owes no delivery report of its own.
     h.expect_no_ack();
+
+    // The outcome reaches Agent B whole, without waiting on the store.
+    h.report_listener
+        .set_nonblocking(false)
+        .expect("blocking accept");
+    let (stream, _) = h.report_listener.accept().expect("the outcome relay");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let ControlMessage::SmsSendReport { report } = read_msg(&mut BufReader::new(stream)).unwrap()
+    else {
+        panic!("expected SmsSendReport");
+    };
+    assert_eq!(report.id, accepted.id);
+    assert_eq!(report.status, crate::store::sms_outbox::SendStatus::Sent);
+    assert_eq!((report.parts_sent, report.parts_total), (1, 1));
+    assert_eq!(report.destination, "+919000000001");
+    assert_eq!(report.module_id, "sms-test");
+
+    // And the row says so once the writer has caught up.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while row(&h).0 == "sending" && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(row(&h), ("sent".to_string(), 1, 1, "Hello".to_string()));
+    let _ = &h.store;
+}
+
+/// A store that cannot take the row refuses the submission: nothing is sent
+/// unrecorded, and nothing is queued.
+#[test]
+fn a_submission_the_store_cannot_record_is_refused() {
+    let h = SmsHarness::new();
+    let smsc = h.session.smsc().cloned().unwrap();
+    h.outbox.lock().unwrap().set_smsc(Some(&smsc));
+    let broken = OutboxRecorder::from_parts(
+        "/nonexistent/dir/store.db".into(),
+        "sms-test",
+        Transport::Vowifi,
+        Default::default(),
+        "127.0.0.1:9".parse().unwrap(),
+        Duration::from_millis(10),
+        None,
+    );
+    let refused = accept_sms(&h.outbox, &broken, "+919000000001", "Hello").unwrap_err();
+    assert!(refused.contains("could not be recorded"), "{refused}");
+    assert!(h.outbox.lock().unwrap().is_empty());
+}
+
+/// A restarted agent finds the rows its predecessor was still sending and
+/// fails them, handing each outcome on.
+#[test]
+fn a_restarted_agent_fails_what_its_predecessor_left_sending() {
+    let h = SmsHarness::new();
+    let smsc = h.session.smsc().cloned().unwrap();
+    h.outbox.lock().unwrap().set_smsc(Some(&smsc));
+    let accepted = accept_sms(&h.outbox, &h.outbox_record, "+919000000001", "Hello").unwrap();
+    // The predecessor dies here; its successor starts on the same store.
+    h.outbox_record.fail_interrupted();
+    let (stream, _) = h.report_listener.accept().expect("the outcome relay");
+    let ControlMessage::SmsSendReport { report } = read_msg(&mut BufReader::new(stream)).unwrap()
+    else {
+        panic!("expected SmsSendReport");
+    };
+    assert_eq!(report.id, accepted.id);
+    assert_eq!(report.status, crate::store::sms_outbox::SendStatus::Failed);
+    assert_eq!(
+        report.error.as_deref(),
+        Some(crate::store::sms_outbox::INTERRUPTED_ERROR)
+    );
+}
+
+/// After a bridge restart the bridge has already failed the message
+/// (`fail_unfinished`); the line's agent, when it starts, relays its outcome
+/// once and leaves nothing for a later start.
+#[test]
+fn a_starting_agent_relays_what_the_bridge_failed_at_its_start() {
+    use crate::store::sms_outbox::{self, Forwarding, SendStatus, INTERRUPTED_ERROR};
+    let h = SmsHarness::new();
+    let smsc = h.session.smsc().cloned().unwrap();
+    h.outbox.lock().unwrap().set_smsc(Some(&smsc));
+    let accepted = accept_sms(&h.outbox, &h.outbox_record, "+919000000001", "Hello").unwrap();
+    // The whole bridge stops here; at its next start, before any agent:
+    let on = Forwarding {
+        forward: true,
+        retry_eligible: true,
+    };
+    let conn = rusqlite::Connection::open(&h.db_path).unwrap();
+    assert_eq!(
+        sms_outbox::fail_unfinished(&conn, "2026-11-16T11:00:00+00:00", on, 1_800_000_000).unwrap(),
+        1
+    );
+
+    h.outbox_record.fail_interrupted();
+    let (stream, _) = h.report_listener.accept().expect("the outcome relay");
+    let ControlMessage::SmsSendReport { report } = read_msg(&mut BufReader::new(stream)).unwrap()
+    else {
+        panic!("expected SmsSendReport");
+    };
+    assert_eq!(report.id, accepted.id);
+    assert_eq!(report.status, SendStatus::Failed);
+    assert_eq!(report.error.as_deref(), Some(INTERRUPTED_ERROR));
+
+    // Claimed: a second start relays nothing.
+    h.outbox_record.fail_interrupted();
+    h.report_listener.set_nonblocking(true).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        h.report_listener.accept().is_err(),
+        "the outcome was relayed twice"
+    );
 }
 
 /// The agent sends only from its own line: a `SendSms` naming another line
-/// (a submitter that reached the wrong agent) is refused and queues nothing.
+/// (a submitter that reached the wrong agent) is refused, and neither stores
+/// nor queues anything.
 #[test]
 fn an_sms_submission_for_another_line_is_refused_and_not_queued() {
     let h = SmsHarness::new();
@@ -676,14 +836,20 @@ fn an_sms_submission_for_another_line_is_refused_and_not_queued() {
         .expect("the test session has an SMSC");
     h.outbox.lock().unwrap().set_smsc(Some(&smsc));
 
+    let rows = |h: &SmsHarness| -> i64 {
+        rusqlite::Connection::open(&h.db_path)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM sms_outbox", [], |r| r.get(0))
+            .unwrap()
+    };
     let reply = answer_send_sms(
         "card-1",
         true,
         &h.outbox,
+        &h.outbox_record,
         "card-2",
         "+919000000001",
         "Hello",
-        Instant::now(),
     );
     assert_eq!(
         reply,
@@ -693,24 +859,31 @@ fn an_sms_submission_for_another_line_is_refused_and_not_queued() {
     );
     assert!(h.outbox.lock().unwrap().is_empty());
 
+    assert_eq!(rows(&h), 0, "nothing is stored for another line");
+
     let reply = answer_send_sms(
         "card-1",
         true,
         &h.outbox,
+        &h.outbox_record,
         "card-1",
         "+919000000001",
         "Hello",
-        Instant::now(),
     );
-    assert_eq!(reply, ControlMessage::SmsSubmitAccepted { id: 1, parts: 1 });
+    assert_eq!(
+        reply,
+        ControlMessage::SmsSubmitAccepted { id: 1, parts: 1 },
+        "the id is the first sms_outbox row's"
+    );
     assert_eq!(h.outbox.lock().unwrap().len(), 1);
+    assert_eq!(rows(&h), 1);
 }
 
 /// `[sms].enabled = false` switches sending off at the agent itself, so no
-/// submitter can send around it: the request is refused and nothing is
-/// queued.
+/// submitter can send around it: the request is refused, nothing is queued
+/// and nothing is stored.
 #[test]
-fn an_sms_submission_is_refused_and_not_queued_when_sms_is_switched_off() {
+fn an_sms_submission_is_refused_and_not_stored_when_sms_is_switched_off() {
     let h = SmsHarness::new();
     let smsc = h
         .session
@@ -723,10 +896,10 @@ fn an_sms_submission_is_refused_and_not_queued_when_sms_is_switched_off() {
         "card-1",
         false,
         &h.outbox,
+        &h.outbox_record,
         "card-1",
         "+919000000001",
         "Hello",
-        Instant::now(),
     );
     assert_eq!(
         reply,
@@ -735,6 +908,11 @@ fn an_sms_submission_is_refused_and_not_queued_when_sms_is_switched_off() {
         }
     );
     assert!(h.outbox.lock().unwrap().is_empty());
+    let rows: i64 = rusqlite::Connection::open(&h.db_path)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM sms_outbox", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 0);
 }
 
 /// The line continues the SIM's counter when its first registration read

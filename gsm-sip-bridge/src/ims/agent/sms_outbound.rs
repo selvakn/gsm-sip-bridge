@@ -72,13 +72,23 @@
 //!
 //! # Ownership
 //!
-//! The status listener thread accepts submissions ([`Outbox::submit`], from
-//! a `ControlMessage::SendSms`, whoever sent it) and answers at once; the
-//! dispatch loop, sole owner of the registration, does all the sending and
-//! answer matching. Both reach the [`Outbox`] through one mutex, held only
-//! for bookkeeping and the non-blocking writes of a pass. Nothing here
-//! survives the agent process: a restart loses whatever was still
-//! unconfirmed, which is logged when it was accepted.
+//! The status listener thread accepts submissions (a `ControlMessage::SendSms`,
+//! whoever sent it) and answers at once: [`Outbox::prepare`] validates and
+//! splits the text, the listener stores the message as one `sms_outbox` row
+//! (`store::sms_outbox`, `queued`), and [`Outbox::enqueue`] queues it under
+//! that row's `id`. The dispatch loop, sole owner of the registration, does all the
+//! sending and answer matching. Both reach the [`Outbox`] through one mutex,
+//! held only for bookkeeping and the non-blocking writes of a pass, never
+//! across a store write.
+//!
+//! What the store needs to hear comes out as [`OutboxEvent`]s
+//! ([`Outbox::take_events`]): a message's first part about to go out (it is
+//! `sending` from then on, no longer `queued`: at most
+//! [`MAX_PARTS_IN_FLIGHT`] parts of all the line's messages are out at once,
+//! so a message may wait its turn), a part confirmed, and a message finished,
+//! sent or given up. The parts themselves live only in memory: a restart loses
+//! whatever was still unconfirmed, and the next agent marks those rows failed
+//! (`store::sms_outbox::fail_interrupted`).
 
 use super::sms_counter::TpMrWriter;
 use crate::ims::sms_codec::PhoneNumber;
@@ -157,11 +167,61 @@ fn refusal_reason(cause: Option<u8>, tp_fcs: Option<u8>) -> String {
 /// (sends, matches answers).
 pub(crate) type SharedOutbox = Arc<Mutex<Outbox>>;
 
-/// What a successful [`Outbox::submit`] tells the caller.
+/// What a successful [`Outbox::enqueue`] tells the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Accepted {
-    pub(crate) id: u64,
+    pub(crate) id: i64,
     pub(crate) parts: usize,
+}
+
+/// A message [`Outbox::prepare`] found sendable, split and encoded, waiting
+/// for its store `id` before [`Outbox::enqueue`] queues it.
+#[derive(Debug)]
+pub(crate) struct Prepared {
+    destination: PhoneNumber,
+    text: String,
+    parts: Vec<SubmitPart>,
+}
+
+impl Prepared {
+    pub(crate) fn parts(&self) -> usize {
+        self.parts.len()
+    }
+
+    pub(crate) fn destination(&self) -> String {
+        self.destination.to_string()
+    }
+
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+}
+
+/// What the store must record, in the order it happened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OutboxEvent {
+    /// The first part of message `id` is about to go out: it is no longer
+    /// waiting its turn behind other messages' parts.
+    Started { id: i64 },
+    /// The service centre confirmed another part of message `id`; `parts_sent`
+    /// parts are now confirmed. A part confirmed again after a resend is not
+    /// counted twice.
+    Progress { id: i64, parts_sent: u32 },
+    /// Message `id` left memory: every part confirmed, or given up.
+    Finished(Finished),
+}
+
+/// A message's outcome, with what its notification needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Finished {
+    pub(crate) id: i64,
+    pub(crate) destination: String,
+    pub(crate) text: String,
+    pub(crate) created_at: String,
+    pub(crate) parts_sent: u32,
+    pub(crate) parts_total: u32,
+    /// `None` when every part was confirmed; why it was given up otherwise.
+    pub(crate) error: Option<String>,
 }
 
 /// The service centre's RP-layer verdict on one submitted part, as
@@ -219,17 +279,45 @@ struct Part {
 }
 
 struct Message {
-    id: u64,
+    /// The message's `sms_outbox` row.
+    id: i64,
     destination: PhoneNumber,
+    /// As typed, for the outcome's notification.
+    text: String,
+    /// When it was queued (RFC 3339), likewise.
+    created_at: String,
     parts: Vec<Part>,
     /// Set when a part ran out of attempts or was refused for good; the
     /// message is dropped at the end of the call that set it.
     failed: Option<String>,
+    /// Some part has been handed to the network ([`OutboxEvent::Started`]).
+    started: bool,
 }
 
 impl Message {
     fn label(&self, index: usize) -> String {
         format!("{}/{}", index + 1, self.parts.len())
+    }
+
+    fn confirmed(&self) -> u32 {
+        let n = self
+            .parts
+            .iter()
+            .filter(|p| p.state == PartState::Confirmed)
+            .count();
+        u32::try_from(n).unwrap_or(u32::MAX)
+    }
+
+    fn finished(&self, error: Option<String>) -> OutboxEvent {
+        OutboxEvent::Finished(Finished {
+            id: self.id,
+            destination: self.destination.to_string(),
+            text: self.text.clone(),
+            created_at: self.created_at.clone(),
+            parts_sent: self.confirmed(),
+            parts_total: u32::try_from(self.parts.len()).unwrap_or(u32::MAX),
+            error,
+        })
     }
 }
 
@@ -237,7 +325,9 @@ impl Message {
 pub(crate) struct Outbox {
     messages: VecDeque<Message>,
     smsc: Option<PhoneNumber>,
-    next_id: u64,
+    events: Vec<OutboxEvent>,
+    #[cfg(test)]
+    next_test_id: i64,
     /// The TP-MR the next part sent gets: one above the SIM's counter
     /// ([`Outbox::continue_sim_counter`]), or a random start without it.
     next_tp_mr: u8,
@@ -268,7 +358,9 @@ impl Outbox {
             capacity,
             messages: VecDeque::new(),
             smsc: None,
-            next_id: 1,
+            events: Vec::new(),
+            #[cfg(test)]
+            next_test_id: 1,
             next_tp_mr: rand::random(),
             tp_mr_writer: None,
             next_rp_mr: rand::random(),
@@ -310,15 +402,22 @@ impl Outbox {
         self.messages.is_empty()
     }
 
-    /// Validates, encodes and queues one message. Errors are worded to be
-    /// passed on as they are to whoever submitted it: a bad number, an empty
-    /// or oversized text, a line that cannot send, or a full outbox.
-    pub(crate) fn submit(
-        &mut self,
-        destination: &str,
-        text: &str,
-        now: Instant,
-    ) -> Result<Accepted, String> {
+    /// What happened since the last call, for the store, oldest first.
+    pub(crate) fn take_events(&mut self) -> Vec<OutboxEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// Validates and splits one message without queueing it. Errors are
+    /// worded to be passed on as they are to whoever submitted it: a bad
+    /// number, an empty or oversized text, a line that cannot send, or a full
+    /// outbox.
+    ///
+    /// The caller stores the message and then calls [`Outbox::enqueue`] with
+    /// its `id`, releasing the lock in between so a slow store never holds up
+    /// the dispatch loop. Only the status listener prepares and enqueues, one
+    /// submission at a time, and the dispatch loop only ever removes
+    /// messages, so the capacity checked here still holds at the enqueue.
+    pub(crate) fn prepare(&mut self, destination: &str, text: &str) -> Result<Prepared, String> {
         let destination = PhoneNumber::parse(destination)?;
         if self.smsc.is_none() {
             return Err(
@@ -338,8 +437,26 @@ impl Outbox {
         if parts.len() > 1 {
             self.next_reference = self.next_reference.wrapping_add(1);
         }
-        let id = self.next_id;
-        self.next_id += 1;
+        Ok(Prepared {
+            destination,
+            text: text.to_string(),
+            parts,
+        })
+    }
+
+    /// Queues a prepared message under its store `id`.
+    pub(crate) fn enqueue(
+        &mut self,
+        prepared: Prepared,
+        id: i64,
+        created_at: String,
+        now: Instant,
+    ) -> Accepted {
+        let Prepared {
+            destination,
+            text,
+            parts,
+        } = prepared;
         let parts: Vec<Part> = parts
             .into_iter()
             .map(|body| Part {
@@ -363,10 +480,27 @@ impl Outbox {
         self.messages.push_back(Message {
             id,
             destination,
+            text,
+            created_at,
             parts,
             failed: None,
+            started: false,
         });
-        Ok(accepted)
+        accepted
+    }
+
+    /// [`Outbox::prepare`] and [`Outbox::enqueue`] with a made-up id.
+    #[cfg(test)]
+    pub(crate) fn submit(
+        &mut self,
+        destination: &str,
+        text: &str,
+        now: Instant,
+    ) -> Result<Accepted, String> {
+        let prepared = self.prepare(destination, text)?;
+        let id = self.next_test_id;
+        self.next_test_id += 1;
+        Ok(self.enqueue(prepared, id, "2026-11-16T10:00:00+00:00".into(), now))
     }
 
     /// One dispatch pass: retries what timed out, then sends whatever is
@@ -423,6 +557,10 @@ impl Outbox {
                     );
                     continue;
                 };
+                if !message.started {
+                    message.started = true;
+                    self.events.push(OutboxEvent::Started { id: message.id });
+                }
                 let rp_mr = next_free(&mut self.next_rp_mr, &in_flight, &remembered);
                 let label = message.label(index);
                 let part = &mut message.parts[index];
@@ -545,6 +683,10 @@ impl Outbox {
             match answer {
                 SubmitAnswer::Ack { .. } => {
                     message.parts[index].state = PartState::Confirmed;
+                    self.events.push(OutboxEvent::Progress {
+                        id: message.id,
+                        parts_sent: message.confirmed(),
+                    });
                     tracing::info!(
                         sms_id = message.id,
                         part = %message.label(index),
@@ -585,6 +727,10 @@ impl Outbox {
         match answer {
             SubmitAnswer::Ack { .. } => {
                 message.parts[index].state = PartState::Confirmed;
+                self.events.push(OutboxEvent::Progress {
+                    id: message.id,
+                    parts_sent: message.confirmed(),
+                });
                 tracing::info!(
                     sms_id = message.id,
                     part = %message.label(index),
@@ -597,6 +743,10 @@ impl Outbox {
                 ..
             } if carried_rd => {
                 message.parts[index].state = PartState::Confirmed;
+                self.events.push(OutboxEvent::Progress {
+                    id: message.id,
+                    parts_sent: message.confirmed(),
+                });
                 tracing::info!(
                     sms_id = message.id,
                     part = %message.label(index),
@@ -676,12 +826,14 @@ impl Outbox {
     }
 
     fn drop_confirmed(&mut self) {
+        let events = &mut self.events;
         self.messages.retain(|message| {
             let done = message
                 .parts
                 .iter()
                 .all(|p| p.state == PartState::Confirmed);
             if done {
+                events.push(message.finished(None));
                 tracing::info!(
                     sms_id = message.id,
                     destination = %message.destination,
@@ -694,15 +846,13 @@ impl Outbox {
     }
 
     fn drop_failed(&mut self) {
+        let events = &mut self.events;
         self.messages.retain(|message| {
             let Some(reason) = &message.failed else {
                 return true;
             };
-            let confirmed = message
-                .parts
-                .iter()
-                .filter(|p| p.state == PartState::Confirmed)
-                .count();
+            let confirmed = message.confirmed();
+            events.push(message.finished(Some(reason.clone())));
             tracing::error!(
                 sms_id = message.id,
                 destination = %message.destination,
@@ -1126,7 +1276,7 @@ mod tests {
     fn a_permanent_rp_cause_fails_the_message_without_a_retry() {
         let mut o = outbox();
         let now = Instant::now();
-        o.submit("+919000000001", &"x".repeat(200), now).unwrap();
+        let accepted = o.submit("+919000000001", &"x".repeat(200), now).unwrap();
         let mut sent = Vec::new();
         service(&mut o, now, &mut sent, true);
         assert_eq!(sent.len(), 2);
@@ -1148,8 +1298,20 @@ mod tests {
         assert_eq!(o.len(), 0, "the message left memory at once");
         service(&mut o, now + RETRY_MAX_BACKOFF, &mut sent, true);
         assert_eq!(sent.len(), 2, "nothing was sent again");
-        assert!(refusal_reason(Some(50), None)
-            .contains("RP-Cause 50, requested facility not subscribed"));
+        let events = o.take_events();
+        let [OutboxEvent::Started { .. }, OutboxEvent::Progress { .. }, OutboxEvent::Finished(done)] =
+            events.as_slice()
+        else {
+            panic!("expected the start, progress, then the outcome, got {events:?}");
+        };
+        assert_eq!(done.id, accepted.id);
+        assert_eq!((done.parts_sent, done.parts_total), (1, 2));
+        let error = done.error.as_deref().unwrap();
+        assert!(error.contains("part 2/2"), "{error}");
+        assert!(
+            error.contains("RP-Cause 50, requested facility not subscribed"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1229,6 +1391,11 @@ mod tests {
             timed_out + RETRY_INITIAL_BACKOFF
         ));
         assert_eq!(o.len(), 0);
+        let events = o.take_events();
+        assert!(
+            matches!(events.last(), Some(OutboxEvent::Finished(done)) if done.error.is_none()),
+            "{events:?}"
+        );
     }
 
     #[test]
@@ -1335,5 +1502,182 @@ mod tests {
         assert_eq!(backoff_after(1), RETRY_INITIAL_BACKOFF);
         assert_eq!(backoff_after(2), RETRY_INITIAL_BACKOFF * 2);
         assert_eq!(backoff_after(MAX_SUBMIT_ATTEMPTS), RETRY_MAX_BACKOFF);
+    }
+
+    #[test]
+    fn each_confirmed_part_and_the_outcome_are_reported_once() {
+        let mut o = outbox();
+        let now = Instant::now();
+        let accepted = o.submit("+919000000001", &"x".repeat(200), now).unwrap();
+        assert!(o.take_events().is_empty(), "queueing is not progress");
+        let mut sent = Vec::new();
+        service(&mut o, now, &mut sent, true);
+        assert_eq!(
+            o.take_events(),
+            vec![OutboxEvent::Started { id: accepted.id }],
+            "started once, however many parts went out"
+        );
+        let first = SubmitAnswer::Ack {
+            rp_mr: rp_mr(&sent[0].rp_data),
+        };
+        assert!(o.on_rp_answer(first, now));
+        // A repeated RP-ACK for a part already confirmed matches nothing.
+        assert!(!o.on_rp_answer(first, now));
+        assert_eq!(
+            o.take_events(),
+            vec![OutboxEvent::Progress {
+                id: accepted.id,
+                parts_sent: 1
+            }]
+        );
+        assert!(o.on_rp_answer(
+            SubmitAnswer::Ack {
+                rp_mr: rp_mr(&sent[1].rp_data)
+            },
+            now
+        ));
+        let events = o.take_events();
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0],
+            OutboxEvent::Progress {
+                id: accepted.id,
+                parts_sent: 2
+            }
+        );
+        let OutboxEvent::Finished(done) = &events[1] else {
+            panic!("expected the outcome, got {events:?}");
+        };
+        assert_eq!(done.id, accepted.id);
+        assert_eq!((done.parts_sent, done.parts_total), (2, 2));
+        assert_eq!(done.error, None);
+        assert_eq!(done.destination, "+919000000001");
+        assert_eq!(done.text, "x".repeat(200));
+        assert!(o.take_events().is_empty());
+    }
+
+    #[test]
+    fn a_message_behind_a_full_window_starts_only_when_its_first_part_goes_out() {
+        let mut o = outbox();
+        let now = Instant::now();
+        let long = o
+            .submit("+919000000001", &"y".repeat(153 * MAX_PARTS_IN_FLIGHT), now)
+            .unwrap();
+        let next = o.submit("+919000000002", "Hi", now).unwrap();
+        let mut sent = Vec::new();
+        service(&mut o, now, &mut sent, true);
+        assert_eq!(sent.len(), MAX_PARTS_IN_FLIGHT);
+        assert_eq!(
+            o.take_events(),
+            vec![OutboxEvent::Started { id: long.id }],
+            "the second message waits its turn, still queued"
+        );
+        assert!(o.on_rp_answer(
+            SubmitAnswer::Ack {
+                rp_mr: rp_mr(&sent[0].rp_data)
+            },
+            now
+        ));
+        service(&mut o, now, &mut sent, true);
+        assert_eq!(sent.len(), MAX_PARTS_IN_FLIGHT + 1);
+        assert_eq!(
+            o.take_events(),
+            vec![
+                OutboxEvent::Progress {
+                    id: long.id,
+                    parts_sent: 1
+                },
+                OutboxEvent::Started { id: next.id },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_late_rp_ack_to_an_earlier_attempt_is_reported_as_progress_and_outcome() {
+        let mut o = outbox();
+        let start = Instant::now();
+        let accepted = o.submit("+919000000001", "Hi", start).unwrap();
+        let mut sent = Vec::new();
+        service(&mut o, start, &mut sent, true);
+        assert_eq!(
+            o.take_events(),
+            vec![OutboxEvent::Started { id: accepted.id }]
+        );
+        // No SIP answer in time: a retry is scheduled, then the first
+        // attempt's RP-ACK arrives during the backoff.
+        let timed_out = start + SIP_ANSWER_TIMEOUT;
+        service(&mut o, timed_out, &mut sent, true);
+        assert!(o.on_rp_answer(
+            SubmitAnswer::Ack {
+                rp_mr: rp_mr(&sent[0].rp_data)
+            },
+            timed_out
+        ));
+        let events = o.take_events();
+        assert_eq!(
+            events[0],
+            OutboxEvent::Progress {
+                id: accepted.id,
+                parts_sent: 1
+            }
+        );
+        let [_, OutboxEvent::Finished(done)] = events.as_slice() else {
+            panic!("expected progress then the outcome, got {events:?}");
+        };
+        assert_eq!((done.parts_sent, done.parts_total), (1, 1));
+        assert_eq!(done.error, None);
+    }
+
+    #[test]
+    fn a_resent_part_is_counted_once_and_a_given_up_message_reports_its_progress() {
+        let mut o = outbox();
+        let mut now = Instant::now();
+        let accepted = o.submit("+919000000001", &"x".repeat(200), now).unwrap();
+        let mut sent = Vec::new();
+        service(&mut o, now, &mut sent, true);
+        assert_eq!(
+            o.take_events(),
+            vec![OutboxEvent::Started { id: accepted.id }]
+        );
+        // Part 1 is refused once, resent and then confirmed.
+        assert!(o.on_rp_answer(
+            SubmitAnswer::Error {
+                rp_mr: rp_mr(&sent[0].rp_data),
+                cause: Some(41),
+                tp_fcs: None,
+            },
+            now
+        ));
+        now += RETRY_INITIAL_BACKOFF;
+        service(&mut o, now, &mut sent, true);
+        assert!(o.on_rp_answer(
+            SubmitAnswer::Ack {
+                rp_mr: rp_mr(&sent.last().unwrap().rp_data)
+            },
+            now
+        ));
+        assert_eq!(
+            o.take_events(),
+            vec![OutboxEvent::Progress {
+                id: accepted.id,
+                parts_sent: 1
+            }]
+        );
+        // Part 2 never gets an answer, and runs out of attempts. Each attempt
+        // takes two passes: one notices its timeout, the next resends it.
+        for _ in 0..2 * MAX_SUBMIT_ATTEMPTS {
+            now += RETRY_MAX_BACKOFF;
+            service(&mut o, now, &mut sent, true);
+        }
+        assert_eq!(o.len(), 0);
+        let events = o.take_events();
+        let [OutboxEvent::Finished(done)] = events.as_slice() else {
+            panic!("expected only the outcome, got {events:?}");
+        };
+        assert_eq!((done.parts_sent, done.parts_total), (1, 2));
+        assert!(done
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("part 2/2")));
     }
 }

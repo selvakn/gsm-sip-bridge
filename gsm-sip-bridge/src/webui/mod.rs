@@ -149,6 +149,7 @@ pub fn router(state: WebuiState) -> Router {
         .route("/api/logout", post(auth::logout))
         .route("/api/overview", get(api::overview))
         .route("/api/sms", get(api::sms))
+        .route("/api/sms/outbox", get(api::sms_outbox))
         .route("/api/lines/{id}/sms", post(api::send_sms))
         .route("/api/events", get(api::events))
         .route("/api/config", get(api::config))

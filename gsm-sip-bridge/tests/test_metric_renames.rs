@@ -32,7 +32,7 @@ fn init_metrics() {
         .with_label_values(&["test", "cs"])
         .inc();
     metrics::SMS_FORWARDED_TOTAL
-        .with_label_values(&["test", "sent", "cs"])
+        .with_label_values(&["test", "sent", "cs", "inbound"])
         .inc();
     metrics::SMS_DB_WRITES_TOTAL
         .with_label_values(&["success"])
