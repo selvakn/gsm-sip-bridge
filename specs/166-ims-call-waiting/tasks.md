@@ -208,13 +208,13 @@ description: "Task list for call waiting on a VoWiFi/VoLTE line"
 - [X] T064 [P] `RELEASE_NOTES.md`: an entry under the next versioned `## vX.Y.Z` heading (never `Unreleased`), with only the feature name bolded (memory: release-notes bold scope). Mention the `503`→`486` change for a busy dial-out, which applies even with the setting off.
 - [X] T065 Traceability: add a "Requirement → test" table at the end of this file, covering FR-001 to FR-021 and SC-004, with each test name from the tasks above. Any FR without a test is a gap to fix, not a note.
 - [ ] T066 Live verification per `specs/166-ims-call-waiting/quickstart.md`, on the Jio Pi (VoWiFi) and the local Vodafone rig. Record results with timestamps in IST, and no real numbers (CLAUDE.md), in `specs/166-ims-call-waiting/live-verification.md`. Cover SC-001, SC-002, SC-003, SC-005 and SC-006. A scenario that could not be run is listed as not run, with the reason.
-- [ ] T067 Pre-PR self-review: run the `CLAUDE.md` checklist ("Before planning and before every PR") over the whole diff, and `docs/greptile-review-learnings.md` Part 1. Specifically:
+- [X] T067 Pre-PR self-review: run the `CLAUDE.md` checklist ("Before planning and before every PR") over the whole diff, and `docs/greptile-review-learnings.md` Part 1. Specifically:
   - every reader and copy of `calls`, `busy()`, `CarrierLegState`, `DialogInfo.cseq`;
   - the next BYE, UPDATE and re-INVITE after a Gm switch, for both calls;
   - each new guard and thread: who closes it on error or shutdown.
 
   Record anything new in the learnings doc.
-- [ ] T068 Final `make format && make lint && make test` plus the pjsip-linked run, on the branch rebased on `origin/main`. Put the counts in the PR description.
+- [X] T068 Final `make format && make lint && make test` plus the pjsip-linked run, on the branch rebased on `origin/main`. Put the counts in the PR description.
 
 ---
 
@@ -286,3 +286,4 @@ Within each story, tests come first and must fail. Then the implementation, then
 | SC-004 both off = today | every pre-existing test passes with only mechanical updates (`make test` 3669 passed); `hold::tests::with_propagate_hold_off_a_phone_hold_sends_nothing` |
 
 Gaps, not fixed: FR-018's log fields are not asserted by a test; the T029/T061 pjsip-linked tests are not written (see deviations). Live verification (T066) covers both.
+- **T068** (ticked, with the amr-linked gap from T001): on `2517f07` rebased on `origin/main` (`ffb7e27`): `make format && make lint && make test` 3674 passed, 0 failed, 11 ignored; `cargo test -p gsm-sip-bridge --features pjsip-linked --lib -- vowifi:: ims::` 1434 passed, 0 failed, 1 ignored (no skip needed any more); `cargo test -p pjsua-safe --features pjsip-linked --test remote_direction` 2 passed. The `amr-linked` run still cannot link on this host.

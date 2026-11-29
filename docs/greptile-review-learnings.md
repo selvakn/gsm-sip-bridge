@@ -93,6 +93,18 @@ Greptile has *actually* found here, at least once, and usually more.
 
 ### Config validation vs. runtime reality
 
+- [ ] A limit compiled into a C library is checked at startup against what
+      the configuration needs, and its source is read rather than assumed.
+      specs/166 planned on PJSUA holding 32 calls; `pjsua.h` and this
+      project's `config_site.h` both left it at 4, so two lines with one
+      call each already filled it. Count the need from each line's own
+      settings, so an install that fits today is not refused by the check.
+- [ ] A per-dialog counter has one meaning everywhere it is read. A dialog's
+      `cseq` meant "next unused" at creation and in `build_bye_for`, but
+      "last used" after `build_update_for` pre-incremented it, so a BYE after
+      a session-timer UPDATE reused its number (specs/166). Every builder now
+      takes the number and then moves it on.
+
 - [ ] Every configured maximum is checked against the **real** runtime capacity,
       not an arbitrary ceiling (`max_lines` accepted 64; the image builds 8 vpcd slots).
 - [ ] Every derived resource (`base + k*index` for ports, veth addresses, if_ids)
