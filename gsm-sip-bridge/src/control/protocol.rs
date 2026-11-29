@@ -635,6 +635,10 @@ pub enum QualitySource {
 pub enum OutboundAttemptOutcome {
     Placed,
     RefusedNoIdleLine,
+    /// Every line refused the dial-out because it is busy with calls
+    /// (specs/166 FR-014): answered `486`, not `503`. Distinct from
+    /// `RefusedNoIdleLine`, which is now "no line registered or reachable".
+    RefusedAllLinesBusy,
     RefusedInvalidDestination,
     RefusedNetworkFailure,
     Unanswered,
@@ -650,6 +654,7 @@ impl OutboundAttemptOutcome {
         match self {
             OutboundAttemptOutcome::Placed => "placed",
             OutboundAttemptOutcome::RefusedNoIdleLine => "refused_no_idle_line",
+            OutboundAttemptOutcome::RefusedAllLinesBusy => "refused_all_lines_busy",
             OutboundAttemptOutcome::RefusedInvalidDestination => "refused_invalid_destination",
             OutboundAttemptOutcome::RefusedNetworkFailure => "refused_network_failure",
             OutboundAttemptOutcome::Unanswered => "unanswered",
@@ -669,6 +674,7 @@ impl OutboundAttemptOutcome {
                 Some(CallStatus::Missed)
             }
             OutboundAttemptOutcome::RefusedNoIdleLine
+            | OutboundAttemptOutcome::RefusedAllLinesBusy
             | OutboundAttemptOutcome::RefusedInvalidDestination
             | OutboundAttemptOutcome::RefusedNetworkFailure => Some(CallStatus::Failed),
         }
@@ -878,6 +884,36 @@ mod tests {
         assert_eq!(back.state.child_sa_up, Some(false));
     }
 
+    /// specs/166 (learnings: distinct outcomes get distinct labels): every
+    /// outcome has its own label, and the new busy refusal is not folded
+    /// into `refused_no_idle_line`.
+    #[test]
+    fn refused_all_lines_busy_has_its_own_label() {
+        use OutboundAttemptOutcome as O;
+        let all = [
+            O::Placed,
+            O::RefusedNoIdleLine,
+            O::RefusedAllLinesBusy,
+            O::RefusedInvalidDestination,
+            O::RefusedNetworkFailure,
+            O::Unanswered,
+            O::CallerAbandoned,
+        ];
+        let labels: std::collections::HashSet<_> = all.iter().map(|o| o.as_str()).collect();
+        assert_eq!(labels.len(), all.len(), "labels are distinct");
+        assert_eq!(O::RefusedAllLinesBusy.as_str(), "refused_all_lines_busy");
+        assert_eq!(
+            crate::sip::outbound::OutboundOutcome::RefusedAllLinesBusy.as_label(),
+            O::RefusedAllLinesBusy.as_str(),
+            "the two enums stay in lockstep"
+        );
+        let wire = serde_json::to_string(&O::RefusedAllLinesBusy).unwrap();
+        assert_eq!(
+            serde_json::from_str::<O>(&wire).unwrap(),
+            O::RefusedAllLinesBusy
+        );
+    }
+
     #[test]
     fn outbound_outcomes_map_to_history_statuses() {
         use OutboundAttemptOutcome as O;
@@ -889,6 +925,7 @@ mod tests {
         );
         for failed in [
             O::RefusedNoIdleLine,
+            O::RefusedAllLinesBusy,
             O::RefusedInvalidDestination,
             O::RefusedNetworkFailure,
         ] {

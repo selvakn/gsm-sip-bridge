@@ -139,6 +139,26 @@ While a waiting call rings, the loop is parked in `await_pbx_answer` (and, for a
 
 `dispatch_loop` arms (`mod.rs`): every request arm is now `dispatch_request` (T024), so the waits and the loop serve requests through the same function. The response arm (`handle_registration_answer`, then `handle_carrier_response`) is what `RingService::answer` calls too. The timeout arm (`on_idle_tick`) is not run by the waits: idle work (keepalive, renewal while idle) is deferred while any call or setup is in progress, as it already was while a lone call rang. A nested INVITE inside a wait never reaches `handle_inbound_invite`, so the waits never nest.
 
+### Agent B's outbound answers (T055 audit)
+
+Every status Agent B answers a dial-out with, and the outcome it reports (`vowifi::serve_dial_out`, formerly the body of `run_outbound_listener`):
+
+| Site | Answer | `OutboundAttemptOutcome` |
+|---|---|---|
+| A dial-out arriving while a call is up (the old `active` check) | was `503` | was `RefusedNoIdleLine` — **removed** (D11): each dial-out has its own thread |
+| Untrusted source | `403` | `RefusedInvalidDestination` (not recorded as a call) |
+| No destination | `400` | `RefusedInvalidDestination` |
+| Invalid destination | `484` | `RefusedInvalidDestination` |
+| Placed, veth leg failed to bridge | `503` | `RefusedNetworkFailure` (kept) |
+| Placed | (the call) | `Placed` |
+| Caller abandoned mid-attempt | none | `CallerAbandoned` |
+| Carrier refused after commitment | carrier's code | `outbound_outcome_for_committed_failure` |
+| Every line refused exactly `busy`, both passes | `486` | **`RefusedAllLinesBusy`** (new) |
+| No line for any other reason | `503` | `RefusedNoIdleLine` (now meaning none registered or reachable) |
+| Thread could not be spawned | `503` | `RefusedNoIdleLine` |
+
+Label mapping sites (`grep -rn 'OutboundAttemptOutcome::\|OutboundOutcome::' src`): `control::protocol::OutboundAttemptOutcome::as_str` and `history_status`, the CS mirror `sip::outbound::OutboundOutcome::as_label` (kept in lockstep), the metric ingest (through `as_str`), and the docs' outcome lists (`docs/observability.md`, `docs/operations.md`, `metrics::OUTBOUND_ATTEMPTS_TOTAL`'s doc comment). Each now has `refused_all_lines_busy`.
+
 ### Transactions open on a call's dialog (T033 audit)
 
 Every place an INVITE or UPDATE transaction opens or closes on a connected call's dialog, which the hold driver's "nothing open" check (data-model.md) must read:

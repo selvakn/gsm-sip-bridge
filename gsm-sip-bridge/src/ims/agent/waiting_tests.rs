@@ -320,3 +320,47 @@ fn a_waiting_call_rings_with_the_call_waiting_alert_info() {
         "nothing else differs"
     );
 }
+
+// ---- T056: a second dial-out on a busy line --------------------------------
+
+/// contracts/control-protocol.md's table, each row: `allow_waiting` is
+/// honoured only on a line with call waiting on, one connected call and no
+/// setup in progress.
+#[test]
+fn outbound_refusal_allows_waiting_only_when_asked_and_enabled() {
+    let rig = Rig::new(); // one connected call
+    for (call_waiting, allow_waiting, expected) in [
+        (false, false, Some("busy")),
+        (false, true, Some("busy")),
+        (true, false, Some("busy")),
+        (true, true, None),
+    ] {
+        assert_eq!(
+            rig.st.outbound_refusal(call_waiting, allow_waiting),
+            expected,
+            "call_waiting={call_waiting} allow_waiting={allow_waiting}"
+        );
+    }
+    // Idle: always attempted.
+    let mut idle = Rig::new();
+    idle.st.calls.take_all();
+    for flags in [(false, false), (true, true)] {
+        assert_eq!(idle.st.outbound_refusal(flags.0, flags.1), None);
+    }
+    // A setup in progress, or two calls: busy whatever is asked.
+    let mut setting_up = Rig::new();
+    setting_up.st.ringing = true;
+    assert_eq!(setting_up.st.outbound_refusal(true, true), Some("busy"));
+    let mut full = Rig::new();
+    full.st
+        .calls
+        .push(test_active_call("c2", "tag-2", SECOND_CALLER));
+    assert_eq!(full.st.outbound_refusal(true, true), Some("busy"));
+}
+
+/// Agent B decides "busy, try the next line" by this exact string.
+#[test]
+fn the_busy_refusal_reason_is_exactly_busy() {
+    let rig = Rig::new();
+    assert_eq!(rig.st.outbound_refusal(false, false), Some("busy"));
+}

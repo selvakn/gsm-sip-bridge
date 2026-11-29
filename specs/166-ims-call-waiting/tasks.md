@@ -185,20 +185,20 @@ description: "Task list for call waiting on a VoWiFi/VoLTE line"
 
 ### Audit
 
-- [ ] T055 [US4] Audit Agent B's outbound listener (`src/vowifi/mod.rs:762-980`): list every `answer(...)` and `report_outbound(...)` site and which outcome each reports. Put it in plan.md, and include `OutboundAttemptOutcome`'s metric label mapping sites (`grep -rn 'OutboundAttemptOutcome::' src`). Commit.
+- [X] T055 [US4] Audit Agent B's outbound listener (`src/vowifi/mod.rs:762-980`): list every `answer(...)` and `report_outbound(...)` site and which outcome each reports. Put it in plan.md, and include `OutboundAttemptOutcome`'s metric label mapping sites (`grep -rn 'OutboundAttemptOutcome::' src`). Commit.
 
 ### Tests (write first, must fail)
 
-- [ ] T056 [P] [US4] In `src/ims/agent/mod.rs` tests: `outbound_refusal_allows_waiting_only_when_asked_and_enabled` (the contracts/control-protocol.md table, each row); `the_busy_refusal_reason_is_exactly_busy`.
-- [ ] T057 [P] [US4] In `src/vowifi/mod.rs` tests (pure, no PJSIP): `line_choice_prefers_an_idle_line_then_a_waiting_slot` (FR-013) and `every_line_busy_answers_486_otherwise_503` (FR-014), against a stubbed `try_place_on_line` result sequence. Factor the decision into a pure function first.
-- [ ] T058 [P] [US4] `src/control/protocol.rs` / metrics tests: `refused_all_lines_busy_has_its_own_label` at every `with_label_values` site the audit found (learnings: label sets changed everywhere).
+- [X] T056 [P] [US4] In `src/ims/agent/mod.rs` tests: `outbound_refusal_allows_waiting_only_when_asked_and_enabled` (the contracts/control-protocol.md table, each row); `the_busy_refusal_reason_is_exactly_busy`.
+- [X] T057 [P] [US4] In `src/vowifi/mod.rs` tests (pure, no PJSIP): `line_choice_prefers_an_idle_line_then_a_waiting_slot` (FR-013) and `every_line_busy_answers_486_otherwise_503` (FR-014), against a stubbed `try_place_on_line` result sequence. Factor the decision into a pure function first.
+- [X] T058 [P] [US4] `src/control/protocol.rs` / metrics tests: `refused_all_lines_busy_has_its_own_label` at every `with_label_values` site the audit found (learnings: label sets changed everywhere).
 
 ### Implementation
 
-- [ ] T059 [US4] Agent A: `outbound_refusal(allow_waiting)` uses `Admission::for_line` and accepts `AcceptWaiting` only when the request allows it (`src/ims/agent/mod.rs:3368`). `PendingPlaceCall` (~1133) and `run_status_listener` (~1152) carry `allow_waiting` from the `PlaceCall` message. An origination started while a call is up pushes its bridged call into `calls` (`advance_origination`, ~3331).
-- [ ] T060 [US4] Agent B: factor the line loop of `run_outbound_listener` into a pure `choose_and_place` with two passes (`allow_waiting` false, then true only if every refusal was `busy`). Add `OutboundAttemptOutcome::RefusedAllLinesBusy` answered `486`, with its label and history mapping. `503`/`RefusedNoIdleLine` stays for every other mix (`src/vowifi/mod.rs:855-975`, `src/control/protocol.rs:631`).
+- [X] T059 [US4] Agent A: `outbound_refusal(allow_waiting)` uses `Admission::for_line` and accepts `AcceptWaiting` only when the request allows it (`src/ims/agent/mod.rs:3368`). `PendingPlaceCall` (~1133) and `run_status_listener` (~1152) carry `allow_waiting` from the `PlaceCall` message. An origination started while a call is up pushes its bridged call into `calls` (`advance_origination`, ~3331).
+- [X] T060 [US4] Agent B: factor the line loop of `run_outbound_listener` into a pure `choose_and_place` with two passes (`allow_waiting` false, then true only if every refusal was `busy`). Add `OutboundAttemptOutcome::RefusedAllLinesBusy` answered `486`, with its label and history mapping. `503`/`RefusedNoIdleLine` stays for every other mix (`src/vowifi/mod.rs:855-975`, `src/control/protocol.rs:631`).
 - [ ] T061 [US4] Agent B: each accepted dial-out runs on its own scoped thread from attempt to hangup (D11). Remove `active: Option<ActiveOutboundCall>` and the busy-listener `503` at `src/vowifi/mod.rs:795`. Update the doc comment at `750-757`. Test (pjsip-linked): `a_second_dial_out_is_placed_while_the_first_is_up`.
-- [ ] T062 [US4] Run T056–T058 (pass), the full suite and the pjsip-linked tests. Commit.
+- [X] T062 [US4] Run T056–T058 (pass), the full suite and the pjsip-linked tests. Commit.
 
 ---
 
@@ -255,3 +255,4 @@ Within each story, tests come first and must fail. Then the implementation, then
 - **T017** (ticked, with two notes): the capacity check takes the number of PJSUA calls the lines need (`vowifi::pjsua_calls_needed`, per line by its own `call_waiting`), not a flat `lines × 2 × 2 + 2`, which would have refused today's two-line installs on a stock build (research.md D7 correction). It needs the Docker image rebuilt with the new `docker/pjsip-config-site.h` (`PJSUA_MAX_CALLS 64`); until it is, a linked Agent B refuses to start a line with `call_waiting` on, by design, naming both numbers. `cargo test -p pjsua-safe --features pjsip-linked --lib` as a whole also aborts on a pre-existing test (`call::tests::answering_with_a_1xx_code_leaves_state_unchanged`, PJSIP called with no endpoint); the new `endpoint::` tests pass when run alone.
 - **T020–T022** (ticked, with a placement note): the US1 tests live in `src/ims/agent/waiting_tests.rs` beside a shared `test_rig.rs` rather than in `inbound.rs`/`mod.rs` test modules, since they drive a real `LoopState` with dispatch parameters. FR-005 (a waiting call declined or unanswered is answered as a lone call) has no separate test: the waiting call goes through the same `await_pbx_answer`/`decline_response` path, covered by `inbound::tests::decline_response_maps_reasons`. FR-017's attachment-loss variant is not tested on its own (the watch needs a 6 s media stall); the reg-event-rejection variant is.
 - **T029** (not ticked): Agent B serves each control connection on its own scoped thread (`run_line_listener`), but the named pjsip-linked test (`a_second_incoming_call_connection_is_served_while_the_first_is_up`) is not written; it needs two Agent A control connections against a real endpoint and PBX leg. Verified live instead (T066).
+- **T061** (not ticked): each accepted dial-out runs on its own scoped thread (`serve_dial_out`), the `active` slot and its `503` are gone, but the named pjsip-linked test (`a_second_dial_out_is_placed_while_the_first_is_up`) is not written; the line choice it depends on is tested as a pure function (`choose_and_place`). Verified live instead (T066).
