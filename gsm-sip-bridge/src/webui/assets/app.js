@@ -644,7 +644,7 @@
       var c = r.call;
       tbody.appendChild(el("tr", null,
         el("td", { text: r.line.id }),
-        el("td", { text: c ? c.direction : "—" }),
+        el("td", { text: c ? c.direction + (c.held ? " · held" : "") : "—" }),
         el("td", { text: c ? c.remote : "details unavailable" }),
         el("td", { text: c ? fmtDuration(Date.now() / 1000 - c.started_at_unix) : "—" }),
         el("td", { text: c ? qualityText(c) : "unavailable" })));

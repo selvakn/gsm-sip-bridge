@@ -1781,6 +1781,7 @@ fn finish_origination(
         // started or reused (`agent::reinvite`).
         established_media: established_media.map(|media| media.with_carrier_leg(carrier_leg)),
         // A fresh call starts from a fresh media baseline.
+        phone_hold: Default::default(),
         watch: Default::default(),
     })
 }

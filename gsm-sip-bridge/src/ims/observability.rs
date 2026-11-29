@@ -57,6 +57,9 @@ pub struct LiveCall {
     /// with no RTCP endpoint, whose quality is then unknown, not zero.
     pub receive: Option<(Arc<Mutex<crate::ims::media_stats::ReceiveTracker>>, u32)>,
     pub far_end: Option<Arc<Mutex<crate::ims::rtcp::FarEndQuality>>>,
+    /// The phone/PBX holds this call (specs/166), as
+    /// [`AgentObservability::set_live_call_held`] last said.
+    pub held: bool,
 }
 
 impl LiveCall {
@@ -80,6 +83,7 @@ impl LiveCall {
             loss_percent: local.map(|s| s.loss_percent()),
             jitter_ms: local.map(|s| s.jitter.as_secs_f64() * 1000.0),
             rtt_ms: rtt.map(|r| r.as_secs_f64() * 1000.0),
+            held: self.held,
         }
     }
 }
@@ -256,6 +260,14 @@ impl AgentObservability {
         let mut live = self.details.live.lock().unwrap_or_else(|e| e.into_inner());
         live.retain(|c| c.call_id != call.call_id);
         live.push(call);
+    }
+
+    /// The phone/PBX holds the call `call_id` (`true`) or resumed it.
+    pub fn set_live_call_held(&self, call_id: &str, held: bool) {
+        let mut live = self.details.live.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(call) = live.iter_mut().find(|c| c.call_id == call_id) {
+            call.held = held;
+        }
     }
 
     /// The call `call_id` has ended: stop showing it, leaving any other.
@@ -636,6 +648,7 @@ mod tests {
             loss_percent: None,
             jitter_ms: None,
             rtt_ms: None,
+            held: false,
         }]);
         // The signal poll is told when the line is occupied.
         assert!(!slot.is_call_active());
@@ -701,6 +714,7 @@ mod tests {
             answered: true,
             receive: Some((Arc::clone(&tracker), 8000)),
             far_end: Some(Arc::clone(&far_end)),
+            held: false,
         });
 
         // Nothing received yet: unknown, never 0.
@@ -741,6 +755,7 @@ mod tests {
             answered: true,
             receive: None,
             far_end: None,
+            held: false,
         }
     }
 

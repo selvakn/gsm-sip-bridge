@@ -109,6 +109,51 @@ From `docs/greptile-review-learnings.md` Part 1 (T002), the classes this feature
 - **Other lines**: each line has its own Agent A. Agent B's shared `call_placement_lock` keeps serialising `set_identity` + `Call::make` across all threads.
 - **VoLTE host-side bridge** (`volte/carrier_agent.rs`): runs the same Agent A code. The new settings are resolved for it from `[volte]` and `[[volte.line]]`.
 
+### The parked waits and the loop's arms (T019 audit)
+
+While a waiting call rings, the loop is parked in `await_pbx_answer` (and, for an offerless INVITE, `await_offerless_ack`) and the first call must stay fully served (D2).
+
+`await_pbx_answer` (`inbound.rs`):
+
+| Branch | Today | Under call waiting |
+|---|---|---|
+| Response, `RingService::answer` takes it | registration refresh answers | unchanged; `answer` also falls through to `handle_carrier_response` (hold re-INVITE answers, session-timer `UPDATE` answers, SUBSCRIBE, keepalive) |
+| Response not taken | held, put back on the queue when the wait ends | unchanged |
+| `CANCEL` of the ringing call | `200` + `487`, `Abandoned` | unchanged |
+| Retransmitted INVITE of the ringing call (same Call-ID and CSeq) | `180` resent | `180` resent **with** `Alert-Info` when the call was admitted `AcceptWaiting` |
+| A new INVITE (other Call-ID) | `decline_second_call` → `486` | admission rule; the line is always full while a waiting call rings, so `486` through `RingService::decline_busy` |
+| Any other request | logged `ignoring inbound request received while ringing`, dropped | `RingService::serve` → `dispatch_request`: the first call's `BYE`, re-INVITE, `UPDATE`, `ACK`, `CANCEL`, plus `NOTIFY`, `MESSAGE`, `OPTIONS` |
+| `tick` | `drive_registration_refresh` | also `service_calls`: the first call's PBX hangup, `PhoneHold`, attachment watch, session timer, refresh-ACK bound, hold driver |
+| Control: `CallAnswered` / `BridgeFailed` / `ForwardMedia` / `ForwardCancel` / other / timeout / disconnected | as today | unchanged (they are the ringing call's own connection) |
+| Ring timeout | `480`, `Abandoned` | unchanged |
+
+`await_offerless_ack` (`inbound.rs`):
+
+| Branch | Today | Under call waiting |
+|---|---|---|
+| `ACK` of this dialog | answer taken | unchanged |
+| `BYE` of this dialog before its `ACK` | `200`, `CallerBye` | unchanged |
+| A new INVITE | `486` | admission rule, `486` |
+| Any other request | ignored | `serve` → `dispatch_request` |
+| Timeout | `TimedOut` | unchanged |
+
+`dispatch_loop` arms (`mod.rs`): every request arm is now `dispatch_request` (T024), so the waits and the loop serve requests through the same function. The response arm (`handle_registration_answer`, then `handle_carrier_response`) is what `RingService::answer` calls too. The timeout arm (`on_idle_tick`) is not run by the waits: idle work (keepalive, renewal while idle) is deferred while any call or setup is in progress, as it already was while a lone call rang. A nested INVITE inside a wait never reaches `handle_inbound_invite`, so the waits never nest.
+
+### Transactions open on a call's dialog (T033 audit)
+
+Every place an INVITE or UPDATE transaction opens or closes on a connected call's dialog, which the hold driver's "nothing open" check (data-model.md) must read:
+
+| Transaction | Opens | Closes | What the hold driver reads |
+|---|---|---|---|
+| Carrier re-INVITE (server) | `answer_reinvite` answers it synchronously, in the same pass (`mod.rs`), so an unanswered one never lasts across passes | — | nothing: it cannot be pending when the driver runs |
+| Carrier re-INVITE's `ACK` | `EstablishedMedia::await_ack` (`reinvite.rs:493`), after a `200 OK` | `take_ack` (`reinvite.rs:511`, via `take_refresh_answer` from `handle_ack`), or `handle_refresh_ack_timeout` ending the call after `REFRESH_ACK_TIMEOUT` | `EstablishedMedia::awaiting_ack()` (new accessor): wait while it is set (RFC 3261 §14.1) |
+| Carrier `UPDATE` (server) | `handle_carrier_update`, answered synchronously | — | nothing |
+| Our session-timer `UPDATE` (client) | `SessionRefreshState::on_sent` (`session_refresh.rs:289`, from `handle_session_refresh`) | `on_response` (`:325`) on a final response; `Failed` on a send error; `Overdue` ends the call | `SessionRefreshState::is_awaiting_any()` (new): wait while an `UPDATE` is open |
+| Outbound INVITE (origination) | `begin_origination` | `tick_pending_origination` / `on_carrier_response`, before the call joins `LineCalls` | nothing: a call in `LineCalls` has no origination transaction left |
+| Our hold re-INVITE (new) | `hold::drive_holds` | `on_hold_response` (final response) or Timer B (32 s) | its own `in_flight` |
+
+A carrier re-INVITE arriving while our hold re-INVITE is open is answered `491` (RFC 3261 §14.2) in `answer_reinvite`.
+
 ### Situations checklist
 
 | Situation | Answer |

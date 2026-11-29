@@ -9,7 +9,7 @@ pub mod thread_prio;
 
 pub use account::{Account, AccountConfig, RegistrationListener};
 pub use audio_media_port::{AudioMediaPort, MediaPortHandle};
-pub use call::{Call, CallState, CallStateListener, SlotId};
+pub use call::{Call, CallState, CallStateListener, RemoteDirection, SlotId};
 pub use endpoint::{
     check_call_capacity, compiled_max_calls, ensure_pjsip_thread, CodecInfo, Disconnect, Endpoint,
     EndpointConfig, TransportType,

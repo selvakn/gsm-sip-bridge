@@ -613,6 +613,50 @@ impl MediaDirection {
     pub fn receives(self) -> bool {
         matches!(self, Self::SendRecv | Self::RecvOnly)
     }
+
+    /// The direction that sends and receives exactly as stated.
+    pub fn from_flags(sends: bool, receives: bool) -> Self {
+        match (sends, receives) {
+            (true, true) => Self::SendRecv,
+            (true, false) => Self::SendOnly,
+            (false, true) => Self::RecvOnly,
+            (false, false) => Self::Inactive,
+        }
+    }
+
+    /// This direction limited to what `other` also allows: it sends only if
+    /// both send, and receives only if both receive. How an answer to the
+    /// carrier is narrowed by the phone/PBX's own hold (specs/166
+    /// contracts/sip-behaviour.md): a `sendrecv` answer while the phone holds
+    /// with `sendonly` is `sendonly`.
+    pub fn narrowed_by(self, other: Self) -> Self {
+        Self::from_flags(
+            self.sends() && other.sends(),
+            self.receives() && other.receives(),
+        )
+    }
+
+    /// The direction a `phone_hold` control message names (specs/166), or
+    /// `None` for one this build does not know.
+    pub fn from_phone_hold(direction: &str) -> Option<Self> {
+        match direction {
+            "sendrecv" => Some(Self::SendRecv),
+            "sendonly" => Some(Self::SendOnly),
+            "recvonly" => Some(Self::RecvOnly),
+            "inactive" => Some(Self::Inactive),
+            _ => None,
+        }
+    }
+
+    /// How a `phone_hold` control message names this direction.
+    pub fn as_phone_hold(self) -> &'static str {
+        match self {
+            Self::SendRecv => "sendrecv",
+            Self::SendOnly => "sendonly",
+            Self::RecvOnly => "recvonly",
+            Self::Inactive => "inactive",
+        }
+    }
 }
 
 /// One `m=` section from the offer this bridge will not negotiate — a
@@ -1467,6 +1511,7 @@ pub fn build_reanswer(
     previous: &str,
     chosen: &OfferedCodec,
     offer: &SdpOffer,
+    phone: MediaDirection,
 ) -> BridgeResult<(String, ChosenCodec)> {
     let origin = origin_line(previous)
         .ok_or_else(|| BridgeError::Ims("our previous SDP has no o= line".into()))?;
@@ -1485,6 +1530,10 @@ pub fn build_reanswer(
         offer,
         ours.rtcp,
     );
+    // The answer states what this side does: the RFC 3264 §6.1 answer to the
+    // carrier's direction, narrowed by the phone/PBX's own hold (specs/166).
+    let answered = offer.direction.answered().attribute();
+    let narrowed = offer.direction.answered().narrowed_by(phone).attribute();
     let body = body
         .split_inclusive("\r\n")
         .map(|line| {
@@ -1492,12 +1541,21 @@ pub fn build_reanswer(
                 format!("{next_origin}\r\n")
             } else if line.starts_with("s=") {
                 format!("{session_name}\r\n")
+            } else if line.trim_end() == answered {
+                format!("{narrowed}\r\n")
             } else {
                 line.to_string()
             }
         })
         .collect();
     Ok((body, chosen))
+}
+
+/// This side's hold or resume offer for a call's carrier leg (specs/166,
+/// RFC 3264 §8.4): `local_sdp`, the SDP this side last sent, at its next
+/// `o=` version, stating `direction` for the audio and nothing else changed.
+pub fn build_hold_reoffer(local_sdp: &str, direction: MediaDirection) -> BridgeResult<String> {
+    restate_direction(local_sdp, direction)
 }
 
 /// `previous`, an SDP this side sent, as its next version stating
@@ -2765,7 +2823,8 @@ mod tests {
         assert_eq!(chosen.mode_set, Some(0b11));
         let ours = "v=0\r\no=- 7 7 IN IP4 192.0.2.67\r\ns=ours\r\nc=IN IP4 192.0.2.67\r\n\
                     t=0 0\r\nm=audio 40000 RTP/AVP 96\r\na=rtpmap:96 AMR-WB/16000\r\n";
-        let (_, chosen) = build_reanswer(ours, &offer.offered[0], &offer).unwrap();
+        let (_, chosen) =
+            build_reanswer(ours, &offer.offered[0], &offer, MediaDirection::SendRecv).unwrap();
         assert_eq!(chosen.mode_set, Some(0b11));
     }
 
@@ -4085,7 +4144,102 @@ mod reanswer_tests {
     fn reanswer(previous: &str) -> BridgeResult<(String, ChosenCodec)> {
         let offer = parse_offer(HOLD).unwrap();
         let entry = offer.offered[0].clone();
-        build_reanswer(previous, &entry, &offer)
+        build_reanswer(previous, &entry, &offer, MediaDirection::SendRecv)
+    }
+
+    fn direction_of(sdp: &str) -> MediaDirection {
+        parse_offer(sdp).unwrap().direction
+    }
+
+    /// specs/166: the hold offer is this side's last SDP at the next `o=`
+    /// version with the phone's direction, and nothing else different.
+    #[test]
+    fn a_hold_reoffer_is_the_last_sdp_at_the_next_version_with_the_direction() {
+        for direction in [
+            MediaDirection::SendOnly,
+            MediaDirection::Inactive,
+            MediaDirection::SendRecv,
+        ] {
+            let offer = build_hold_reoffer(OURS, direction).unwrap();
+            assert!(
+                offer.contains("o=- 2357052722 2357052723 IN IP4 192.0.2.67\r\n"),
+                "{offer}"
+            );
+            assert_eq!(direction_of(&offer), direction, "{offer}");
+            let strip = |sdp: &str| {
+                sdp.lines()
+                    .filter(|l| {
+                        !l.starts_with("o=")
+                            && !l.starts_with("a=send")
+                            && !l.starts_with("a=recv")
+                            && !l.starts_with("a=inactive")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            assert_eq!(
+                strip(&offer),
+                strip(OURS),
+                "only o= and the direction change"
+            );
+        }
+    }
+
+    /// specs/166 contracts/sip-behaviour.md: the answer to a carrier
+    /// re-INVITE while the phone holds the call, every cell of the table.
+    #[test]
+    fn build_reanswer_narrows_by_the_phone_direction() {
+        use MediaDirection::{Inactive, RecvOnly, SendOnly, SendRecv};
+        let table = [
+            // (carrier offer, phone, answer)
+            (SendRecv, SendRecv, SendRecv),
+            (SendRecv, SendOnly, SendOnly),
+            (SendRecv, Inactive, Inactive),
+            (SendOnly, SendRecv, RecvOnly),
+            (SendOnly, SendOnly, Inactive),
+            (SendOnly, Inactive, Inactive),
+            (RecvOnly, SendRecv, SendOnly),
+            (RecvOnly, SendOnly, SendOnly),
+            (RecvOnly, Inactive, Inactive),
+            (Inactive, SendRecv, Inactive),
+            (Inactive, SendOnly, Inactive),
+            (Inactive, Inactive, Inactive),
+        ];
+        for (offered, phone, expected) in table {
+            let body = restate_direction(HOLD, offered).unwrap();
+            let offer = parse_offer(&body).unwrap();
+            assert_eq!(offer.direction, offered);
+            let entry = offer.offered[0].clone();
+            let (answer, _) = build_reanswer(OURS, &entry, &offer, phone).unwrap();
+            assert_eq!(
+                direction_of(&answer),
+                expected,
+                "carrier {offered:?}, phone {phone:?}: {answer}"
+            );
+            assert_eq!(
+                answer.matches("a=sendrecv").count()
+                    + answer.matches("a=sendonly").count()
+                    + answer.matches("a=recvonly").count()
+                    + answer.matches("a=inactive").count(),
+                1,
+                "exactly one direction line: {answer}"
+            );
+        }
+    }
+
+    #[test]
+    fn narrowing_is_the_intersection_of_both_directions() {
+        use MediaDirection::{Inactive, RecvOnly, SendOnly, SendRecv};
+        let all = [SendRecv, SendOnly, RecvOnly, Inactive];
+        for a in all {
+            for b in all {
+                let n = a.narrowed_by(b);
+                assert_eq!(n.sends(), a.sends() && b.sends(), "{a:?} {b:?}");
+                assert_eq!(n.receives(), a.receives() && b.receives(), "{a:?} {b:?}");
+            }
+            assert_eq!(MediaDirection::from_phone_hold(a.as_phone_hold()), Some(a));
+        }
+        assert_eq!(MediaDirection::from_phone_hold("hold"), None);
     }
 
     #[test]

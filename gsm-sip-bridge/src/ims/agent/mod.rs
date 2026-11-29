@@ -31,6 +31,7 @@
 //! | The `probe-inbound` diagnostic | [`probe`] |
 
 mod call;
+mod hold;
 mod inbound;
 mod origination;
 pub(crate) mod pcscf_pool;
@@ -1160,6 +1161,8 @@ pub(crate) struct PendingPlaceCall {
     control: TcpStream,
     call_id: String,
     destination: String,
+    /// See `ControlMessage::PlaceCall::allow_waiting` (specs/166).
+    allow_waiting: bool,
 }
 
 /// Answers `vowifi-status`/`volte-status` queries (`ControlMessage::StatusQuery`
@@ -1199,12 +1202,14 @@ fn run_status_listener(
             Ok(ControlMessage::PlaceCall {
                 call_id,
                 destination,
+                allow_waiting,
             }) => {
                 if place_call_tx
                     .send(PendingPlaceCall {
                         control: stream,
                         call_id,
                         destination,
+                        allow_waiting,
                     })
                     .is_err()
                 {
@@ -2888,16 +2893,7 @@ fn dispatch_loop(
         // per pass, rather than at each of the places an attempt can end.
         p.obs.set_outbound_setup(st.origination.is_some());
 
-        if st.handle_pbx_hangup(session, inbound, p) {
-            continue;
-        }
-        if st.handle_attachment_loss(session, p) {
-            continue;
-        }
-        if st.handle_session_refresh(session, inbound, p) {
-            continue;
-        }
-        if st.handle_refresh_ack_timeout(session, inbound, p) {
+        if st.service_calls(session, inbound, p) {
             continue;
         }
         st.advance_origination(session, p);
@@ -2951,49 +2947,8 @@ fn dispatch_loop(
             other => other,
         };
         match received {
-            Ok((SipMessage::Request(req), sink)) if req.method == "INVITE" => {
-                let _phase = p.progress.phase_guard(watchdog::Phase::InboundCall);
-                st.handle_inbound_invite(session, inbound, p, &req, &sink);
-                // The call may have rung for up to a minute with the loop
-                // parked; whatever arrived meanwhile is handled before timers.
-                st.after_blocking_handler = true;
-            }
-            Ok((SipMessage::Request(req), sink)) if req.method == "BYE" => {
-                st.handle_carrier_bye(p, &req, &sink);
-            }
-            Ok((SipMessage::Request(req), sink)) if req.method == "CANCEL" => {
-                st.handle_carrier_cancel(&req, &sink);
-            }
-            Ok((SipMessage::Request(req), _)) if req.method == "ACK" => {
-                st.handle_ack(session, inbound, p, &req);
-            }
-            Ok((SipMessage::Request(req), sink)) if req.method == "NOTIFY" => {
-                st.handle_reg_notify(session, p, &req, &sink)?;
-            }
-            Ok((SipMessage::Request(req), sink)) if req.method == "MESSAGE" => {
-                handle_message(session, p, &mut st.reports, &req, &sink);
-            }
-            Ok((SipMessage::Request(req), sink)) if req.method == "UPDATE" => {
-                st.handle_carrier_update(&req, &sink);
-            }
-            Ok((SipMessage::Request(req), sink)) if req.method == "OPTIONS" => {
-                tracing::debug!("received OPTIONS keepalive; answering 200 OK");
-                respond(
-                    &sink,
-                    "200 OK (OPTIONS)",
-                    &options_response(&req, &random_hex(4)),
-                );
-            }
             Ok((SipMessage::Request(req), sink)) => {
-                tracing::info!(
-                    method = %req.method,
-                    "inbound request this UAS does not serve; refusing it explicitly"
-                );
-                respond(
-                    &sink,
-                    "response to an unserved method",
-                    &unserved_method_response(&req, &random_hex(4)),
-                );
+                st.dispatch_request(session, inbound, p, &req, &sink)?;
             }
             Ok((SipMessage::Response(resp), _)) => {
                 if !st.handle_registration_answer(
@@ -3019,6 +2974,76 @@ fn dispatch_loop(
 }
 
 impl LoopState {
+    /// The per-pass work every connected call needs, whether the loop runs or
+    /// a wait parks it (an inbound call ringing): a hangup from Agent B, a
+    /// lost attachment, the session timer, and an overdue refresh `ACK`.
+    /// `true` when a call ended, so the loop starts its next pass.
+    fn service_calls(
+        &mut self,
+        session: &mut crate::ims::RegisteredSession,
+        inbound: &Inbound,
+        p: &DispatchParams,
+    ) -> bool {
+        let ended = self.handle_pbx_hangup(session, inbound, p)
+            || self.handle_attachment_loss(session, p)
+            || self.handle_session_refresh(session, inbound, p)
+            || self.handle_refresh_ack_timeout(session, inbound, p);
+        // Every pass, after the handlers that can end a call: a hold
+        // re-INVITE is never started for a call just torn down (specs/166).
+        self.drive_holds(session, Instant::now());
+        ended
+    }
+
+    /// Serves one request from the network: the loop's own entry point for
+    /// every method, used by the loop and by any wait that parks it, so a
+    /// request is handled the same way wherever it arrives (learnings: code
+    /// that runs in a second place calls the same functions). `Err` only when
+    /// the renewal budget is spent.
+    fn dispatch_request(
+        &mut self,
+        session: &mut crate::ims::RegisteredSession,
+        inbound: &mut Inbound,
+        p: &DispatchParams,
+        req: &SipRequest,
+        sink: &SipSink,
+    ) -> BridgeResult<()> {
+        match req.method.as_str() {
+            "INVITE" => {
+                let _phase = p.progress.phase_guard(watchdog::Phase::InboundCall);
+                self.handle_inbound_invite(session, inbound, p, req, sink);
+                // The call may have rung for up to a minute with the loop
+                // parked; whatever arrived meanwhile is handled before timers.
+                self.after_blocking_handler = true;
+            }
+            "BYE" => self.handle_carrier_bye(p, req, sink),
+            "CANCEL" => self.handle_carrier_cancel(req, sink),
+            "ACK" => self.handle_ack(session, inbound, p, req),
+            "NOTIFY" => self.handle_reg_notify(session, p, req, sink)?,
+            "MESSAGE" => handle_message(session, p, &mut self.reports, req, sink),
+            "UPDATE" => self.handle_carrier_update(req, sink),
+            "OPTIONS" => {
+                tracing::debug!("received OPTIONS keepalive; answering 200 OK");
+                respond(
+                    sink,
+                    "200 OK (OPTIONS)",
+                    &options_response(req, &random_hex(4)),
+                );
+            }
+            _ => {
+                tracing::info!(
+                    method = %req.method,
+                    "inbound request this UAS does not serve; refusing it explicitly"
+                );
+                respond(
+                    sink,
+                    "response to an unserved method",
+                    &unserved_method_response(req, &random_hex(4)),
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Keep the shared health inputs the status listener reads current — the
     /// busy flag and any deferred maintenance — so a `volte-status` query is
     /// answered from the same state the loop is acting on. Cheap: one lock
@@ -3061,13 +3086,17 @@ impl LoopState {
         p: &DispatchParams,
     ) -> bool {
         // Each call has its own control connection to Agent B; any of them
-        // can carry the hangup.
+        // can carry the hangup, or a phone hold (specs/166).
         let mut ended = None;
+        let mut holds = Vec::new();
         for call in self.calls.iter_mut() {
             match call.ctrl_rx.try_recv() {
                 Ok(ControlMessage::CallEnded { reason, .. }) => {
                     ended = Some((call.call_id.clone(), reason));
                     break;
+                }
+                Ok(ControlMessage::PhoneHold { direction, .. }) => {
+                    holds.push((call.call_id.clone(), direction));
                 }
                 Ok(other) => {
                     tracing::debug!(call_id = %call.call_id, message = ?other, "ignoring control message during an active call");
@@ -3080,6 +3109,9 @@ impl LoopState {
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
+        }
+        for (call_id, direction) in holds {
+            self.on_phone_hold(p, &call_id, &direction);
         }
         let Some((call_id, end_reason)) = ended else {
             return false;
@@ -3172,11 +3204,12 @@ impl LoopState {
                 RefreshVerdict::Idle => {}
                 RefreshVerdict::SendNow => {
                     let session_expires = refresh.refresh_header_value();
+                    let cseq = call.dialog.cseq;
                     let req = call
                         .dialog
                         .build_update_for(&call.call_id, &session_expires);
                     match session.transport_mut().and_then(|t| t.send(&req)) {
-                        Ok(()) => refresh.on_sent(call.dialog.cseq, Instant::now()),
+                        Ok(()) => refresh.on_sent(cseq, Instant::now()),
                         Err(e) => {
                             tracing::warn!(call_id = %call.call_id, error = %e, "outbound: failed to send session-timer refresh");
                             refresh.on_send_failed();
@@ -3301,6 +3334,22 @@ impl LoopState {
             decline("the request does not carry this call's dialog tags");
             return;
         }
+        // RFC 3261 §14.2: this side's own hold re-INVITE is open on the
+        // dialog, so the carrier's waits and retries (specs/166).
+        if call.phone_hold.in_flight.is_some() {
+            tracing::info!(call_id = %call.call_id, "answering the carrier's re-INVITE 491: this side's hold re-INVITE is still open");
+            let _ = sink.send(&build_uas_response(
+                491,
+                "Request Pending",
+                req,
+                Some(&call.to_tag),
+                None,
+                None,
+            ));
+            return;
+        }
+        // The phone/PBX's own hold narrows any answer (specs/166).
+        let phone = call.phone_hold.desired;
         // A body that cannot be read is not the same as no body. Taken for an
         // offerless refresh, it would be answered with an offer the carrier
         // never asked for, and the carrier's `ACK`, rightly without a body,
@@ -3321,7 +3370,7 @@ impl LoopState {
             return;
         };
         // An offerless refresh's answer is brought by its `ACK`.
-        let (offerless, modification) = match media.classify(offer.as_deref()) {
+        let (offerless, modification) = match media.classify_for(offer.as_deref(), phone) {
             reinvite::ReinviteVerdict::Refresh => (false, None),
             reinvite::ReinviteVerdict::OfferlessRefresh => (true, None),
             reinvite::ReinviteVerdict::Modify(modification) => (false, Some(modification)),
@@ -3496,8 +3545,7 @@ impl LoopState {
         let Ok(mut pending) = place_call_rx.try_recv() else {
             return false;
         };
-        // Agent B does not yet ask for a waiting slot (specs/166 US4).
-        if let Some(reason) = self.outbound_refusal(p.call_waiting, false) {
+        if let Some(reason) = self.outbound_refusal(p.call_waiting, pending.allow_waiting) {
             tracing::debug!(
                 call_id = %pending.call_id,
                 reason,
@@ -4331,6 +4379,12 @@ impl LoopState {
                 );
                 return;
             }
+        }
+        // The answer to one of this side's hold re-INVITEs (specs/166),
+        // matched by Call-ID and CSeq before the origination, which matches
+        // by Call-ID alone and is never a connected call's.
+        if self.on_hold_response(session, p, resp) {
+            return;
         }
         // Is this a response to an outbound INVITE we are placing (specs/029)?
         // These arrive here, on `inbound.rx`, instead of being read from the
@@ -5907,7 +5961,7 @@ mod tests {
         assert_eq!(
             served,
             vec!["INVITE", "ACK", "CANCEL", "BYE", "OPTIONS", "MESSAGE", "NOTIFY"],
-            "changing this means changing `dispatch_loop`'s arms to match"
+            "changing this means changing `LoopState::dispatch_request`'s arms to match"
         );
     }
 

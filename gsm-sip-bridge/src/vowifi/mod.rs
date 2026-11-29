@@ -921,6 +921,7 @@ fn run_outbound_listener(
                                 call_id: wire_call_id.clone(),
                                 control,
                                 pending_line: String::new(),
+                                hold_report: PhoneHoldReport::default(),
                             });
                         }
                         Err(e) => {
@@ -1145,6 +1146,8 @@ fn try_place_on_line(
         &ControlMessage::PlaceCall {
             call_id: call_id.to_string(),
             destination: destination.to_string(),
+            // Idle lines only until the second pass of specs/166 US4.
+            allow_waiting: false,
         },
     ) {
         return PlaceCallOutcome::Unavailable(e);
@@ -1435,6 +1438,62 @@ struct ActiveOutboundCall {
     /// across timeouts; only cleared once a complete line has actually
     /// been consumed.
     pending_line: String,
+    /// The phone/PBX leg's direction last reported to Agent A (specs/166).
+    hold_report: PhoneHoldReport,
+}
+
+/// Tells Agent A when the phone/PBX leg's negotiated direction changes —
+/// the phone held or resumed the call (specs/166 D8). PJSIP answers the
+/// phone's hold re-INVITE by itself; this polls the result on the call's
+/// existing service tick and sends `ControlMessage::PhoneHold` on a change,
+/// never for the initial `sendrecv`.
+#[derive(Debug, Default)]
+struct PhoneHoldReport {
+    last: Option<pjsua_safe::RemoteDirection>,
+}
+
+impl PhoneHoldReport {
+    /// The direction to report, given what the leg reads now: `Some` only on
+    /// a change (or a first reading that is already a hold). A leg with no
+    /// active audio (`None`) changes nothing.
+    fn on_reading(
+        &mut self,
+        now: Option<pjsua_safe::RemoteDirection>,
+    ) -> Option<pjsua_safe::RemoteDirection> {
+        let now = now?;
+        let changed = match self.last {
+            None => now != pjsua_safe::RemoteDirection::SendRecv,
+            Some(last) => last != now,
+        };
+        self.last = Some(now);
+        changed.then_some(now)
+    }
+
+    /// Reads `call`'s direction and, on a change, sends `PhoneHold` for
+    /// `call_id` on `control`. Returns the new direction when it changed.
+    fn poll(
+        &mut self,
+        call: &Call,
+        call_id: &str,
+        control: &mut TcpStream,
+    ) -> Option<pjsua_safe::RemoteDirection> {
+        let changed = self.on_reading(call.remote_direction())?;
+        tracing::info!(
+            call_id,
+            direction = changed.as_str(),
+            "phone leg direction changed; telling Agent A"
+        );
+        if let Err(e) = write_msg(
+            control,
+            &ControlMessage::PhoneHold {
+                call_id: call_id.to_string(),
+                direction: changed.as_str().to_string(),
+            },
+        ) {
+            tracing::warn!(call_id, error = %e, "could not tell Agent A about the phone's hold");
+        }
+        Some(changed)
+    }
 }
 
 /// One non-blocking check of `ac.control` (`OUTBOUND_POLL_INTERVAL` read
@@ -1481,6 +1540,9 @@ fn service_active_outbound_call(ac: &mut ActiveOutboundCall) -> bool {
                 std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
             ) =>
         {
+            // The phone holding or resuming this call (specs/166).
+            ac.hold_report
+                .poll(&ac.call, &ac.call_id, ac.control.get_mut());
             if ac.call.poll_state() == CallState::Disconnected {
                 tracing::info!(call_id = %ac.call_id, "outbound: phone leg hung up; telling Agent A to end the carrier leg");
                 let _ = write_msg(
@@ -1985,6 +2047,7 @@ fn handle_connection(
             // can change it. Refresh on every poll and keep the last value read
             // once media stops, since the call's final tick can come after it.
             let mut phone_codec = endpoint.negotiated_codec(pbx_call.call_id());
+            let mut hold_report = PhoneHoldReport::default();
             let end_reason = loop {
                 if let Some(reason) = ended_while_deciding.take() {
                     tracing::info!(call_id = %call_id, reason = %reason, "call ended while the media path was being decided, tearing down both legs");
@@ -1992,6 +2055,18 @@ fn handle_connection(
                 }
                 if let Some(codec) = endpoint.negotiated_codec(pbx_call.call_id()) {
                     phone_codec = Some(codec);
+                }
+                // The phone holding or resuming the call (specs/166): Agent A
+                // passes it to the carrier; on a forwarded call it is applied
+                // here, to the forwarder's gate toward the carrier.
+                if let Some(direction) = hold_report.poll(&pbx_call, &call_id, &mut writer) {
+                    if let Some(f) = forwarded.as_mut() {
+                        f.set_phone_sends(matches!(
+                            direction,
+                            pjsua_safe::RemoteDirection::SendRecv
+                                | pjsua_safe::RemoteDirection::SendOnly
+                        ));
+                    }
                 }
                 if let Some(f) = forwarded.as_mut() {
                     f.follow(&legs);
@@ -3444,6 +3519,64 @@ mod tests {
         }
     }
 
+    /// specs/166 D8: only a change of the phone leg's direction is reported,
+    /// never the initial `sendrecv`, and a leg with no audio changes nothing.
+    #[test]
+    fn phone_hold_report_sends_only_changes() {
+        use pjsua_safe::RemoteDirection::{Inactive, SendOnly, SendRecv};
+        let mut r = PhoneHoldReport::default();
+        assert_eq!(r.on_reading(None), None);
+        assert_eq!(r.on_reading(Some(SendRecv)), None, "the initial sendrecv");
+        assert_eq!(r.on_reading(Some(SendRecv)), None);
+        assert_eq!(r.on_reading(Some(SendOnly)), Some(SendOnly));
+        assert_eq!(r.on_reading(None), None, "media briefly gone");
+        assert_eq!(r.on_reading(Some(SendOnly)), None);
+        assert_eq!(r.on_reading(Some(Inactive)), Some(Inactive));
+        assert_eq!(r.on_reading(Some(SendRecv)), Some(SendRecv));
+        // A call whose first reading is already held reports it.
+        assert_eq!(
+            PhoneHoldReport::default().on_reading(Some(Inactive)),
+            Some(Inactive)
+        );
+    }
+
+    /// specs/166 T041: the phone holds and resumes, and Agent A hears each,
+    /// on the call's own control connection.
+    #[cfg(not(feature = "pjsip-linked"))]
+    #[test]
+    fn agent_b_sends_phone_hold_when_the_phone_holds_and_resumes() {
+        use pjsua_safe::RemoteDirection;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut agent_b_side = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (agent_a_side, _) = listener.accept().unwrap();
+        agent_a_side
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut agent_a = std::io::BufReader::new(agent_a_side);
+        let mut phone = Call::from_id(0, CallState::Confirmed);
+        let mut report = PhoneHoldReport::default();
+        let mut step = |phone: &Call| report.poll(phone, "c1", &mut agent_b_side);
+
+        phone.set_remote_direction(Some(RemoteDirection::SendRecv));
+        assert_eq!(step(&phone), None);
+        phone.set_remote_direction(Some(RemoteDirection::SendOnly));
+        assert_eq!(step(&phone), Some(RemoteDirection::SendOnly));
+        assert_eq!(step(&phone), None, "reported once");
+        phone.set_remote_direction(Some(RemoteDirection::SendRecv));
+        assert_eq!(step(&phone), Some(RemoteDirection::SendRecv));
+
+        for expected in ["sendonly", "sendrecv"] {
+            assert_eq!(
+                read_msg(&mut agent_a).unwrap(),
+                ControlMessage::PhoneHold {
+                    call_id: "c1".to_string(),
+                    direction: expected.to_string(),
+                }
+            );
+        }
+        assert!(read_msg(&mut agent_a).is_err(), "nothing more was sent");
+    }
+
     /// specs/166 D7: two legs per call a line can carry. Without call waiting
     /// the count is what lines used before, so two lines still fit a stock
     /// PJSIP's four calls; with it a line needs four on its own.
@@ -3679,6 +3812,12 @@ mod tests {
     /// (specs/025-outbound-calling review). `pending_line` fixes this by
     /// persisting across calls; this proves the fix by forcing exactly
     /// that split.
+    ///
+    /// Stub builds only: its `Call`s are made-up ids with no PJSUA endpoint
+    /// behind them, and under `pjsip-linked` reading one (`poll_state`,
+    /// `remote_direction`) fails PJSIP's own `call_id < max_calls` assertion
+    /// and aborts the whole test binary (found in specs/166's baseline).
+    #[cfg(not(feature = "pjsip-linked"))]
     #[test]
     fn a_message_split_across_a_read_timeout_is_not_lost() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -3695,6 +3834,7 @@ mod tests {
             call_id: "out-test".to_string(),
             control: std::io::BufReader::new(receiver),
             pending_line: String::new(),
+            hold_report: PhoneHoldReport::default(),
         };
 
         let full = serde_json::to_string(&ControlMessage::CallEnded {

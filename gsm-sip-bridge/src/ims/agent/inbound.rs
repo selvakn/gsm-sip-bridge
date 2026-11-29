@@ -839,6 +839,7 @@ pub(super) fn handle_invite(
                 session_refresh: None,
                 established_media,
                 // A fresh call starts from a fresh media baseline.
+                phone_hold: Default::default(),
                 watch: Default::default(),
             }))
         }
@@ -1210,6 +1211,7 @@ fn handle_offerless_invite(
         // construction site.
         session_refresh: None,
         established_media,
+        phone_hold: Default::default(),
         watch: Default::default(),
     }))
 }

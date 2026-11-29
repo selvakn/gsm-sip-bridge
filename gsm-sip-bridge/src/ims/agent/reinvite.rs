@@ -307,13 +307,33 @@ impl EstablishedMedia {
         self
     }
 
+    /// The running relay's carrier leg, when it can follow a modification
+    /// (`None` on a forwarded AMR call, specs/120).
+    pub(super) fn carrier_leg(&self) -> Option<&Arc<CarrierLeg>> {
+        self.carrier_leg.as_ref()
+    }
+
     pub(super) fn local_sdp(&self) -> &str {
         &self.local_sdp
     }
 
-    /// What to do with a re-INVITE whose SDP is `offer` (`None` when it
-    /// carried none).
+    /// [`Self::classify_for`] with the phone/PBX not holding the call.
+    #[cfg(test)]
     pub(super) fn classify(&self, offer: Option<&str>) -> ReinviteVerdict {
+        self.classify_for(offer, MediaDirection::SendRecv)
+    }
+
+    /// What to do with a re-INVITE whose SDP is `offer` (`None` when it
+    /// carried none), while the phone/PBX leg's own direction is `phone`
+    /// (specs/166): an answer never sends or receives more than the phone's
+    /// hold allows (contracts/sip-behaviour.md's table). The carrier leg's own
+    /// `sending` still follows the carrier's offer alone (FR-012); the
+    /// phone's hold is applied to the relay separately.
+    pub(super) fn classify_for(
+        &self,
+        offer: Option<&str>,
+        phone: MediaDirection,
+    ) -> ReinviteVerdict {
         let Some(offer) = offer else {
             return ReinviteVerdict::OfferlessRefresh;
         };
@@ -323,14 +343,14 @@ impl EstablishedMedia {
                 Ok(()) if answers(self.remote_direction, self.local_direction) => {
                     ReinviteVerdict::Refresh
                 }
-                Ok(()) => match self.restate_answer() {
+                Ok(()) => match self.restate_answer(phone) {
                     Ok(modification) => ReinviteVerdict::Modify(modification),
                     Err(why) => ReinviteVerdict::Decline(why),
                 },
                 Err(why) => ReinviteVerdict::Decline(why),
             };
         }
-        match self.plan_modification(origin, offer) {
+        match self.plan_modification(origin, offer, phone) {
             Ok(modification) => ReinviteVerdict::Modify(modification),
             Err(why) => ReinviteVerdict::Decline(why),
         }
@@ -343,11 +363,12 @@ impl EstablishedMedia {
     /// what this side last sent was its offer, which a `sendonly` or
     /// `inactive` answer leaves saying `sendrecv`. The media path is already
     /// running as the carrier's answer says, so nothing else changes.
-    fn restate_answer(&self) -> Result<Modification, &'static str> {
+    fn restate_answer(&self, phone: MediaDirection) -> Result<Modification, &'static str> {
         let Some(leg) = &self.carrier_leg else {
             return Err("the call's media relay cannot follow a session modification");
         };
-        let local_direction = self.remote_direction.answered();
+        let answered = self.remote_direction.answered();
+        let local_direction = answered.narrowed_by(phone);
         let answer = sdp::restate_direction(&self.local_sdp, local_direction)
             .map_err(|_| "this side's previous SDP cannot be given a new version")?;
         Ok(Modification {
@@ -357,7 +378,9 @@ impl EstablishedMedia {
             remote_direction: self.remote_direction,
             remote_format: self.remote_format,
             leg: CarrierLegState {
-                sending: local_direction.sends() && self.remote_direction.receives(),
+                // The carrier's side of the hold only; the phone's is the
+                // relay's `phone_direction` (FR-012).
+                sending: answered.sends() && self.remote_direction.receives(),
                 ..leg.state()
             },
         })
@@ -389,6 +412,7 @@ impl EstablishedMedia {
         &self,
         origin: Option<String>,
         offer: &str,
+        phone: MediaDirection,
     ) -> Result<Modification, &'static str> {
         let Some(leg) = &self.carrier_leg else {
             return Err("the call's media relay cannot follow a session modification");
@@ -424,13 +448,14 @@ impl EstablishedMedia {
                 })
             })
             .ok_or("the call's media relay cannot follow the offer's payload type or framing")?;
-        let (answer, chosen) = sdp::build_reanswer(&self.local_sdp, entry, &parsed)
+        let (answer, chosen) = sdp::build_reanswer(&self.local_sdp, entry, &parsed, phone)
             .map_err(|_| "this side's previous SDP cannot be given a new version")?;
         let labels = CarrierLabels::of(&chosen);
         if !leg.can_follow(labels) {
             return Err("the call's media relay cannot follow the offer's payload type or framing");
         }
-        let local_direction = parsed.direction.answered();
+        let answered = parsed.direction.answered();
+        let local_direction = answered.narrowed_by(phone);
         // The audio number the carrier may still be sending under: the one
         // this relabel leaves, or else the one an earlier relabel left. It
         // stays readable as that audio only while this offer gives the number
@@ -456,8 +481,10 @@ impl EstablishedMedia {
             remote_format: declared_format(&parsed, chosen.payload_type),
             leg: CarrierLegState {
                 labels,
-                sending: local_direction.sends() && parsed.direction.receives(),
+                // The carrier's side of the hold only (FR-012), as above.
+                sending: answered.sends() && parsed.direction.receives(),
                 previous_audio,
+                ..leg.state()
             },
         })
     }
@@ -516,6 +543,39 @@ impl EstablishedMedia {
 
     /// Whether the `ACK` of a refresh re-INVITE answered `200 OK` is still
     /// missing at `now`, past its deadline.
+    /// Whether a carrier re-INVITE answered `200 OK` still awaits its `ACK`:
+    /// an INVITE transaction on the dialog is open, so this side starts none
+    /// of its own (RFC 3261 §14.1, specs/166 hold driver).
+    pub(super) fn awaiting_ack(&self) -> bool {
+        self.awaiting_ack.is_some()
+    }
+
+    /// The carrier answered this side's own re-offer `offer_sdp` (a hold or
+    /// resume, specs/166) with `answer` in a `2xx`. Judged exactly as the
+    /// answer to an offerless refresh is ([`Self::take_answer`]): when it can
+    /// be followed, `offer_sdp` becomes the SDP this side last sent and the
+    /// answer the carrier's, so a later carrier re-offer is answered at the
+    /// next version over it. When it cannot, nothing changes.
+    pub(super) fn take_own_answer(
+        &mut self,
+        offer_sdp: &str,
+        answer: &str,
+    ) -> Result<(), &'static str> {
+        let offered = sdp::parse_offer(offer_sdp)
+            .map_err(|_| "this side's own offer cannot be read")?
+            .direction;
+        let previous = (
+            std::mem::replace(&mut self.local_sdp, offer_sdp.to_string()),
+            std::mem::replace(&mut self.local_direction, offered),
+        );
+        let outcome = self.take_answer(answer);
+        if outcome.is_err() {
+            // `take_answer` changes nothing before it fails.
+            (self.local_sdp, self.local_direction) = previous;
+        }
+        outcome
+    }
+
     pub(super) fn ack_overdue(&self, now: Instant) -> bool {
         self.awaiting_ack.is_some_and(|ack| now >= ack.deadline)
     }
@@ -1015,6 +1075,7 @@ pub(super) mod tests {
         // The hold leaves 96 unlisted, so the carrier's late AMR-WB under it
         // is still read.
         previous_audio: Some((96, true)),
+        phone_direction: crate::ims::sdp::MediaDirection::SendRecv,
     };
 
     /// The live hold is answered `recvonly`, keeping AMR-WB under the only
@@ -1259,6 +1320,7 @@ pub(super) mod tests {
                 },
                 sending: false,
                 previous_audio: None,
+                phone_direction: crate::ims::sdp::MediaDirection::SendRecv,
             }
         );
         assert!(hold.answer().contains("m=audio 36185 RTP/AVP 96 105\r\n"));
@@ -1327,6 +1389,7 @@ pub(super) mod tests {
                 },
                 sending: true,
                 previous_audio: Some((102, false)),
+                phone_direction: crate::ims::sdp::MediaDirection::SendRecv,
             }
         );
     }

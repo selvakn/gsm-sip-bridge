@@ -242,6 +242,7 @@ mod details {
             loss_percent: None,
             jitter_ms: None,
             rtt_ms: None,
+            held: false,
         }
     }
 

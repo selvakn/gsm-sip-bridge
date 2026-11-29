@@ -233,6 +233,10 @@ pub struct ActiveCallInfoWire {
     pub jitter_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub rtt_ms: Option<f64>,
+    /// The phone/PBX holds this call (specs/166 FR-016). `#[serde(default)]`
+    /// so a report from an older agent reads as not held.
+    #[serde(default)]
+    pub held: bool,
 }
 
 /// Why a line's IKE_SA vanished, as far as the charon log can tell
@@ -951,6 +955,7 @@ mod tests {
             loss_percent: Some(0.5),
             jitter_ms: None,
             rtt_ms: Some(80.0),
+            held: false,
         }]);
         let report = AgentReport {
             agent: AgentKind::Ims,
@@ -985,6 +990,7 @@ mod tests {
             loss_percent: None,
             jitter_ms: None,
             rtt_ms: None,
+            held: false,
         };
         let details = AgentDetails::default().with_active_calls((0..9).map(call).collect());
         assert_eq!(

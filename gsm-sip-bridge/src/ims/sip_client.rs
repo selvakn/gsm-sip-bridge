@@ -808,6 +808,90 @@ pub fn build_update(req: &UpdateRequest) -> String {
     msg
 }
 
+/// An in-dialog request this side sends on a connected call (specs/166):
+/// the hold or resume re-INVITE, and the `ACK` of its `2xx`. Built from the
+/// call's dialog, as `UpdateRequest` is, so it carries the same Via, route
+/// set and `Security-Verify`.
+pub struct InDialogRequest<'a> {
+    pub request_uri: &'a str,
+    pub route_headers: &'a [String],
+    pub via_transport: &'a str,
+    pub local_addr: SocketAddr,
+    pub from: &'a str,
+    pub to: &'a str,
+    pub call_id: &'a str,
+    pub cseq: u32,
+    pub branch: &'a str,
+    /// `Security-Verify` value (RFC 3329 §2.3.1) — `None` when the
+    /// registration negotiated no Gm SA.
+    pub security_verify: Option<&'a str>,
+}
+
+impl InDialogRequest<'_> {
+    fn start_line_and_routing(&self, method: &str) -> String {
+        let via_addr = format_sip_addr(self.local_addr);
+        let mut msg = format!(
+            "{method} {request_uri} SIP/2.0\r\n\
+             Via: SIP/2.0/{transport} {via_addr};branch={branch};rport\r\n\
+             Max-Forwards: 70\r\n",
+            request_uri = self.request_uri,
+            transport = self.via_transport,
+            branch = self.branch,
+        );
+        for route in self.route_headers {
+            msg.push_str(route);
+            msg.push_str("\r\n");
+        }
+        msg.push_str(&format!(
+            "From: {from}\r\n\
+             To: {to}\r\n\
+             Call-ID: {call_id}\r\n\
+             CSeq: {cseq} {method}\r\n",
+            from = self.from,
+            to = self.to,
+            call_id = self.call_id,
+            cseq = self.cseq,
+        ));
+        msg
+    }
+}
+
+/// A re-INVITE offering `sdp` on a connected call: this side's hold or
+/// resume (RFC 3264 §8.4, TS 24.610 §4.5.2.1). `contact` is the `Contact`
+/// this side's `200 OK` carried, since a re-INVITE is a target refresh
+/// request (RFC 3261 §12.2.1.1). With a session timer running,
+/// `session_expires` restates it (RFC 4028 §7.4) and `Supported: timer` says
+/// this side uses the extension.
+pub fn build_reinvite(
+    req: &InDialogRequest,
+    contact: &str,
+    sdp: &str,
+    session_expires: Option<&str>,
+) -> String {
+    let mut msg = req.start_line_and_routing("INVITE");
+    msg.push_str(&format!("Contact: {contact}\r\n"));
+    if let Some(session_expires) = session_expires {
+        msg.push_str(&format!(
+            "Supported: timer\r\nSession-Expires: {session_expires}\r\n"
+        ));
+    }
+    msg.push_str(&sec_agree_headers(req.security_verify));
+    msg.push_str(&format!(
+        "Content-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{sdp}",
+        sdp.len()
+    ));
+    msg
+}
+
+/// The `ACK` of a `2xx` to a re-INVITE this side sent: its own transaction,
+/// with the INVITE's `CSeq` number (RFC 3261 §13.2.2.4).
+pub fn build_in_dialog_ack(req: &InDialogRequest) -> String {
+    let mut msg = req.start_line_and_routing("ACK");
+    msg.push_str(&sec_agree_headers(req.security_verify));
+    msg.push_str("Content-Length: 0\r\n\r\n");
+    msg
+}
+
 /// Everything needed to build a REGISTER request.
 pub struct RegisterRequest<'a> {
     pub registrar_uri: &'a str,

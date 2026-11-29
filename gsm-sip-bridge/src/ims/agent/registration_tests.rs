@@ -1696,6 +1696,54 @@ fn a_gm_switch_rewrites_every_calls_dialog() {
     }
 }
 
+/// specs/166 (learnings: after a transition, what does the next request of
+/// every in-flight kind carry): a hold re-INVITE open across a Gm switch
+/// stays open, and the ACK of its 2xx, built from the dialog when sent,
+/// names the new connection and association.
+#[test]
+fn a_gm_switch_during_an_open_hold_reinvite_keeps_its_ack_on_the_new_association() {
+    let (mut rig, _kernel) = Rig::with_sa(vec![success_reply()], Duration::ZERO);
+    let mut call = test_active_call("c1", "our-to-tag", CALLER_FROM);
+    call.established_media =
+        Some(super::reinvite::tests::live_established(crate::ims::carrier_leg::Relabel::Any).0);
+    call.phone_hold.desired = crate::ims::sdp::MediaDirection::SendOnly;
+    rig.st.calls.push(call);
+    rig.st.drive_holds(&mut rig.session, Instant::now());
+    let cseq = rig
+        .st
+        .calls
+        .get("c1")
+        .unwrap()
+        .phone_hold
+        .in_flight
+        .as_ref()
+        .expect("the hold re-INVITE went out")
+        .cseq;
+    // It went out on the same connection the refresh uses.
+    let invite = rig.received().unwrap();
+    assert!(invite.starts_with("INVITE "), "{invite}");
+
+    rig.drive().unwrap();
+    let refresh = rig.received().unwrap();
+    rig.answer(&rig.challenge(&refresh));
+    let (answer, from) = rig.next_register();
+    rig.answer(&rig.reply_to(&answer, 200, &[("Contact", &rig.contact(3600))]));
+
+    let call = rig.st.calls.get("c1").unwrap();
+    assert!(
+        call.phone_hold.in_flight.is_some(),
+        "the switch does not drop the open transaction"
+    );
+    let ack = call.dialog.build_ack_for("c1", cseq);
+    assert!(
+        ack.contains(&format!(":{};branch=", from.port())),
+        "the ACK's Via names the new connection: {ack}"
+    );
+    if let Some(verify) = rig.session.security_verify() {
+        assert!(ack.contains(&format!("Security-Verify: {verify}")), "{ack}");
+    }
+}
+
 #[test]
 fn the_second_permitted_resynchronisation_can_finish() {
     let (mut rig, _kernel) = Rig::with_sa(

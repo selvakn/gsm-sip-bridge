@@ -368,6 +368,11 @@ fn forward(
                         (src_dtmf, dst_dtmf)
                     {
                         if payload_type == src_pt {
+                            if !carrier.may_send_dtmf(&leg) {
+                                // The phone holds the call: no digit goes
+                                // toward the carrier (specs/166 FR-008).
+                                continue;
+                            }
                             if dst_pt != src_pt {
                                 relabel_dtmf_payload_type(&mut buf[..n], dst_pt);
                             }
@@ -837,6 +842,7 @@ mod tests {
             },
             sending: true,
             previous_audio: None,
+            phone_direction: crate::ims::sdp::MediaDirection::SendRecv,
         };
         assert!(relay.leg.set(relabelled));
 

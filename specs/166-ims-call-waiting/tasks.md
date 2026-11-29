@@ -84,7 +84,7 @@ description: "Task list for call waiting on a VoWiFi/VoLTE line"
 
 ### Audit
 
-- [ ] T019 [US1] Audit the parked waits: list in `specs/166-ims-call-waiting/plan.md` ("Where else does this logic run?") every branch of `await_pbx_answer` and `await_offerless_ack` (`src/ims/agent/inbound.rs` ~1503-1700), and every arm of `dispatch_loop`'s `match` (`mod.rs:2873-2940`), with what each will do under call waiting. Commit.
+- [X] T019 [US1] Audit the parked waits: list in `specs/166-ims-call-waiting/plan.md` ("Where else does this logic run?") every branch of `await_pbx_answer` and `await_offerless_ack` (`src/ims/agent/inbound.rs` ~1503-1700), and every arm of `dispatch_loop`'s `match` (`mod.rs:2873-2940`), with what each will do under call waiting. Commit.
 
 ### Tests (write first, must fail)
 
@@ -95,7 +95,7 @@ description: "Task list for call waiting on a VoWiFi/VoLTE line"
 
 ### Implementation
 
-- [ ] T024 [US1] Extract `LoopState::dispatch_request(session, inbound, p, req, sink)` (the request arms of `dispatch_loop`) and `LoopState::service_calls(session, inbound, p)` (the four per-pass call handlers at the loop top) in `src/ims/agent/mod.rs`. `dispatch_loop` calls them. No behaviour change, and the suite passes.
+- [X] T024 [US1] Extract `LoopState::dispatch_request(session, inbound, p, req, sink)` (the request arms of `dispatch_loop`) and `LoopState::service_calls(session, inbound, p)` (the four per-pass call handlers at the loop top) in `src/ims/agent/mod.rs`. `dispatch_loop` calls them. No behaviour change, and the suite passes.
 - [ ] T025 [US1] Widen `RingService` (`src/ims/agent/inbound.rs:1350`) with `serve(session, req, sink)`. Make `answer` fall through to `handle_carrier_response`, and `tick` run `service_calls`. Rename `RingRefresh` to `RingLoop` in `src/ims/agent/registration_refresh.rs`, holding `&mut LoopState`, `&DispatchParams` and `&Inbound` (built at `mod.rs:3569`). Update the test services (`inbound.rs:1805,1972`, `registration_tests.rs:1786-1805`).
 - [ ] T026 [US1] In `await_pbx_answer` and `await_offerless_ack`: a new INVITE goes through the admission rule (via `RingService::decline_busy` for `RejectBusy`; while a waiting call rings the line is always full). Any other request not of the ringing call goes to `serve`. Delete the "ignoring" branch. `decline_second_call` (`inbound.rs:1374`) is rewritten to match its new role, and its doc comment says so.
 - [ ] T027 [US1] Waiting-call alerting in `src/ims/sip_client.rs` and `src/ims/agent/inbound.rs`: a `build_180_ringing_with(request, to_tag, contact, extra_headers)` sibling. `handle_invite` and the retransmit branch use it with `Alert-Info: <urn:alert:service:call-waiting>` only when admitted `AcceptWaiting`. The idle path keeps `build_180_ringing`. Pass the admission outcome into `handle_invite` through `InviteContext` or a parameter.
@@ -117,14 +117,14 @@ description: "Task list for call waiting on a VoWiFi/VoLTE line"
 
 ### Audit
 
-- [ ] T033 [US2] Audit the dialog's in-flight state: list in plan.md every place that opens or closes an INVITE or UPDATE transaction on a dialog (`reinvite.rs` `awaiting_ack` ~198/501, `session_refresh.rs` UPDATE in flight, origination), so the hold driver's "nothing open" check (data-model.md) reads each one. Commit.
+- [X] T033 [US2] Audit the dialog's in-flight state: list in plan.md every place that opens or closes an INVITE or UPDATE transaction on a dialog (`reinvite.rs` `awaiting_ack` ~198/501, `session_refresh.rs` UPDATE in flight, origination), so the hold driver's "nothing open" check (data-model.md) reads each one. Commit.
 
 ### Tests (write first, must fail)
 
-- [ ] T034 [P] [US2] In `src/vowifi/control.rs` tests: `phone_hold_roundtrips`, `place_call_without_allow_waiting_reads_false`, `phone_hold_is_call_scoped` (`call_id()` returns it).
-- [ ] T035 [P] [US2] In `src/ims/sdp.rs` tests: `a_hold_reoffer_is_the_last_sdp_at_the_next_version_with_the_direction` (all three directions, `o=` version + 1, everything else identical); `build_reanswer_narrows_by_the_phone_direction`, table-driven over all 16 cells of contracts/sip-behaviour.md.
-- [ ] T036 [P] [US2] In `src/ims/carrier_leg.rs` tests: `an_inactive_phone_hold_stops_audio_toward_the_carrier`, `a_sendonly_phone_hold_keeps_audio_but_stops_dtmf`, `carrier_and_phone_holds_combine` (FR-012: send only while both allow it).
-- [ ] T037 [P] [US2] In `src/ims/agent/hold.rs` tests (new file), driving a real `LoopState` with one call and fake sinks:
+- [X] T034 [P] [US2] In `src/vowifi/control.rs` tests: `phone_hold_roundtrips`, `place_call_without_allow_waiting_reads_false`, `phone_hold_is_call_scoped` (`call_id()` returns it).
+- [X] T035 [P] [US2] In `src/ims/sdp.rs` tests: `a_hold_reoffer_is_the_last_sdp_at_the_next_version_with_the_direction` (all three directions, `o=` version + 1, everything else identical); `build_reanswer_narrows_by_the_phone_direction`, table-driven over all 16 cells of contracts/sip-behaviour.md.
+- [X] T036 [P] [US2] In `src/ims/carrier_leg.rs` tests: `an_inactive_phone_hold_stops_audio_toward_the_carrier`, `a_sendonly_phone_hold_keeps_audio_but_stops_dtmf`, `carrier_and_phone_holds_combine` (FR-012: send only while both allow it).
+- [X] T037 [P] [US2] In `src/ims/agent/hold.rs` tests (new file), driving a real `LoopState` with one call and fake sinks:
   - `a_phone_hold_sends_a_reinvite_with_the_phones_direction`: Request-URI = the remote target, Route, Via sent-by = the dialog's local_addr, Security-Verify, CSeq = dialog + 1, Contact = `session_uas_contact`.
   - `a_2xx_is_acked_and_becomes_the_baseline` (a later carrier re-offer is answered at our version + 1 over it).
   - `a_491_retries_after_the_rfc_3261_delay_for_each_role` (2.1–4 s for a call we placed, 0–2 s for one we answered).
@@ -138,27 +138,27 @@ description: "Task list for call waiting on a VoWiFi/VoLTE line"
   - `the_next_bye_after_a_hold_has_a_higher_cseq` (`DialogInfo` invariant).
   - `with_propagate_hold_off_a_phone_hold_sends_nothing` (SC-004).
   - `a_forwarded_call_applies_the_hold_locally_and_does_not_reinvite`.
-- [ ] T038 [P] [US2] `a_gm_switch_during_an_open_hold_reinvite_keeps_its_ack_on_the_new_association`, in `src/ims/agent/registration_tests.rs` (learnings: the next request of every in-flight kind after a transition).
+- [X] T038 [P] [US2] `a_gm_switch_during_an_open_hold_reinvite_keeps_its_ack_on_the_new_association`, in `src/ims/agent/registration_tests.rs` (learnings: the next request of every in-flight kind after a transition).
 
 ### Implementation
 
-- [ ] T039 [US2] Add `ControlMessage::PhoneHold { call_id, direction }` and `PlaceCall.allow_waiting` (`#[serde(default)]`) in `src/vowifi/control.rs`, including the `call_id()` arm. T034 passes.
-- [ ] T040 [US2] `pjsua-safe`: `Call::remote_direction() -> Option<MediaDirectionWire>` in `pjsua-safe/src/call.rs`, from `pjsua_call_info.media[0].dir` (D8). Test (pjsip-linked): `remote_direction_follows_a_hold_and_unhold`, using `passthrough::hold_call`/`unhold_call` on a loopback pair.
-- [ ] T041 [US2] Agent B reports the phone's direction: in `src/vowifi/mod.rs`, the inbound call's service loop (`handle_connection` `end_reason` loop, ~1945) and `service_active_outbound_call` (~1410) poll `pbx_call.remote_direction()` each tick and write `PhoneHold` on a change (never for the initial `sendrecv`). Test (pjsip-linked): `agent_b_sends_phone_hold_when_the_phone_holds_and_resumes`.
-- [ ] T042 [US2] `src/ims/carrier_leg.rs`: add `phone_direction` to `CarrierLegState`, and make `may_send` and the DTMF path honour it (data-model.md). Check every `CarrierLegState { .. }` constructor (`carrier_leg.rs:217-279`). T036 passes.
-- [ ] T043 [US2] `src/ims/sdp.rs`: `build_hold_reoffer(local_sdp, direction) -> String`, plus a `phone: MediaDirection` parameter to `build_reanswer` (callers `reinvite.rs:427` and tests). T035 passes.
-- [ ] T044 [US2] `src/ims/agent/call.rs`: `DialogInfo::build_reinvite_for(call_id, contact, sdp, session_expires: Option<&str>)` (increments `cseq`, same tuple as `build_update_for`) and `DialogInfo::build_ack_for(call_id, cseq)`. Builders live in `src/ims/sip_client.rs` beside `build_update`.
-- [ ] T045 [US2] New `src/ims/agent/hold.rs`: `PhoneHoldState`, `HoldTransaction`, and `LoopState::on_phone_hold(call_id, direction)` (applies to `CarrierLeg` at once, records `desired`), `drive_holds(session, p, now)` (starts or retries transactions, judges Timer B), and `on_hold_response(session, p, resp) -> bool` (2xx/491/481/other, as contracts/sip-behaviour.md). Add `phone_hold` to `ActiveCall`. Wire them in:
+- [X] T039 [US2] Add `ControlMessage::PhoneHold { call_id, direction }` and `PlaceCall.allow_waiting` (`#[serde(default)]`) in `src/vowifi/control.rs`, including the `call_id()` arm. T034 passes.
+- [X] T040 [US2] `pjsua-safe`: `Call::remote_direction() -> Option<MediaDirectionWire>` in `pjsua-safe/src/call.rs`, from `pjsua_call_info.media[0].dir` (D8). Test (pjsip-linked): `remote_direction_follows_a_hold_and_unhold`, using `passthrough::hold_call`/`unhold_call` on a loopback pair.
+- [X] T041 [US2] Agent B reports the phone's direction: in `src/vowifi/mod.rs`, the inbound call's service loop (`handle_connection` `end_reason` loop, ~1945) and `service_active_outbound_call` (~1410) poll `pbx_call.remote_direction()` each tick and write `PhoneHold` on a change (never for the initial `sendrecv`). Test (pjsip-linked): `agent_b_sends_phone_hold_when_the_phone_holds_and_resumes`.
+- [X] T042 [US2] `src/ims/carrier_leg.rs`: add `phone_direction` to `CarrierLegState`, and make `may_send` and the DTMF path honour it (data-model.md). Check every `CarrierLegState { .. }` constructor (`carrier_leg.rs:217-279`). T036 passes.
+- [X] T043 [US2] `src/ims/sdp.rs`: `build_hold_reoffer(local_sdp, direction) -> String`, plus a `phone: MediaDirection` parameter to `build_reanswer` (callers `reinvite.rs:427` and tests). T035 passes.
+- [X] T044 [US2] `src/ims/agent/call.rs`: `DialogInfo::build_reinvite_for(call_id, contact, sdp, session_expires: Option<&str>)` (increments `cseq`, same tuple as `build_update_for`) and `DialogInfo::build_ack_for(call_id, cseq)`. Builders live in `src/ims/sip_client.rs` beside `build_update`.
+- [X] T045 [US2] New `src/ims/agent/hold.rs`: `PhoneHoldState`, `HoldTransaction`, and `LoopState::on_phone_hold(call_id, direction)` (applies to `CarrierLeg` at once, records `desired`), `drive_holds(session, p, now)` (starts or retries transactions, judges Timer B), and `on_hold_response(session, p, resp) -> bool` (2xx/491/481/other, as contracts/sip-behaviour.md). Add `phone_hold` to `ActiveCall`. Wire them in:
   - `service_calls` calls `drive_holds`.
   - `handle_pbx_hangup`'s control polling routes `PhoneHold` to `on_phone_hold`.
   - `handle_carrier_response` (`mod.rs:4178`) offers responses to `on_hold_response` first.
 
   All of these run in the ring wait too, through T025.
-- [ ] T046 [US2] `src/ims/agent/reinvite.rs` / `mod.rs::answer_reinvite`: answer `491 Request Pending` while this side's hold re-INVITE is open, and answer with the direction narrowed by the call's `phone_hold.desired`.
-- [ ] T047 [US2] Forwarded calls (specs/120): in `hold.rs`, a call on the AMR forwarder applies the hold locally only. Check what `src/amr_forward/relay.rs` can suppress for `inactive`. If it cannot, record a deviation here (not ticked) and tell the maintainer, and do not quietly narrow FR-008.
-- [ ] T048 [US2] Logs (FR-018): `phone hold` (call_id, direction, propagate_hold), `sending hold re-INVITE`, `carrier accepted hold`, `carrier refused hold` (status), `hold re-INVITE got no final response (Timer B)`, `hold re-INVITE glare; retrying` (after). No phrase from the existing text classifiers (plan.md implicit contracts).
-- [ ] T049 [US2] `live_call()` and `ActiveCallInfoWire.held` (`#[serde(default)]`, `src/control/protocol.rs`), and the web UI marks a held call (`src/webui/assets/app.js` ~631). Test in `src/webui/lines.rs`: `a_held_call_is_marked_held`.
-- [ ] T050 [US2] Run T034–T038 (pass), the full suite and the pjsip-linked tests. Commit.
+- [X] T046 [US2] `src/ims/agent/reinvite.rs` / `mod.rs::answer_reinvite`: answer `491 Request Pending` while this side's hold re-INVITE is open, and answer with the direction narrowed by the call's `phone_hold.desired`.
+- [X] T047 [US2] Forwarded calls (specs/120): in `hold.rs`, a call on the AMR forwarder applies the hold locally only. Check what `src/amr_forward/relay.rs` can suppress for `inactive`. If it cannot, record a deviation here (not ticked) and tell the maintainer, and do not quietly narrow FR-008.
+- [X] T048 [US2] Logs (FR-018): `phone hold` (call_id, direction, propagate_hold), `sending hold re-INVITE`, `carrier accepted hold`, `carrier refused hold` (status), `hold re-INVITE got no final response (Timer B)`, `hold re-INVITE glare; retrying` (after). No phrase from the existing text classifiers (plan.md implicit contracts).
+- [X] T049 [US2] `live_call()` and `ActiveCallInfoWire.held` (`#[serde(default)]`, `src/control/protocol.rs`), and the web UI marks a held call (`src/webui/assets/app.js` ~631). Test in `src/webui/lines.rs`: `a_held_call_is_marked_held`.
+- [X] T050 [US2] Run T034–T038 (pass), the full suite and the pjsip-linked tests. Commit.
 
 **Checkpoint**: US2 complete, and it holds independently of US1. With US1 it gives a carrier-visible swap.
 
