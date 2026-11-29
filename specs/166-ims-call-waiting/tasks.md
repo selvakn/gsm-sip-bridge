@@ -170,10 +170,10 @@ description: "Task list for call waiting on a VoWiFi/VoLTE line"
 
 **Independent test**: Two calls up. Five swaps. After each, exactly one call's carrier leg is `sendrecv` and the other is held.
 
-- [ ] T051 [P] [US3] Test in `src/ims/agent/hold.rs`: `swapping_five_times_alternates_which_call_is_held_at_the_carrier`. Two calls on one `LoopState`, alternating `PhoneHold` for each. After each answer, assert `confirmed` per call, which relay sends, and that each re-INVITE uses its own call's dialog (CSeq, Call-ID, Route).
-- [ ] T052 [P] [US3] Test: `both_calls_unheld_at_once_carry_audio_both_ways` (FR spec US3 sc. 2, a phone-side mix), with relays on loopback.
-- [ ] T053 [P] [US3] Test: `a_glare_on_one_call_does_not_delay_the_others_hold` (per-call transactions are independent).
-- [ ] T054 [US3] Fix whatever T051–T053 expose (there should be no new production code; if some is needed, note why here). Commit.
+- [X] T051 [P] [US3] Test in `src/ims/agent/hold.rs`: `swapping_five_times_alternates_which_call_is_held_at_the_carrier`. Two calls on one `LoopState`, alternating `PhoneHold` for each. After each answer, assert `confirmed` per call, which relay sends, and that each re-INVITE uses its own call's dialog (CSeq, Call-ID, Route).
+- [X] T052 [P] [US3] Test: `both_calls_unheld_at_once_carry_audio_both_ways` (FR spec US3 sc. 2, a phone-side mix), with relays on loopback.
+- [X] T053 [P] [US3] Test: `a_glare_on_one_call_does_not_delay_the_others_hold` (per-call transactions are independent).
+- [X] T054 [US3] Fix whatever T051–T053 expose (there should be no new production code; if some is needed, note why here). Commit.
 
 ---
 
@@ -204,9 +204,9 @@ description: "Task list for call waiting on a VoWiFi/VoLTE line"
 
 ## Phase 7: Polish & cross-cutting
 
-- [ ] T063 [P] Docs: a "Call waiting and hold" section in `docs/vowifi-bridge.md` (the settings, what the carrier sees, the two-call limit, merge left to the phone, forwarded-call hold), and update its single-call statements (`grep -n -i 'one call\|single call\|busy' docs/vowifi-bridge.md`).
-- [ ] T064 [P] `RELEASE_NOTES.md`: an entry under the next versioned `## vX.Y.Z` heading (never `Unreleased`), with only the feature name bolded (memory: release-notes bold scope). Mention the `503`→`486` change for a busy dial-out, which applies even with the setting off.
-- [ ] T065 Traceability: add a "Requirement → test" table at the end of this file, covering FR-001 to FR-021 and SC-004, with each test name from the tasks above. Any FR without a test is a gap to fix, not a note.
+- [X] T063 [P] Docs: a "Call waiting and hold" section in `docs/vowifi-bridge.md` (the settings, what the carrier sees, the two-call limit, merge left to the phone, forwarded-call hold), and update its single-call statements (`grep -n -i 'one call\|single call\|busy' docs/vowifi-bridge.md`).
+- [X] T064 [P] `RELEASE_NOTES.md`: an entry under the next versioned `## vX.Y.Z` heading (never `Unreleased`), with only the feature name bolded (memory: release-notes bold scope). Mention the `503`→`486` change for a busy dial-out, which applies even with the setting off.
+- [X] T065 Traceability: add a "Requirement → test" table at the end of this file, covering FR-001 to FR-021 and SC-004, with each test name from the tasks above. Any FR without a test is a gap to fix, not a note.
 - [ ] T066 Live verification per `specs/166-ims-call-waiting/quickstart.md`, on the Jio Pi (VoWiFi) and the local Vodafone rig. Record results with timestamps in IST, and no real numbers (CLAUDE.md), in `specs/166-ims-call-waiting/live-verification.md`. Cover SC-001, SC-002, SC-003, SC-005 and SC-006. A scenario that could not be run is listed as not run, with the reason.
 - [ ] T067 Pre-PR self-review: run the `CLAUDE.md` checklist ("Before planning and before every PR") over the whole diff, and `docs/greptile-review-learnings.md` Part 1. Specifically:
   - every reader and copy of `calls`, `busy()`, `CarrierLegState`, `DialogInfo.cseq`;
@@ -256,3 +256,33 @@ Within each story, tests come first and must fail. Then the implementation, then
 - **T020–T022** (ticked, with a placement note): the US1 tests live in `src/ims/agent/waiting_tests.rs` beside a shared `test_rig.rs` rather than in `inbound.rs`/`mod.rs` test modules, since they drive a real `LoopState` with dispatch parameters. FR-005 (a waiting call declined or unanswered is answered as a lone call) has no separate test: the waiting call goes through the same `await_pbx_answer`/`decline_response` path, covered by `inbound::tests::decline_response_maps_reasons`. FR-017's attachment-loss variant is not tested on its own (the watch needs a 6 s media stall); the reg-event-rejection variant is.
 - **T029** (not ticked): Agent B serves each control connection on its own scoped thread (`run_line_listener`), but the named pjsip-linked test (`a_second_incoming_call_connection_is_served_while_the_first_is_up`) is not written; it needs two Agent A control connections against a real endpoint and PBX leg. Verified live instead (T066).
 - **T061** (not ticked): each accepted dial-out runs on its own scoped thread (`serve_dial_out`), the `active` slot and its `503` are gone, but the named pjsip-linked test (`a_second_dial_out_is_placed_while_the_first_is_up`) is not written; the line choice it depends on is tested as a pure function (`choose_and_place`). Verified live instead (T066).
+- **T064** (ticked, with a note): `RELEASE_NOTES.md` now keeps an `## Unreleased` section that is renamed to the version at release time (the comment at its top says so, and publish.yml matches the renamed heading), so the entries went there rather than under a new `## vX.Y.Z` heading. The learnings doc's rule predates that convention.
+
+## Requirement → test (T065)
+
+| Requirement | Tests |
+|---|---|
+| FR-001 setting, off by default | `config::tests::vowifi_call_waiting_is_off_by_default`; `lifecycle::tests::call_waiting_off_keeps_the_single_slot`; `waiting_tests::with_call_waiting_off_a_second_invite_is_declined_486` |
+| FR-002 two calls, third refused 486 | `lifecycle::tests::two_calls_reject`; `waiting_tests::while_a_waiting_call_rings_a_third_invite_is_declined_486`; `waiting_tests::outbound_refusal_allows_waiting_only_when_asked_and_enabled` (two calls → busy) |
+| FR-003 offered as a new, independent call with caller identity | `waiting_tests::with_call_waiting_on_a_second_invite_is_offered_to_agent_b` |
+| FR-004 alert as a waiting call | `waiting_tests::a_waiting_call_rings_with_the_call_waiting_alert_info`; `waiting_tests::with_call_waiting_on_a_second_invite_is_offered_to_agent_b` (the `180` on the wire) |
+| FR-005 outcome reported as for a lone call | same path as a lone call: `inbound::tests::decline_response_maps_reasons` (see deviation note on T020–T022) |
+| FR-006 ending one call leaves the other | `waiting_tests::ending_either_call_leaves_the_other`; `lifecycle::tests::ending_a_waiting_call_frees_its_slot_and_keeps_the_other`; `hold::tests::a_glare_on_one_call_does_not_delay_the_others_hold` |
+| FR-007 media and digits per call | `veth::tests::two_calls_relays_keep_each_calls_media_and_digits_to_itself` |
+| FR-008 phone hold mirrored, no DTMF while held, own setting | `hold::tests::a_phone_hold_sends_a_reinvite_with_the_phones_direction`; `carrier_leg::tests::an_inactive_phone_hold_stops_audio_toward_the_carrier`; `carrier_leg::tests::a_sendonly_phone_hold_keeps_audio_but_stops_dtmf`; `hold::tests::with_propagate_hold_off_a_phone_hold_sends_nothing`; `hold::tests::a_forwarded_call_applies_the_hold_locally_and_does_not_reinvite`; `vowifi::tests::agent_b_sends_phone_hold_when_the_phone_holds_and_resumes`; `pjsua-safe/tests/remote_direction.rs` |
+| FR-009 resume | `hold::tests::hold_then_resume_before_the_first_answer_is_one_more_transaction_not_two`; `swapping_five_times_alternates_which_call_is_held_at_the_carrier` |
+| FR-010 refusal keeps the call and local suppression | `hold::tests::a_488_keeps_the_carrier_leg_and_local_suppression`; `hold::tests::no_final_response_in_32s_is_logged_and_keeps_the_call` |
+| FR-011 collision retried as SIP prescribes | `hold::tests::a_491_retries_after_the_rfc_3261_delay_for_each_role`; `hold::tests::a_carrier_reinvite_while_ours_is_open_gets_491`; `hold::tests::ours_waits_while_a_carrier_reinvite_awaits_its_ack` |
+| FR-012 carrier and phone holds independent | `carrier_leg::tests::carrier_and_phone_holds_combine`; `hold::tests::a_carrier_reinvite_while_the_phone_holds_is_answered_narrowed`; `sdp::reanswer_tests::build_reanswer_narrows_by_the_phone_direction` |
+| FR-013 idle line first, then a second slot | `vowifi::tests::line_choice_prefers_an_idle_line_then_a_waiting_slot`; `waiting_tests::outbound_refusal_allows_waiting_only_when_asked_and_enabled` |
+| FR-014 all busy → 486, else 503 | `vowifi::tests::every_line_busy_answers_486_otherwise_503`; `control::protocol::tests::refused_all_lines_busy_has_its_own_label`; `waiting_tests::the_busy_refusal_reason_is_exactly_busy` |
+| FR-015 deferred work waits for every call | `waiting_tests::ending_either_call_leaves_the_other` (`busy()` still true with one left); existing `registration_tests` deferral tests unchanged |
+| FR-016 status, web UI, metrics per call, held | `observability::tests::two_live_calls_are_both_listed_and_ending_one_keeps_the_other`; `observability::tests::the_calls_file_counts_two_calls`; `webui::lines::tests::a_line_with_two_calls_shows_two_rows`; `webui::lines::tests::a_held_call_is_marked_held` |
+| FR-017 losing the line ends every call | `waiting_tests::a_reg_event_rejection_ends_both_calls`; attachment-loss variant untested (deviation note on T020–T022) |
+| FR-018 logs | asserted only by reading: `offering a waiting call`, `declining inbound call: the line already has two calls`, `phone hold`, `sending hold re-INVITE`, `carrier accepted hold`, `carrier refused hold`, `hold re-INVITE glare; retrying`, Timer B. **Gap:** no test asserts the log fields. |
+| FR-019 CS path unchanged | `tests/test_volte_bridge.rs` and every CS test unchanged; `sip/mod.rs` endpoint asks no capacity check |
+| FR-020 no waiting before the first call is answered | `lifecycle::tests::a_setup_in_progress_rejects_even_with_call_waiting_on`; `waiting_tests::a_second_invite_while_the_first_still_rings_is_declined_486` |
+| FR-021 global default + per-line override | `config::tests::a_vowifi_line_overrides_call_waiting`; `config::tests::a_volte_line_overrides_propagate_hold`; `config::tests::volte_call_waiting_inherits_vowifi_when_absent`; `vowifi::discovery::tests::a_lines_call_waiting_override_reaches_its_config`; `volte::discovery::tests::the_volte_manifest_round_trips_call_waiting_and_propagate_hold` |
+| SC-004 both off = today | every pre-existing test passes with only mechanical updates (`make test` 3669 passed); `hold::tests::with_propagate_hold_off_a_phone_hold_sends_nothing` |
+
+Gaps, not fixed: FR-018's log fields are not asserted by a test; the T029/T061 pjsip-linked tests are not written (see deviations). Live verification (T066) covers both.

@@ -849,6 +849,235 @@ mod tests {
         ));
     }
 
+    /// Adds a second connected call, `c2`, with its own relay, to `rig`.
+    fn with_second_call(rig: &mut Rig) -> std::sync::Arc<crate::ims::carrier_leg::CarrierLeg> {
+        use super::super::call::test_active_call;
+        let (media, leg) =
+            super::super::reinvite::tests::live_established(crate::ims::carrier_leg::Relabel::Any);
+        let mut call = test_active_call("c2", "tag-2", "<sip:+919000000002@ims.example>;tag=b2");
+        call.established_media = Some(media);
+        call.dialog.from = "<sip:me@ims.example>;tag=tag-2".to_string();
+        call.dialog.remote_target = "sip:second@example.net".to_string();
+        call.dialog.cseq = 40;
+        rig.st.calls.push(call);
+        leg
+    }
+
+    fn phone_hold_on(rig: &mut Rig, call_id: &str, direction: &str) {
+        rig.with(|st, _, p| st.on_phone_hold(p, call_id, direction));
+    }
+
+    fn respond_on(rig: &mut Rig, call_id: &str, status: u16, cseq: u32, body: &str) -> bool {
+        let resp = SipResponse {
+            status,
+            reason: "x".into(),
+            headers: vec![
+                ("Call-ID".to_string(), call_id.to_string()),
+                ("CSeq".to_string(), format!("{cseq} INVITE")),
+                ("Content-Type".to_string(), "application/sdp".to_string()),
+            ],
+            body: body.to_string(),
+        };
+        rig.with(|st, session, p| st.on_hold_response(session, p, &resp))
+    }
+
+    fn call_id_of(msg: &str) -> String {
+        msg.lines()
+            .find_map(|l| l.strip_prefix("Call-ID: "))
+            .unwrap()
+            .to_string()
+    }
+
+    /// specs/166 US3: five swaps, each holding one call and resuming the
+    /// other at the carrier, each re-INVITE on its own call's dialog. After
+    /// every swap exactly one call is `sendrecv` and the other held, and only
+    /// the selected call's relay sends toward the carrier.
+    #[test]
+    fn swapping_five_times_alternates_which_call_is_held_at_the_carrier() {
+        let mut rig = Rig::new();
+        let leg2 = with_second_call(&mut rig);
+        let leg1 = rig.leg.clone();
+        // Call 2 was answered, so the phone holds call 1 first.
+        let mut active = "c2";
+        let mut versions = std::collections::HashMap::from([("c1", 73193689u32), ("c2", 73193689)]);
+        phone_hold_on(&mut rig, "c1", "sendonly");
+        for swap in 0..=5 {
+            let held = if active == "c1" { "c2" } else { "c1" };
+            if swap > 0 {
+                phone_hold_on(&mut rig, held, "sendonly");
+                phone_hold_on(&mut rig, active, "sendrecv");
+            }
+            rig.drive();
+            let mut sent = Vec::new();
+            while let Some(msg) = rig.received() {
+                if msg.starts_with("INVITE ") {
+                    sent.push(msg);
+                }
+                if sent.len() == if swap == 0 { 1 } else { 2 } {
+                    break;
+                }
+            }
+            for invite in &sent {
+                let call_id = call_id_of(invite);
+                let target = if call_id == "c1" {
+                    "sip:caller@example.net"
+                } else {
+                    "sip:second@example.net"
+                };
+                assert!(
+                    invite.starts_with(&format!("INVITE {target} ")),
+                    "own dialog: {invite}"
+                );
+                let cseq = cseq_of_request(invite);
+                let version = versions.get_mut(call_id.as_str()).unwrap();
+                let direction = if call_id == held {
+                    "a=recvonly"
+                } else {
+                    "a=sendrecv"
+                };
+                assert!(respond_on(
+                    &mut rig,
+                    &call_id,
+                    200,
+                    cseq,
+                    &carrier_answer(direction, *version)
+                ));
+                *version += 1;
+                assert!(rig.received().unwrap().starts_with("ACK "));
+            }
+            let hold = |id: &str| rig.st.calls.get(id).unwrap().phone_hold.confirmed;
+            assert_eq!(
+                hold(held),
+                MediaDirection::SendOnly,
+                "swap {swap}: {held} held at the carrier"
+            );
+            assert_eq!(
+                hold(active),
+                MediaDirection::SendRecv,
+                "swap {swap}: {active} live"
+            );
+            let (held_leg, live_leg) = if held == "c1" {
+                (&leg1, &leg2)
+            } else {
+                (&leg2, &leg1)
+            };
+            assert_eq!(held_leg.state().phone_direction, MediaDirection::SendOnly);
+            assert_eq!(live_leg.state().phone_direction, MediaDirection::SendRecv);
+            active = held;
+        }
+    }
+
+    /// specs/166 US3 scenario 2: a phone-side three-way mix takes both calls
+    /// off hold, and both carry audio toward the carrier at once.
+    #[test]
+    fn both_calls_unheld_at_once_carry_audio_both_ways() {
+        use crate::ims::carrier_leg::CarrierEnd;
+        let mut rig = Rig::new();
+        let leg2 = with_second_call(&mut rig);
+        phone_hold_on(&mut rig, "c1", "sendonly");
+        phone_hold_on(&mut rig, "c1", "sendrecv");
+        phone_hold_on(&mut rig, "c2", "sendrecv");
+        for leg in [rig.leg.clone(), leg2] {
+            let state = leg.state();
+            assert!(CarrierEnd::Destination(leg.clone()).may_send(&state));
+            assert!(CarrierEnd::Destination(leg.clone()).may_send_dtmf(&state));
+            assert!(CarrierEnd::Source(leg).may_send(&state));
+        }
+    }
+
+    /// Per-call transactions are independent: a 491 on one call delays only
+    /// that call's retry, never the other call's hold.
+    #[test]
+    fn a_glare_on_one_call_does_not_delay_the_others_hold() {
+        let mut rig = Rig::new();
+        with_second_call(&mut rig);
+        phone_hold_on(&mut rig, "c1", "sendonly");
+        rig.drive();
+        let first = rig.received().unwrap();
+        assert_eq!(call_id_of(&first), "c1");
+        assert!(respond_on(&mut rig, "c1", 491, cseq_of_request(&first), ""));
+        phone_hold_on(&mut rig, "c2", "inactive");
+        rig.drive();
+        let second = rig.received().expect("c2's hold goes out at once");
+        assert_eq!(call_id_of(&second), "c2");
+        assert!(second.contains("a=inactive"));
+        assert!(rig
+            .st
+            .calls
+            .get("c1")
+            .unwrap()
+            .phone_hold
+            .retry_at
+            .is_some());
+        assert!(rig
+            .st
+            .calls
+            .get("c2")
+            .unwrap()
+            .phone_hold
+            .retry_at
+            .is_none());
+    }
+
+    /// FR-018: each hold step is logged with the call it concerns.
+    #[test]
+    fn the_hold_logs_name_the_call_and_what_happened() {
+        use crate::modules::at_worker::test_log::capture;
+        let mut rig = Rig::new();
+        let ((), logs) = capture(|| {
+            rig.phone_hold("sendonly");
+            rig.drive();
+            let cseq = cseq_of_request(&rig.received().unwrap());
+            assert!(rig.respond(491, cseq, None));
+            rig.drive_at(Instant::now() + Duration::from_secs(5));
+            let cseq = cseq_of_request(&rig.received().unwrap());
+            assert!(rig.respond(488, cseq, None));
+            rig.phone_hold("inactive");
+            rig.drive();
+            let cseq = cseq_of_request(&rig.received().unwrap());
+            assert!(rig.respond(200, cseq, Some(&carrier_answer("a=inactive", 73193689))));
+        });
+        for (phrase, fields) in [
+            (
+                "phone hold",
+                &[
+                    "call_id=c1",
+                    "direction=\"sendonly\"",
+                    "propagate_hold=true",
+                ][..],
+            ),
+            (
+                "sending hold re-INVITE",
+                &["call_id=c1", "direction=\"sendonly\""][..],
+            ),
+            (
+                "hold re-INVITE glare; retrying",
+                &["call_id=c1", "after_ms="][..],
+            ),
+            ("carrier refused hold", &["call_id=c1", "status=488"][..]),
+            (
+                "carrier accepted hold",
+                &["call_id=c1", "direction=\"inactive\""][..],
+            ),
+        ] {
+            let line = logs
+                .lines()
+                .find(|l| l.contains(phrase))
+                .unwrap_or_else(|| panic!("no {phrase:?} in {logs}"));
+            for field in fields {
+                // A `&str` field logs quoted, a `%` one bare.
+                let quoted = field
+                    .split_once('=')
+                    .map(|(k, v)| format!("{k}=\"{}\"", v.trim_matches('"')))
+                    .unwrap_or_default();
+                assert!(
+                    line.contains(field) || line.contains(&quoted),
+                    "{phrase}: {field} missing from {line}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_next_bye_after_a_hold_has_a_higher_cseq() {
         let mut rig = Rig::new();

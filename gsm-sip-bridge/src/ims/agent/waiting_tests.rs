@@ -364,3 +364,54 @@ fn the_busy_refusal_reason_is_exactly_busy() {
     let rig = Rig::new();
     assert_eq!(rig.st.outbound_refusal(false, false), Some("busy"));
 }
+
+// ---- FR-018: the log lines name the calls ----------------------------------
+
+#[test]
+fn the_waiting_and_full_line_logs_name_the_calls() {
+    use crate::modules::at_worker::test_log::capture;
+    // A waiting call offered behind c1.
+    let mut rig = Rig::new();
+    rig.call_waiting = true;
+    let agent_b = TcpListener::bind("127.0.0.1:0").unwrap();
+    rig.control_addr = agent_b.local_addr().unwrap();
+    let b = std::thread::spawn(move || {
+        let (stream, _) = agent_b.accept().unwrap();
+        let _ = read_msg(&mut std::io::BufReader::new(stream));
+    });
+    let inbound = Inbound::detached();
+    let (sink, _peer) = sink_pair();
+    let ((), logs) = capture(|| {
+        rig.with(|st, session, p| {
+            st.handle_inbound_invite(session, &inbound, p, &new_invite("c2"), &sink)
+        })
+    });
+    b.join().unwrap();
+    let line = logs
+        .lines()
+        .find(|l| l.contains("offering a waiting call"))
+        .unwrap_or_else(|| panic!("{logs}"));
+    assert!(
+        line.contains("call_id=\"c2\"") || line.contains("call_id=c2"),
+        "{line}"
+    );
+    assert!(line.contains("waiting_behind=c1"), "{line}");
+
+    // A third call on a full line.
+    let mut full = Rig::new();
+    full.call_waiting = true;
+    full.st
+        .calls
+        .push(test_active_call("c2", "tag-2", SECOND_CALLER));
+    let ((), logs) = capture(|| {
+        full.with(|st, session, p| {
+            st.handle_inbound_invite(session, &inbound, p, &new_invite("c3"), &sink)
+        })
+    });
+    let line = logs
+        .lines()
+        .find(|l| l.contains("declining inbound call: the line already has two calls"))
+        .unwrap_or_else(|| panic!("{logs}"));
+    assert!(line.contains("c3"), "{line}");
+    assert!(line.contains("calls=2"), "{line}");
+}
