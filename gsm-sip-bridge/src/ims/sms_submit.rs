@@ -361,6 +361,34 @@ mod tests {
         assert_eq!(first.len(), 66);
     }
 
+    /// The part counts the web UI's estimate (`webui/assets/app.js`,
+    /// `smsSplit`) must show for the same texts: whole characters per part,
+    /// so a text of extension characters or emoji needs more parts than its
+    /// total divided by 153 or 67 (PR review, 2026-11-29).
+    #[test]
+    fn the_part_count_follows_whole_characters() {
+        let emoji = "\u{1F600}";
+        for (text, parts) in [
+            ("a".repeat(160), 1),
+            ("a".repeat(161), 2),
+            ("^".repeat(80), 1),
+            // 306 septets, 76 extension characters per part: 76 + 76 + 1.
+            ("^".repeat(153), 3),
+            ("\u{44F}".repeat(70), 1),
+            ("\u{44F}".repeat(71), 2),
+            (emoji.repeat(35), 1),
+            // 134 units, 33 emoji per part: 33 + 33 + 1.
+            (emoji.repeat(67), 3),
+        ] {
+            assert_eq!(
+                split_text(&text, 0).unwrap().len(),
+                parts,
+                "{} chars",
+                text.chars().count()
+            );
+        }
+    }
+
     #[test]
     fn a_retransmission_sets_reject_duplicates_and_keeps_its_reference() {
         let parts = split_text("Hi", 0).unwrap();

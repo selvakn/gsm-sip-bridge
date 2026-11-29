@@ -80,7 +80,7 @@ Added after the live duplicate of 2026-11-16 (research F4).
 
 - [X] T022 `RELEASE_NOTES.md` (one bullet under `## Unreleased`), `docs/configuration.md` (`[sms].enabled`, `sms_rp_ack_timeout_sec` in both sections, the `[webui]` paragraph), `docs/features.md`, `README.md` and `config.toml.example`.
 - [X] T023 Wording is independent of the entry point (clarification 2026-11-16). Docs, comments and errors describe sending as the line's. The web UI is described as the first submitter, and `Outbox::submit`'s errors are worded for "whoever submitted it".
-- [X] T024 Checks, 2026-11-29, after T052, on main `ffb7e27`: on the branch head `make format`, `make lint` and `make test` (3759 passed, 0 failed); on the send and storing commits `make lint` and `tests/test_sms_retry_sweep.rs` (18 passed each).
+- [X] T024 Checks, 2026-11-29, after T052, on main `ffb7e27`: on the branch head `make format`, `make lint` and `make test` (3759 passed, 0 failed; 3768 with the review fixes, T053–T057); on the send and storing commits `make lint` and `tests/test_sms_retry_sweep.rs` (18 passed each).
 
 ## Phase 9: User Stories 7–9 - Store sent SMS and report their outcome (`c754d64`)
 
@@ -112,6 +112,14 @@ Added after the live duplicate of 2026-11-16 (research F4).
 - [X] T048 Docs: `RELEASE_NOTES.md` (bullet "Delivery reports for sent SMS", with the on-by-default upgrade note and the store change), `docs/configuration.md` (both keys; the delivery section; the badges; `retry_max_age_sec` from settling), `docs/features.md`, `docs/observability.md` (`delivery_notice_status`), `docs/operations.md`.
 - [X] T050 [US10] A message the service centre took no part of gets no delivery outcome: `settle` clears `delivery_status` to `NULL` and deletes its rows (`any_part_taken`, `forgo`) (FR-048a, D28, clarification 2026-11-28). Docs: `docs/configuration.md`, `docs/observability.md` and the commit message. Test: `a_message_the_service_centre_took_no_part_of_has_no_delivery_outcome`; three store notification tests and the seven `sms::delivery` pass tests used such a message to get an outcome; they now use a part reported undelivered (`reported_undelivered`, `settled_message`).
 - [X] T052 [US10] RP-ACK to a delivery report only once it is recorded (2026-11-29, maintainer): the `MESSAGE` is answered `200 OK` at once; `StoreCommand::RecordStatusReport` carries `sms_delivery::ReportAck` (RP-MR, IP-SM-GW, and the `Call-ID` for `In-Reply-To`), which the store writer hands back on the agent's `ReportAcks` channel only after `record_report` succeeds (`hand_back_report_ack`); `send_recorded_report_acks` sends it from the dispatch loop every pass. A report that fails to record, or arrives with no store, gets no RP-ACK. A report on an SMS-COMMAND, or one cut short, is still acknowledged at once (FR-043, FR-043a, D30). Docs: `docs/configuration.md` and the commit message. Tests: `a_delivery_report_is_acknowledged_and_settles_the_sent_sms` (now asserts `200 OK` alone first, and the store already settled when the RP-ACK goes), `a_delivery_report_the_store_cannot_record_is_not_acknowledged` (a trigger makes the write fail; a later report that matches nothing is still acknowledged), `a_delivery_report_without_a_store_is_not_acknowledged`. The store-failure test fails when the writer hands the RP-ACK back regardless of the write. Checked live on 2026-11-29 (quickstart): an 8-part SMS's reports were each recorded before their RP-ACK went out, and it settled `Delivered` 8/8.
+
+## Phase 11: Review fixes (2026-11-29), one commit on top
+
+- [X] T053 [US2] A `MESSAGE` that reaches an inbound call's ring or ACK wait goes to the dispatch loop's handler: `RingService::serve_request`, `RingDispatch` (wrapping `RingRefresh`, now inherent methods) and `serve_outside_call` in `ims/agent/mod.rs`; `await_offerless_ack` takes the session `&mut`. The ring wait's `tick` also sends the RP-ACKs owed for recorded reports (FR-012a). Tests: `a_message_that_arrives_while_a_call_is_set_up_goes_to_the_loop`, `an_rp_ack_that_reaches_a_ring_wait_confirms_the_part`.
+- [X] T054 [US10] A repeated report after a TP-MR wrap. Schema v9: `sms_report_fingerprints` and `sms_outbox_parts.sent_at` (written by `record_submitted_part`). `record_report` takes a report matching a final report's fingerprint (line, TP-MR, recipient, TP-SCTS) for a repeat and matches it to nothing; each final report leaves one; `expire` forgets them after `status_report_timeout_sec`. For a first report long after its message settled, a part first sent more than `REPORT_CLOCK_SLACK_SECS` (2 h) after the report's TP-SCTS is not a candidate. The first version had only the 2 h rule; the maintainer pointed out that a busy line wraps its TP-MR within 2 h, so fingerprints were added, in the same v9 (FR-045a, FR-045b, FR-052a, research D20). Tests: `a_repeated_report_is_not_matched_to_a_newer_part_however_soon_the_tp_mr_wraps`, `a_final_report_after_an_interim_one_is_not_a_repeat`, `report_fingerprints_are_kept_for_the_report_timeout`, `a_report_long_after_its_message_settled_is_not_matched_to_a_newer_part`, `a_part_whose_first_send_is_not_known_is_not_judged_by_it`, `test_v8_to_v9_adds_sent_at_and_report_fingerprints`. Two tests that reused a byte-identical report for a second message now give it its own TP-SCTS (`some_reports_in_time_settle_partially_delivered`; the agent tests' `status_report_rp_data` stamps the current time, as its fixed 2026-11-22 date fell days before the part's first send). The current-version asserts in `tests/test_store_restart.rs` and `tests/test_sms_retry_store.rs` move to 9.
+- [X] T055 Docs: `docs/configuration.md` no longer lists `sms_rp_ack_timeout_sec` under `[[vowifi.line]]` (no such field; the line would fail to start) and lists it under `[volte]`, where it was missing. Every other per-line row was checked against `RawVowifiLine` and `RawVolteLine`.
+- [X] T056 [US1] Web UI part count: `smsSplit` fills parts with whole characters, as `gsm7_chunks`/`ucs2_chunks` do (FR-022). Test: `the_part_count_follows_whole_characters` (Rust side).
+- [X] T057 Docs for T053–T056: `RELEASE_NOTES.md` (schema v9), `docs/observability.md` (`sent_at`, `sms_report_fingerprints`), `docs/greptile-review-learnings.md` (two lessons), and this spec-kit.
 
 ## Review history (amends to the same commit)
 
@@ -149,6 +157,13 @@ Added after the live duplicate of 2026-11-16 (research F4).
 13. **Outbox capacity in the config** (2026-11-29) → T051.
 14. **RP-ACK to a report only after it is recorded** (2026-11-29): the RP-ACK went in the same pass as the report was queued for the store, before the write → T052.
 
+### Review fixes (2026-11-29, one commit on top)
+
+1. **RP-ACK and RP-ERROR lost while a call rings** → T053.
+2. **A repeated report settles a newer message after a TP-MR wrap** → T054. Then the maintainer: 2 h is too long for a busy line → fingerprints (T054).
+3. **`sms_rp_ack_timeout_sec` documented per line** → T055.
+4. **The web UI's part count divides the total** → T056.
+
 ## Deviations
 
 - **One commit instead of one per layer** (constitution III). The work was built and corrected by amending at the maintainer's request (plan, Complexity Tracking).
@@ -161,5 +176,6 @@ Added after the live duplicate of 2026-11-16 (research F4).
 
 - **The operator's 400 to our RP-ACK to its reports** (research F11). Not ours; reported to the operator. It slows reports of long messages.
 - **Live gaps for storing and delivery:** a VoLTE line; a report the store could not record (T052); the send notification's `[Late]` retry; settling `Unknown` by timeout; a modem line's own EF_SMSS write by the bridge. The `queued` state and settling `Partially delivered` by timeout were checked live on 2026-11-29 (quickstart).
+- **Review fixes not run live** (T053–T056): an RP-ACK arriving while a call rings, a repeated report after a TP-MR wrap, and the web UI's new part count in a browser. They are covered by the tests named in the tasks only.
 - **Live gaps** (quickstart): a late RP-ACK has not recurred live, and the bridge's own EF_SMSS read and write on a modem line, and a VoLTE line, have not been run live.
 - **Observed flake, unrelated code:** `amr_forward::relay::tests::counters_are_kept_per_direction` failed once in a full run (`(0, 3)` vs `(1, 3)`). It passed 10 of 10 on its own, and the next full run passed. It asserts before the relay counts.

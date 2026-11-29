@@ -1783,8 +1783,6 @@ fn a_refresh_does_not_end_a_failure_a_full_registration_still_owes() {
 /// matching nothing.
 #[test]
 fn a_call_declined_busy_from_the_ring_wait_is_the_loops_decline() {
-    use super::inbound::RingService;
-
     let mut rig = Rig::new();
     let raw = "INVITE sip:me@10.0.0.9:5060 SIP/2.0\r\n\
                Via: SIP/2.0/UDP 10.1.1.1:5067;branch=z9hG4bKsecond\r\n\

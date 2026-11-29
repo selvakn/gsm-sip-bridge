@@ -410,6 +410,18 @@ time (reply ordering, failure policy, what a repair may close).
 - Read queued replies **before** judging timers, in every place that does both.
 - Before pushing, ask of each action the new place can take: what else is using
   what it touches? (A rebuild of a silent connection can cut a call's INVITE.)
+- A wait's "ignore everything else" branch is a second place too. When the loop
+  starts serving a new request, check every wait that parks it: SMS sending
+  (specs/166) made the network's RP-ACK, a `MESSAGE`, the only confirmation of
+  a sent part, and the ring wait still dropped every `MESSAGE`, so a part
+  confirmed while a call rang was sent again. The waits now hand requests they
+  do not handle to the loop's handler (`RingService::serve_request`).
+- A key that wraps (a one-octet TP-MR) and rows deleted once their item is
+  done: a repeat of the message that completed an item falls through to the
+  next holder of the key. Test the matcher against a repeat after the deletion,
+  not only against two live holders. A time window is no fix when the key can
+  wrap faster than the window (a busy line wraps its TP-MR in minutes):
+  recognise the repeat itself, by what it carries that a new message cannot.
 
 ### Work that must not block the loop (#163, background re-authentication)
 

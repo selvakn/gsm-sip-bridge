@@ -503,9 +503,20 @@ serves a read-only browser for it at `http://localhost:8088`. For direct
 | `tp_mr` | TP-Message-Reference the part was sent with; its report names it by this and the recipient |
 | `accepted_at` | Unix seconds when the service centre was known to have taken the part: its RP-ACK, or a report on it if that came first. `NULL` until then; a part never taken is not waited for |
 | `waiting_since` | Unix seconds the part's wait for its final report counts from: when it was first sent, then `accepted_at`, then its latest interim report |
+| `sent_at` | Unix seconds the part was first sent. A report whose service-centre timestamp is more than 2 hours before it is on an older message that used the same TP-MR, and is not matched to this part (this catches a first report that comes long after its message settled; a repeated report is caught by `sms_report_fingerprints`). `NULL` when not known (a row made by the RP-ACK, or a part taken before schema v9) |
 | `status` | `pending`, `delivered` or `undelivered` |
 | `tp_status` | TP-Status of the last report on the part (TS 23.040 §9.2.3.15), interim ones included |
 | `reported_at` | Unix seconds of its final report |
+
+**sms_report_fingerprints table** (schema v9; one row per final delivery report recorded, kept for `[sms].status_report_timeout_sec` after it was recorded, then deleted by the supervisor's pass). The service centre sends a report again when the bridge's RP-ACK to it is late or refused. A repeat is identical to the original in these four fields, while a report on a newer message that reused the TP-MR carries its own timestamp, so a report matching a row here is a repeat and is matched to no part, however much the line has sent since:
+
+| Column | Description |
+|---|---|
+| `module_id`, `transport` | The line |
+| `tp_mr` | TP-Message-Reference the report named |
+| `recipient` | The recipient as the report gave it |
+| `sc_timestamp` | The report's TP-SCTS (when the service centre took the part), Unix seconds |
+| `recorded_at` | Unix seconds when the report was recorded |
 
 **recent_sms view**: the 200 latest SMS of both tables, newest first.
 

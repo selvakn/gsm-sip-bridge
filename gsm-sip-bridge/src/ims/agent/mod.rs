@@ -2290,10 +2290,11 @@ impl Default for ReportAcks {
 
 /// Sends the RP-ACKs the store writer has handed back, each for a delivery
 /// report it has recorded ([`ReportAcks`]), built from `session` as it is now
-/// like every other request. Every pass, so a report waits for its RP-ACK the
-/// store write and at most one pass; while the loop is parked in a blocking
-/// handler it waits longer, and a service centre that gives up sends the
-/// report again, which matches nothing new and is acknowledged.
+/// like every other request. Every pass, and every poll of a ring wait
+/// ([`RingDispatch`]), so a report waits for its RP-ACK the store write and at
+/// most one pass; while the loop is parked in another blocking handler it
+/// waits longer, and a service centre that gives up sends the report again,
+/// which matches nothing new and is acknowledged.
 fn send_recorded_report_acks(
     session: &mut crate::ims::RegisteredSession,
     p: &DispatchParams,
@@ -2308,6 +2309,67 @@ fn send_recorded_report_acks(
             p.sms_report_pcscf_route,
         ));
     }
+}
+
+/// The dispatch loop's work while an inbound call rings and the loop is parked
+/// in the ring or ACK wait ([`inbound::RingService`]): the registration
+/// refresh ([`registration_refresh::RingRefresh`]), the RP-ACKs owed for
+/// recorded delivery reports, and the requests the loop serves outside any
+/// call ([`serve_outside_call`]), each by the loop's own code.
+struct RingDispatch<'a, 'p> {
+    refresh: registration_refresh::RingRefresh<'a>,
+    p: &'a DispatchParams<'p>,
+}
+
+impl inbound::RingService for RingDispatch<'_, '_> {
+    fn answer(
+        &mut self,
+        session: &mut crate::ims::RegisteredSession,
+        response: &crate::ims::sip_client::SipResponse,
+    ) -> bool {
+        self.refresh.answer(session, response)
+    }
+
+    fn tick(&mut self, session: &mut crate::ims::RegisteredSession) {
+        self.refresh.tick(session);
+        send_recorded_report_acks(session, self.p, self.refresh.reports());
+    }
+
+    fn decline_busy(&mut self, invite: &SipRequest, sink: &SipSink) {
+        self.refresh.decline_busy(invite, sink);
+    }
+
+    fn serve_request(
+        &mut self,
+        session: &mut crate::ims::RegisteredSession,
+        req: &SipRequest,
+        sink: &SipSink,
+    ) -> bool {
+        serve_outside_call(session, self.p, self.refresh.reports(), req, sink)
+    }
+}
+
+/// Handles `req` with the dispatch loop's own handler if the loop serves it
+/// outside any call, for a wait that parks the loop ([`RingDispatch`]).
+/// `false` leaves it to the wait.
+///
+/// Only a `MESSAGE` ([`handle_message`]). Its RP-ACK or RP-ERROR is the only
+/// answer the outbox gets to a part it sent: one dropped while a call rang
+/// left the part to time out and be sent again after it was delivered, or a
+/// permanent refusal to be retried (PR review, 2026-11-29). An incoming SMS
+/// or a delivery report is not lost either.
+fn serve_outside_call(
+    session: &mut crate::ims::RegisteredSession,
+    p: &DispatchParams,
+    reports: &mut ReportsInFlight,
+    req: &SipRequest,
+    sink: &SipSink,
+) -> bool {
+    if req.method != "MESSAGE" {
+        return false;
+    }
+    handle_message(session, p, reports, req, sink);
+    true
 }
 
 /// Runs `f` on the outbox, then — with the lock released — records what it
@@ -3967,7 +4029,10 @@ impl LoopState {
         // only once the call connects (specs/093).
         p.obs.set_inbound_setup(true);
         let handled = {
-            let mut ring = registration_refresh::RingRefresh::new(self, p.refresh_ctx(), inbound);
+            let mut ring = RingDispatch {
+                refresh: registration_refresh::RingRefresh::new(self, p.refresh_ctx(), inbound),
+                p,
+            };
             inbound::handle_invite(
                 session,
                 req,

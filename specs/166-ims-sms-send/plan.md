@@ -36,10 +36,17 @@ A line's IMS agent gains an **outbox**. The rest of the work wires submitters in
 `0103d82`, delivery reports (D18–D30):
 
 11. **Protocol.** `sms_submit` sets TP-SRR when asked; `sms_pdu` decodes SMS-STATUS-REPORT; the agent answers its `MESSAGE` `200 OK` and hands it to the store (`RecordStatusReport`) with the RP-ACK it owes, which the writer hands back once the report is recorded and the dispatch loop then sends (D30).
-12. **Store.** Schema v8: delivery and notification columns and `line_phone` on `sms_outbox`, and `sms_outbox_parts`. `store::sms_delivery` writes part rows from the first send (`PartSubmitted`) and the RP-ACK (`PartAccepted`), matches reports, settles, expires, and serves the delivery notification's claims (`Notice::{Claim, Queue, Skip}`).
+12. **Store.** Schema v8 (and v9, `sent_at` and `sms_report_fingerprints`, from the review fixes): delivery and notification columns and `line_phone` on `sms_outbox`, and `sms_outbox_parts`. `store::sms_delivery` writes part rows from the first send (`PartSubmitted`) and the RP-ACK (`PartAccepted`), matches reports, settles, expires, and serves the delivery notification's claims (`Notice::{Claim, Queue, Skip}`).
 13. **Posting.** The store writer claims an outcome it settles and the recorder relays it to Agent B (`SmsDeliveryReport`). `sms::delivery` is the supervisor's 60 s pass: settle what is ready or overdue, post what is unclaimed, retry, abandon (only while `retry_enabled`), skip.
 14. **Notifications.** `Category` on every SMS notification, `SMS ID` and `Status` on the send and delivery ones, part counts as separate numbers, and `Phone` falling back to `line_phone`.
 15. **Config and UI.** `[sms].request_status_reports` (default on) and `status_report_timeout_sec`; `GET /api/sms/outbox` returns the read-time `status` and `delivery_notice_status`; the SMS Outbox shows one status badge and a second badge for the delivery notification.
+
+Review fixes (2026-11-29), one commit on top of the four:
+
+16. **Ring wait.** `inbound::RingService::serve_request` takes a request the ring or ACK wait does not handle itself; the agent's `RingDispatch` wraps `RingRefresh` and sends a `MESSAGE` to `handle_message` (`serve_outside_call`), and its `tick` also sends the RP-ACKs owed for recorded reports.
+17. **Report matching.** Schema v9 adds `sms_report_fingerprints` and `sms_outbox_parts.sent_at`. `record_report` takes a report matching the fingerprint of a final report already recorded (line, TP-MR, recipient, TP-SCTS) for a repeat and matches it to nothing; each final report leaves one, and `expire` forgets them after `status_report_timeout_sec`. For a first report long after its message settled, it also drops a candidate first sent more than `REPORT_CLOCK_SLACK_SECS` (2 h) after the report's TP-SCTS.
+18. **Docs.** `sms_rp_ack_timeout_sec` documented under `[vowifi]` and `[volte]`, no longer in `[[vowifi.line]]`.
+19. **Web UI.** The part count fills parts with whole characters (`smsSplit`).
 
 ## Technical Context
 
@@ -105,6 +112,20 @@ Real `git grep` output at `c35afb5` for the send path, and at `0103d82` for stor
 | Retry sweep (`claim_for_retry_in`, `abandon_expired_in`) | `sms/retry.rs:318`, `:319`, `:430`, `:431`; `store/sms.rs:190`, `:194`, `:282`, `:286`; `store/sms_outbox.rs:443`, `:462` | - | `retry_eligible` gates `abandoned` | One sweep, both tables (`RetryTable`) |
 | RP-ACK to a delivery report (`ReportAck`, `ReportAcks`, D30) | `git grep -nE 'report_acks\|ReportAcks\|ReportAck\b\|send_recorded_report_acks'` outside tests: `store/sms_delivery.rs:202` (`ReportAck`); `store/mod.rs:127`, `:128`, `:264`, `:265`; `ims/agent/sms_outbox_record.rs:38`, `:290`, `:291`; `ims/agent/mod.rs:1116` (created per agent), `:1159`, `:1761` (built from the report's `MESSAGE`), `:1779`, `:2279` (`ReportAcks`), `:2297`/`:2302` (`send_recorded_report_acks`), `:2425` (`DispatchParams`), `:3237` (every pass) | `ReportAck` copies the RP-MR, IP-SM-GW and `Call-ID` from the report's `MESSAGE` | "only once the report is recorded" | The dispatch loop is the only sender; it drains the channel without blocking, and builds each RP-ACK from the registration as it is then. A report that fails to record, or arrives with no store, gets none |
 | `[sms]` keys | `request_status_reports`: `config/raw.rs:153`, `:168` (default `true`), `config/build.rs:367`, `config/mod.rs:463`; `status_report_timeout_sec`: `config/raw.rs:154`, `config/build.rs:368`–`:371` (`3_600..=2_592_000`), `config/mod.rs:466`, `:470` (default 604 800) | `Forwarding`/settings snapshots in the agent and the pass | - | Read at start like every key |
+
+### Review fixes (2026-11-29), grep on the working tree before the commit
+
+| Changed item | Readers / writers (grep) | Copies at construction | Invariants and comments | Decision |
+|---|---|---|---|---|
+| `inbound::RingService` (new `serve_request`) | `grep -rn 'RingService\|serve_request\|RingDispatch\|serve_outside_call' src` outside tests: `src/ims/agent/inbound.rs:245`, `:898` (`handle_invite`, `handle_offerless_invite` take it), `:1350`, `:1369` (trait), `:1525`, `:1560` (`await_offerless_ack`), `:1661` (`await_pbx_answer`); `src/ims/agent/mod.rs:2319`–`:2361` (`RingDispatch`, `serve_outside_call`), `:4032` (built in `handle_inbound_invite`) | `RingDispatch` borrows `DispatchParams` and, through `RingRefresh`, `LoopState.reports` | `HeldMessages` still re-queues responses only; the waits' "ignore" branches now come after `serve_request` | Only `MESSAGE` is served; the `NOTIFY`/`OPTIONS` drop is older than this feature and left as it was |
+| `await_offerless_ack` (`session` now `&mut`) | `grep -rn 'await_offerless_ack(' src`: `src/ims/agent/inbound.rs:1034` (production), `:1518` (definition), tests `:2111`, `:2296`, `:2340` | - | - | Needed by `handle_message` |
+| `RingRefresh` (trait impl → inherent methods, `reports()`) | `grep -rn 'RingRefresh' src`: `src/ims/agent/registration_refresh.rs:602`–`:628`, `src/ims/agent/mod.rs:2316`, `:2320`, `:2670` (doc), `:4033`; test `registration_tests.rs:1803` | - | `ringing` set and cleared as before (`new`/`Drop`) | Reached only through `RingDispatch` |
+| `sms_outbox_parts.sent_at` (schema v9) | `grep -rn 'sms_outbox_parts' src` outside `schema.rs` and tests: inserts at `src/store/sms_delivery.rs:321` (`record_submitted_part`, sets it) and `:345` (`record_accepted_part`, leaves it `NULL`); read at `:398` (`record_report`); the updates at `:447`, `:458`, the reads at `:579`, `:590`, `:698` and the deletes at `:609`, `:647`, `:740` do not touch it | - | `waiting_since` keeps moving; `sent_at` never does | Backfilled from `waiting_since` only where it still is the first send |
+| `REPORT_CLOCK_SLACK_SECS` (2 h) | `grep -rn 'SLACK\|SKEW\|CLOCK_' src`: only `src/store/sms_delivery.rs:130` | - | - | No existing clock allowance to reuse. Live TP-SCTS was within seconds of our clock. Only for a first report long after its message settled: a busy line wraps its TP-MR well within 2 h, so repeats are caught by fingerprint |
+| `sms_report_fingerprints` (schema v9) | `grep -rn 'sms_report_fingerprints' src` outside tests: `src/store/schema.rs:435`, `:444` (v9 table and index); `src/store/sms_delivery.rs:482` (`is_repeat`, read; called at `:386`), `:503` (`record_fingerprint`, insert in `record_report`'s transaction, called at `:463`), `:746` (`expire`, delete) | - | Kept for `status_report_timeout_sec`, the existing wait, not a new limit | Only final reports, so a final after an interim on the same part is not a repeat |
+| `smsEstimate` (web UI) | `grep -n 'smsEstimate\|smsSplit\|gsm7Widths\|ucs2Widths' src/webui/assets/app.js`: `:342`–`:399`, used at `:437` | - | Mirrors `sms_submit::gsm7_chunks`/`ucs2_chunks` | Pinned by `the_part_count_follows_whole_characters` on the Rust side |
+
+New strings: one log line (`a delivery report from before this part was sent is not about it: …`); `grep -rn 'contains("\|starts_with("' src/ims src/store src/sms` finds no classifier that reads it.
 
 **New error strings vs. classifiers.** `INTERRUPTED_ERROR` and the store-refusal reason are shown to people and stored; no `contains(`/`starts_with(` in `src/ims` or `src/sms` reads them.
 
@@ -199,7 +220,7 @@ README.md, RELEASE_NOTES.md, config.toml.example, docs/{configuration.md,feature
 # c754d64 (storing) and 0103d82 (delivery reports)
 gsm-sip-bridge/src/
 ├── store/
-│   ├── schema.rs              # v7 (sms_outbox, sms → sms_inbox, recent_sms), v8 (delivery columns, sms_outbox_parts)
+│   ├── schema.rs              # v7 (sms_outbox, sms → sms_inbox, recent_sms), v8 (delivery columns, sms_outbox_parts), v9 (sms_outbox_parts.sent_at, sms_report_fingerprints)
 │   ├── sms_outbox.rs          # new: rows, progress, finish, restart failing, send-notification claims
 │   ├── sms_delivery.rs        # new (0103d82): part rows, report matching, settle, expire, delivery-notice claims
 │   ├── sms.rs                 # RetryTable: retry helpers for both tables

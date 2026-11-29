@@ -47,6 +47,13 @@ Delivery reports (`0103d82`):
 - `tests/test_sms_outbox_forward.rs`: `a_delivery_outcome_is_posted_with_its_parts_and_late_when_retried`, `agent_b_posts_a_handed_delivery_outcome_and_releases_its_claim`.
 - `tests/test_config.rs::test_sms_delivery_report_defaults`.
 
+Review fixes (2026-11-29):
+
+- `ims::agent::inbound`: `a_message_that_arrives_while_a_call_is_set_up_goes_to_the_loop` (both waits).
+- `ims::agent::sms_tests`: `an_rp_ack_that_reaches_a_ring_wait_confirms_the_part` (through the production `MESSAGE` handler).
+- `store::sms_delivery`: `a_repeated_report_is_not_matched_to_a_newer_part_however_soon_the_tp_mr_wraps` (a wrap 10 minutes later, the repeat and a late interim copy), `a_final_report_after_an_interim_one_is_not_a_repeat`, `report_fingerprints_are_kept_for_the_report_timeout`, `a_report_long_after_its_message_settled_is_not_matched_to_a_newer_part`, `a_part_whose_first_send_is_not_known_is_not_judged_by_it`; `store::schema::test_v8_to_v9_adds_sent_at_and_report_fingerprints`.
+- `ims::sms_submit`: `the_part_count_follows_whole_characters`, the cases the web UI's count must show. `app.js` itself has no JS test here; its `smsSplit` was checked by a Python port on the same cases (`tmp/sms_estimate_port.py`, not committed).
+
 ## 2. Live: send from a VoWiFi line
 
 1. Run the bridge with `[webui].enabled = true` and a registered VoWiFi line.

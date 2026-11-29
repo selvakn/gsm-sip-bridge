@@ -329,29 +329,75 @@
   // Client-side estimate only, for the counter under the box: the agent
   // makes the real split (ims::sms_submit) and its answer says how many parts
   // it sent. Same rules: GSM 7-bit when every character has a GSM7 form
-  // (extension characters take two septets), UCS-2 otherwise.
+  // (extension characters take two septets), UCS-2 otherwise. And the same
+  // split: each part is filled with whole characters, because an extension
+  // character or a surrogate pair (an emoji) is never divided between two
+  // parts, so a part can hold less than 153 septets or 67 units. Dividing the
+  // total instead showed 153 `^` (306 septets) as 2 SMS where 3 are sent.
   var GSM7_BASIC = "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?" +
     "¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà";
   var GSM7_EXTENSION = "^{}\\[~]|€";
 
-  function smsEstimate(text) {
-    var septets = 0;
+  // Each character's width in GSM7 septets, or null when one has no GSM7 form.
+  function gsm7Widths(text) {
+    var widths = [];
     for (var i = 0; i < text.length; i++) {
       var c = text.charAt(i);
       if (GSM7_BASIC.indexOf(c) >= 0) {
-        septets += 1;
+        widths.push(1);
       } else if (GSM7_EXTENSION.indexOf(c) >= 0) {
-        septets += 2;
+        widths.push(2);
       } else {
-        septets = -1;
-        break;
+        return null;
       }
     }
-    if (septets >= 0) {
-      return { coding: "GSM 7-bit", size: septets, parts: septets <= 160 ? 1 : Math.ceil(septets / 153) };
+    return widths;
+  }
+
+  // Each character's width in UTF-16 code units, as UCS-2 sends them: two for
+  // a surrogate pair.
+  function ucs2Widths(text) {
+    var widths = [];
+    for (var i = 0; i < text.length; i++) {
+      var high = text.charCodeAt(i);
+      var low = text.charCodeAt(i + 1);
+      if (high >= 0xD800 && high <= 0xDBFF && low >= 0xDC00 && low <= 0xDFFF) {
+        widths.push(2);
+        i++;
+      } else {
+        widths.push(1);
+      }
     }
-    var units = text.length; // UTF-16 code units, as UCS-2 sends them
-    return { coding: "UCS-2", size: units, parts: units <= 70 ? 1 : Math.ceil(units / 67) };
+    return widths;
+  }
+
+  // The parts `widths` fill, `single` fitting one SMS and `concat` in each
+  // part of a longer one, never splitting a character (sms_submit's
+  // gsm7_chunks and ucs2_chunks).
+  function smsSplit(widths, single, concat) {
+    var size = 0;
+    for (var i = 0; i < widths.length; i++) size += widths[i];
+    var limit = size <= single ? single : concat;
+    var parts = 1;
+    var used = 0;
+    for (var j = 0; j < widths.length; j++) {
+      if (used + widths[j] > limit) {
+        parts += 1;
+        used = 0;
+      }
+      used += widths[j];
+    }
+    return { size: size, parts: parts };
+  }
+
+  function smsEstimate(text) {
+    var widths = gsm7Widths(text);
+    if (widths) {
+      var gsm7 = smsSplit(widths, 160, 153);
+      return { coding: "GSM 7-bit", size: gsm7.size, parts: gsm7.parts };
+    }
+    var ucs2 = smsSplit(ucs2Widths(text), 70, 67);
+    return { coding: "UCS-2", size: ucs2.size, parts: ucs2.parts };
   }
 
   function postJson(path, body) {

@@ -67,6 +67,32 @@
 //! round within the timeout), the one the service centre took closest to the
 //! report's TP-SCTS wins.
 //!
+//! Settling a message deletes its part rows, so a report on it that arrives
+//! after it settled would fall to a newer message that reused the TP-MR for
+//! the same recipient, and give it the older one's outcome (PR review,
+//! 2026-11-29). Two rules keep it off, and such a report matches nothing and
+//! is still acknowledged:
+//!
+//! - **A repeat.** The service centre sends a report again when our RP-ACK
+//!   is late or lost, which one operator's `400` makes routine. Every final
+//!   report recorded leaves a fingerprint (`sms_report_fingerprints`): the
+//!   line, TP-MR, recipient as reported, and TP-SCTS. A repeat is identical in
+//!   all four, while a report on the newer message carries the time the
+//!   service centre took that one. A report that matches a fingerprint is a
+//!   repeat, however much the line has sent since. TP-SCTS is the same in
+//!   every report on one part, so only final reports leave one, and the
+//!   delivery status is not part of it: an old interim report arriving late
+//!   is a repeat too. Fingerprints are kept for
+//!   `[sms].status_report_timeout_sec` ([`expire`]).
+//! - **A first report long after the message settled** (by timeout, say).
+//!   A part is not a candidate for a report whose TP-SCTS, when the service
+//!   centre took the short message reported on, is more than
+//!   [`REPORT_CLOCK_SLACK_SECS`] before the part was first sent (`sent_at`).
+//!
+//! A report without a readable TP-SCTS is judged by neither, and a part whose
+//! first send is not known (`sent_at` `NULL`: its row was made by the RP-ACK,
+//! or before schema v9) not by the second.
+//!
 //! # The Discord notification
 //!
 //! A settled outcome is queued for a Discord notification
@@ -91,6 +117,17 @@ use crate::store::sms_outbox::{SendStatus, UNFINISHED};
 use crate::store::Transport;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+
+/// How much earlier than a part's first send a report's TP-SCTS may be and
+/// still be about that part: the service centre's clock and ours differ.
+/// Live, TP-SCTS was within seconds of our clock (2026-11-29); two hours also
+/// covers a service centre an hour out, as a daylight-saving slip leaves it,
+/// so a real report is never turned away. A report this much older than the
+/// part is on an older message that used the same TP-MR (module docs). It
+/// guards against a first report that comes long after its message settled;
+/// a repeat is recognised by its fingerprint whatever the time between, since
+/// a busy line can wrap its TP-MR within two hours.
+pub const REPORT_CLOCK_SLACK_SECS: i64 = 2 * 3600;
 
 /// How long a claimed notification is left to its claimant before the
 /// supervisor may post it: the received-SMS first-attempt lease.
@@ -247,7 +284,8 @@ pub enum ReportMatch {
     NotFinal { id: i64, part: u32 },
     /// No part of this line awaits a report with this TP-MR and recipient: a
     /// message sent without the request, one already settled, or a repeat of
-    /// a report already recorded.
+    /// a report already recorded, even once a newer part to the same
+    /// recipient has reused the TP-MR (module docs).
     NoMatch,
 }
 
@@ -266,10 +304,11 @@ fn immediate<T>(conn: &Connection, f: impl FnOnce() -> BridgeResult<T>) -> Bridg
 }
 
 /// Records that part `part` (1-based) of message `id` was sent for the first
-/// time with TP-MR `tp_mr`, so a report on it can be matched even before the
-/// service centre's RP-ACK. It is not yet known to be taken (`accepted_at` is
-/// `NULL`), so nothing waits for its report yet. Does nothing for a message
-/// not awaiting reports, or for a part already recorded.
+/// time with TP-MR `tp_mr` at `now` (`sent_at`), so a report on it can be
+/// matched even before the service centre's RP-ACK, and a report from before
+/// it is not. It is not yet known to be taken (`accepted_at` is `NULL`), so
+/// nothing waits for its report yet. Does nothing for a message not awaiting
+/// reports, or for a part already recorded.
 pub fn record_submitted_part(
     conn: &Connection,
     id: i64,
@@ -279,8 +318,8 @@ pub fn record_submitted_part(
 ) -> BridgeResult<()> {
     conn.execute(
         &format!(
-            "INSERT OR IGNORE INTO sms_outbox_parts (outbox_id, part, tp_mr, accepted_at, waiting_since) \
-             SELECT ?1, ?2, ?3, NULL, ?4 \
+            "INSERT OR IGNORE INTO sms_outbox_parts (outbox_id, part, tp_mr, accepted_at, waiting_since, sent_at) \
+             SELECT ?1, ?2, ?3, NULL, ?4, ?4 \
              WHERE EXISTS (SELECT 1 FROM sms_outbox WHERE id = ?1 AND delivery_status IN {AWAITING})"
         ),
         rusqlite::params![id, part, tp_mr, now],
@@ -292,7 +331,8 @@ pub fn record_submitted_part(
 /// (its RP-ACK); its wait for a final report starts now. Keeps what is
 /// already known: a part confirmed twice, or one a report already showed
 /// taken, keeps its `accepted_at` and wait. A part with no row from its
-/// submission gets one. Does nothing for a message not awaiting reports.
+/// submission gets one, with no `sent_at`: its first send is not known. Does
+/// nothing for a message not awaiting reports.
 pub fn record_accepted_part(
     conn: &Connection,
     id: i64,
@@ -333,8 +373,9 @@ fn same_number(sent_to: &str, reported: &str) -> bool {
 
 /// Records one report: the message is `in_delivery` from its first report;
 /// an interim report restarts its part's wait; a final one records the part's
-/// outcome and settles the message when it was the last one awaited. `now`
-/// is Unix seconds.
+/// outcome, leaves its fingerprint, and settles the message when it was the
+/// last one awaited. A repeat of a final report already recorded matches
+/// nothing. `now` is Unix seconds.
 pub fn record_report(
     conn: &Connection,
     report: &StatusReport,
@@ -342,30 +383,54 @@ pub fn record_report(
     notice: Notice,
 ) -> BridgeResult<ReportMatch> {
     immediate(conn, || {
+        if is_repeat(conn, report)? {
+            tracing::info!(
+                tp_mr = report.tp_mr,
+                "a repeat of a delivery report already recorded; not matched again"
+            );
+            return Ok(ReportMatch::NoMatch);
+        }
         // A part not yet known to be taken is compared by when it was sent.
-        let candidates: Vec<(i64, u32, i64, String)> = conn
+        let candidates: Vec<(i64, u32, i64, String, Option<i64>)> = conn
             .prepare(&format!(
-                "SELECT p.outbox_id, p.part, COALESCE(p.accepted_at, p.waiting_since), o.destination \
+                "SELECT p.outbox_id, p.part, COALESCE(p.accepted_at, p.waiting_since), o.destination, \
+                        p.sent_at \
                  FROM sms_outbox_parts p JOIN sms_outbox o ON o.id = p.outbox_id \
                  WHERE o.module_id = ?1 AND o.transport = ?2 AND o.delivery_status IN {AWAITING} \
                    AND p.tp_mr = ?3 AND p.status = 'pending'"
             ))?
             .query_map(
                 rusqlite::params![report.module_id, report.transport.as_str(), report.tp_mr],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )?
             .collect::<Result<_, _>>()?;
         let best = candidates
             .into_iter()
-            .filter(|(_, _, _, destination)| same_number(destination, &report.recipient))
-            .min_by_key(|&(id, _, taken_at, _)| {
+            .filter(|(_, _, _, destination, _)| same_number(destination, &report.recipient))
+            .filter(|&(id, part, _, _, sent_at)| {
+                let older = report
+                    .sc_timestamp
+                    .zip(sent_at)
+                    .is_some_and(|(sc, sent)| sc < sent - REPORT_CLOCK_SLACK_SECS);
+                if older {
+                    tracing::info!(
+                        sms_id = id,
+                        part,
+                        tp_mr = report.tp_mr,
+                        "a delivery report from before this part was sent is not about it: \
+                         an older message used the same TP-MR"
+                    );
+                }
+                !older
+            })
+            .min_by_key(|&(id, _, taken_at, _, _)| {
                 let distance = report
                     .sc_timestamp
                     .map_or(0, |sc| (taken_at - sc).unsigned_abs());
                 // Equally close (or no TP-SCTS): the latest part.
                 (distance, std::cmp::Reverse((taken_at, id)))
             });
-        let Some((id, part, _, _)) = best else {
+        let Some((id, part, _, _, _)) = best else {
             return Ok(ReportMatch::NoMatch);
         };
         conn.execute(
@@ -395,6 +460,7 @@ pub fn record_report(
              WHERE outbox_id = ?4 AND part = ?5 AND status = 'pending'",
             rusqlite::params![status, report.tp_status, now, id, part],
         )?;
+        record_fingerprint(conn, report, now)?;
         let settled = settle(conn, id, now, notice)?;
         Ok(ReportMatch::Final {
             id,
@@ -403,6 +469,50 @@ pub fn record_report(
             settled,
         })
     })
+}
+
+/// Whether `report` repeats a final report already recorded: the same line,
+/// TP-MR, recipient as reported and TP-SCTS (module docs). A report without a
+/// readable TP-SCTS cannot be told from another, and is not a repeat.
+fn is_repeat(conn: &Connection, report: &StatusReport) -> BridgeResult<bool> {
+    let Some(sc_timestamp) = report.sc_timestamp else {
+        return Ok(false);
+    };
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sms_report_fingerprints \
+                        WHERE module_id = ?1 AND transport = ?2 AND tp_mr = ?3 \
+                          AND recipient = ?4 AND sc_timestamp = ?5)",
+        rusqlite::params![
+            report.module_id,
+            report.transport.as_str(),
+            report.tp_mr,
+            report.recipient,
+            sc_timestamp
+        ],
+        |r| r.get(0),
+    )?)
+}
+
+/// Leaves the fingerprint of a final report just recorded, so a repeat of it
+/// is known ([`is_repeat`]). Nothing for a report without a readable TP-SCTS.
+fn record_fingerprint(conn: &Connection, report: &StatusReport, now: i64) -> BridgeResult<()> {
+    let Some(sc_timestamp) = report.sc_timestamp else {
+        return Ok(());
+    };
+    conn.execute(
+        "INSERT OR IGNORE INTO sms_report_fingerprints \
+             (module_id, transport, tp_mr, recipient, sc_timestamp, recorded_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        rusqlite::params![
+            report.module_id,
+            report.transport.as_str(),
+            report.tp_mr,
+            report.recipient,
+            sc_timestamp,
+            now
+        ],
+    )?;
+    Ok(())
 }
 
 /// Settles message `id` if it awaits reports, is no longer being sent, and
@@ -552,7 +662,8 @@ fn iso(secs: i64) -> String {
 /// The periodic pass, on every line: settles each message whose reports are
 /// all in (one the bridge failed at its start, say), settles each message
 /// whose parts have all run out their `timeout_secs` wait with what arrived,
-/// and deletes part rows left without a message awaiting reports. Returns
+/// deletes part rows left without a message awaiting reports, and forgets
+/// report fingerprints recorded more than `timeout_secs` ago. Returns
 /// the messages it settled. Their notifications are queued for the pass to
 /// post when `notify` (a webhook will take them), else `skipped`.
 pub fn expire(
@@ -630,6 +741,10 @@ pub fn expire(
                  (SELECT id FROM sms_outbox WHERE delivery_status IN {AWAITING})"
         ),
         [],
+    )?;
+    conn.execute(
+        "DELETE FROM sms_report_fingerprints WHERE recorded_at <= ?1",
+        [cutoff],
     )?;
     Ok(settled)
 }
@@ -841,6 +956,13 @@ mod tests {
             [id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
+        .unwrap()
+    }
+
+    fn fingerprints(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM sms_report_fingerprints", [], |r| {
+            r.get(0)
+        })
         .unwrap()
     }
 
@@ -1170,8 +1292,11 @@ mod tests {
         expire(&conn, T0 + 1 + WEEK as i64, WEEK, true).unwrap();
         assert_eq!(outcome(&conn, id), (Some("partially_delivered".into()), 2));
 
+        // Another message, so another TP-SCTS: the same one would be a repeat.
         let failed_only = sent_three_parts(&conn);
-        record_report(&conn, &report(10, 0x41), T0 + 5, Notice::Claim).unwrap();
+        let mut failed = report(10, 0x41);
+        failed.sc_timestamp = Some(T0 + 2);
+        record_report(&conn, &failed, T0 + 5, Notice::Claim).unwrap();
         expire(&conn, T0 + 1 + WEEK as i64, WEEK, true).unwrap();
         assert_eq!(
             outcome(&conn, failed_only),
@@ -1440,9 +1565,11 @@ mod tests {
     fn a_reused_tp_mr_goes_to_the_part_taken_closest_to_the_report() {
         let conn = db();
         let older = queue(&conn, 1, true);
+        record_submitted_part(&conn, older, 1, 10, T0 - 1).unwrap();
         record_accepted_part(&conn, older, 1, 10, T0).unwrap();
         finish(&conn, older, SendStatus::Sent, 1);
         let newer = queue(&conn, 1, true);
+        record_submitted_part(&conn, newer, 1, 10, T0 + 86_399).unwrap();
         record_accepted_part(&conn, newer, 1, 10, T0 + 86_400).unwrap();
         finish(&conn, newer, SendStatus::Sent, 1);
 
@@ -1451,6 +1578,165 @@ mod tests {
         record_report(&conn, &late, T0 + 90_000, Notice::Claim).unwrap();
         assert_eq!(outcome(&conn, older).0.as_deref(), Some("delivered"));
         assert_eq!(outcome(&conn, newer).0.as_deref(), Some("pending"));
+    }
+
+    /// The review finding, on a busy line: the TP-MR wraps ten minutes after
+    /// the older message was taken, well inside [`REPORT_CLOCK_SLACK_SECS`],
+    /// and the report that settled the older message comes again (our RP-ACK
+    /// to it late or lost). Its part rows are gone, so only the newer part
+    /// shares the TP-MR and recipient; the fingerprint says it is a repeat.
+    /// An old interim report arriving late is one too. The newer part's own
+    /// report still settles it.
+    #[test]
+    fn a_repeated_report_is_not_matched_to_a_newer_part_however_soon_the_tp_mr_wraps() {
+        let conn = db();
+        let older = queue(&conn, 1, true);
+        record_submitted_part(&conn, older, 1, 10, T0 - 1).unwrap();
+        record_accepted_part(&conn, older, 1, 10, T0).unwrap();
+        finish(&conn, older, SendStatus::Sent, 1);
+        let delivered = report(10, 0x00);
+        assert!(matches!(
+            record_report(&conn, &delivered, T0 + 300, Notice::Claim).unwrap(),
+            ReportMatch::Final {
+                settled: Some(_),
+                ..
+            }
+        ));
+        let newer = queue(&conn, 1, true);
+        record_submitted_part(&conn, newer, 1, 10, T0 + 600).unwrap();
+        record_accepted_part(&conn, newer, 1, 10, T0 + 601).unwrap();
+        finish(&conn, newer, SendStatus::Sent, 1);
+
+        let mut interim = delivered.clone();
+        interim.tp_status = 0x20;
+        for again in [&delivered, &interim] {
+            assert_eq!(
+                record_report(&conn, again, T0 + 700, Notice::Claim).unwrap(),
+                ReportMatch::NoMatch
+            );
+        }
+        assert_eq!(outcome(&conn, newer), (Some("pending".into()), 0));
+        assert_eq!(part_rows(&conn, newer), 1, "the newer part still waits");
+
+        let mut own = report(10, 0x00);
+        own.sc_timestamp = Some(T0 + 601);
+        assert!(matches!(
+            record_report(&conn, &own, T0 + 900, Notice::Claim).unwrap(),
+            ReportMatch::Final {
+                settled: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(outcome(&conn, newer), (Some("delivered".into()), 1));
+    }
+
+    /// Only a final report leaves a fingerprint: every report on a part
+    /// carries the same TP-SCTS, so the final one after an interim one is
+    /// not taken for a repeat. A report without a readable TP-SCTS leaves
+    /// none and is never a repeat.
+    #[test]
+    fn a_final_report_after_an_interim_one_is_not_a_repeat() {
+        let conn = db();
+        let id = queue(&conn, 1, true);
+        record_submitted_part(&conn, id, 1, 10, T0).unwrap();
+        record_accepted_part(&conn, id, 1, 10, T0 + 1).unwrap();
+        finish(&conn, id, SendStatus::Sent, 1);
+        let mut interim = report(10, 0x20);
+        interim.sc_timestamp = Some(T0 + 1);
+        assert!(matches!(
+            record_report(&conn, &interim, T0 + 60, Notice::Claim).unwrap(),
+            ReportMatch::NotFinal { .. }
+        ));
+        assert_eq!(fingerprints(&conn), 0);
+        let mut last = interim.clone();
+        last.tp_status = 0x00;
+        assert!(matches!(
+            record_report(&conn, &last, T0 + 120, Notice::Claim).unwrap(),
+            ReportMatch::Final { .. }
+        ));
+        assert_eq!(fingerprints(&conn), 1);
+
+        let other = queue(&conn, 1, true);
+        record_submitted_part(&conn, other, 1, 11, T0).unwrap();
+        record_accepted_part(&conn, other, 1, 11, T0 + 1).unwrap();
+        finish(&conn, other, SendStatus::Sent, 1);
+        let mut unreadable = report(11, 0x00);
+        unreadable.sc_timestamp = None;
+        assert!(matches!(
+            record_report(&conn, &unreadable, T0 + 120, Notice::Claim).unwrap(),
+            ReportMatch::Final { .. }
+        ));
+        assert_eq!(fingerprints(&conn), 1, "no fingerprint without a TP-SCTS");
+    }
+
+    /// Fingerprints are kept for the report timeout, then forgotten by the
+    /// periodic pass.
+    #[test]
+    fn report_fingerprints_are_kept_for_the_report_timeout() {
+        let conn = db();
+        let id = queue(&conn, 1, true);
+        record_submitted_part(&conn, id, 1, 10, T0).unwrap();
+        record_accepted_part(&conn, id, 1, 10, T0 + 1).unwrap();
+        finish(&conn, id, SendStatus::Sent, 1);
+        record_report(&conn, &report(10, 0x00), T0 + 100, Notice::Claim).unwrap();
+        expire(&conn, T0 + 100 + 604_799, WEEK, true).unwrap();
+        assert_eq!(fingerprints(&conn), 1, "kept within the timeout");
+        expire(&conn, T0 + 100 + 604_800, WEEK, true).unwrap();
+        assert_eq!(fingerprints(&conn), 0, "forgotten after it");
+    }
+
+    /// A first report long after its message settled without one (by
+    /// timeout): no fingerprint can know it, and the TP-MR has since gone to
+    /// a newer message to the same recipient. The report predates that part's
+    /// first send by more than [`REPORT_CLOCK_SLACK_SECS`], so it is not
+    /// about it; a report up to the slack before still is.
+    #[test]
+    fn a_report_long_after_its_message_settled_is_not_matched_to_a_newer_part() {
+        let conn = db();
+        let older = queue(&conn, 1, true);
+        record_submitted_part(&conn, older, 1, 10, T0 - 1).unwrap();
+        record_accepted_part(&conn, older, 1, 10, T0).unwrap();
+        finish(&conn, older, SendStatus::Sent, 1);
+        expire(&conn, T0 + WEEK as i64 + 1, WEEK, true).unwrap();
+        assert_eq!(outcome(&conn, older).0.as_deref(), Some("unknown"));
+        let sent = T0 + WEEK as i64 + 2;
+        let newer = queue(&conn, 1, true);
+        record_submitted_part(&conn, newer, 1, 10, sent).unwrap();
+        record_accepted_part(&conn, newer, 1, 10, sent + 1).unwrap();
+        finish(&conn, newer, SendStatus::Sent, 1);
+
+        let mut late = report(10, 0x00);
+        late.sc_timestamp = Some(T0);
+        assert_eq!(
+            record_report(&conn, &late, sent + 60, Notice::Claim).unwrap(),
+            ReportMatch::NoMatch
+        );
+        assert_eq!(outcome(&conn, newer), (Some("pending".into()), 0));
+
+        let mut own = report(10, 0x00);
+        own.sc_timestamp = Some(sent - REPORT_CLOCK_SLACK_SECS);
+        assert!(matches!(
+            record_report(&conn, &own, sent + 120, Notice::Claim).unwrap(),
+            ReportMatch::Final {
+                settled: Some(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_part_whose_first_send_is_not_known_is_not_judged_by_it() {
+        let conn = db();
+        let id = queue(&conn, 1, true);
+        // No submission row: the RP-ACK made it, so `sent_at` is unknown.
+        record_accepted_part(&conn, id, 1, 10, T0 + 86_400).unwrap();
+        finish(&conn, id, SendStatus::Sent, 1);
+        let mut early = report(10, 0x00);
+        early.sc_timestamp = Some(T0);
+        assert!(matches!(
+            record_report(&conn, &early, T0 + 90_000, Notice::Claim).unwrap(),
+            ReportMatch::Final { .. }
+        ));
     }
 
     #[test]

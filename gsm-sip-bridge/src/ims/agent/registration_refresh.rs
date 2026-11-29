@@ -597,7 +597,8 @@ impl GmLink for &Inbound {
 /// loop is parked: answers and timers are serviced from inside the ring wait,
 /// by the same code the loop runs. The line counts as busy for as long as this
 /// exists, so a failure that would end the agent is deferred until the line is
-/// idle, as it is during a connected call.
+/// idle, as it is during a connected call. The ring wait reaches it through
+/// `super::RingDispatch`, which adds the loop's request handlers.
 pub(super) struct RingRefresh<'a> {
     state: &'a mut LoopState,
     ctx: RefreshCtx<'a>,
@@ -624,8 +625,14 @@ impl Drop for RingRefresh<'_> {
     }
 }
 
-impl super::inbound::RingService for RingRefresh<'_> {
-    fn answer(&mut self, session: &mut RegisteredSession, response: &SipResponse) -> bool {
+impl RingRefresh<'_> {
+    /// Takes `response` if it answers the refresh or the reg-event
+    /// subscription (`super::inbound::RingService::answer`).
+    pub(super) fn answer(
+        &mut self,
+        session: &mut RegisteredSession,
+        response: &SipResponse,
+    ) -> bool {
         let mut link = self.link;
         match self
             .state
@@ -639,7 +646,8 @@ impl super::inbound::RingService for RingRefresh<'_> {
         }
     }
 
-    fn tick(&mut self, session: &mut RegisteredSession) {
+    /// Drives the refresh's timers (`super::inbound::RingService::tick`).
+    pub(super) fn tick(&mut self, session: &mut RegisteredSession) {
         let mut link = self.link;
         if let Err(e) = self
             .state
@@ -649,8 +657,16 @@ impl super::inbound::RingService for RingRefresh<'_> {
         }
     }
 
-    fn decline_busy(&mut self, invite: &SipRequest, sink: &SipSink) {
+    /// Declines a second call through the loop's own busy path
+    /// (`super::inbound::RingService::decline_busy`).
+    pub(super) fn decline_busy(&mut self, invite: &SipRequest, sink: &SipSink) {
         self.state.decline_busy(self.ctx.obs, invite, sink);
+    }
+
+    /// The loop's delivery reports awaiting an answer, for the `MESSAGE`
+    /// handler run from the ring wait.
+    pub(super) fn reports(&mut self) -> &mut super::ReportsInFlight {
+        &mut self.state.reports
     }
 }
 

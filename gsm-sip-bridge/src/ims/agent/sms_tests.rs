@@ -673,16 +673,38 @@ fn rp_request_with_call_id(rp: &[u8], call_id: &str) -> SipRequest {
 
 /// An RP-DATA (network to MS) with RP-MR `rp_mr` carrying an
 /// SMS-STATUS-REPORT on the part numbered `tp_mr` sent to `+919000000001`,
-/// with TP-ST `tp_status`.
+/// with TP-ST `tp_status`. Its TP-SCTS and TP-DT are now, as a service
+/// centre writes them for a part just sent: a report from long before the
+/// part's first send is not about it (`store::sms_delivery`).
 fn status_report_rp_data(rp_mr: u8, tp_mr: u8, tp_status: u8) -> Vec<u8> {
     let mut report = vec![0x06, tp_mr, 0x0C, 0x91];
     report.extend(crate::ims::sms_codec::encode_semi_octets("919000000001"));
-    report.extend([0x62, 0x11, 0x22, 0x01, 0x51, 0x03, 0x22]);
-    report.extend([0x62, 0x11, 0x22, 0x01, 0x61, 0x03, 0x22]);
+    let now = scts_now();
+    report.extend(now);
+    report.extend(now);
     report.push(tp_status);
     let mut rp_data = vec![0x01, rp_mr, 0x00, 0x00, u8::try_from(report.len()).unwrap()];
     rp_data.extend(report);
     rp_data
+}
+
+/// The current UTC time as a TP-SCTS (TS 23.040 §9.2.3.11): swapped BCD
+/// year to second, then a zero time zone.
+fn scts_now() -> [u8; 7] {
+    let t = jiff::tz::Offset::UTC.to_datetime(jiff::Timestamp::now());
+    let bcd = |v: i64| -> u8 {
+        let v = u8::try_from(v).unwrap();
+        ((v % 10) << 4) | (v / 10)
+    };
+    [
+        bcd(i64::from(t.year()) % 100),
+        bcd(i64::from(t.month())),
+        bcd(i64::from(t.day())),
+        bcd(i64::from(t.hour())),
+        bcd(i64::from(t.minute())),
+        bcd(i64::from(t.second())),
+        0x00,
+    ]
 }
 
 /// Sends a one-part SMS to `+919000000001` asking for a delivery report, has
@@ -846,6 +868,42 @@ fn a_submitted_sms_is_sent_to_the_smsc_and_released_only_by_its_rp_ack() {
     }
     assert_eq!(row(&h), ("sent".to_string(), 1, 1, "Hello".to_string()));
     let _ = &h.store;
+}
+
+/// The review finding: the service centre's RP-ACK that reaches a ring wait
+/// is handled there by the loop's own `MESSAGE` handler (`RingDispatch`
+/// through `serve_outside_call`), so the part is confirmed and answered
+/// `200 OK` rather than lost and later sent again. A request the loop does
+/// not serve outside a call is left to the wait.
+#[test]
+fn an_rp_ack_that_reaches_a_ring_wait_confirms_the_part() {
+    let mut h = SmsHarness::new();
+    let smsc = h.session.smsc().cloned().unwrap();
+    h.outbox.lock().unwrap().set_smsc(Some(&smsc));
+    accept_sms(&h.outbox, &h.outbox_record, "+919000000001", "Hello").unwrap();
+    let control_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    h.with_dispatch_params(control_addr, |session, params, _, _| {
+        drive_outbox(session, params);
+    });
+    let mut buf = [0u8; 4096];
+    let n = h
+        .peer
+        .recv(&mut buf)
+        .expect("expected the SMS-SUBMIT MESSAGE");
+    let (submit, _) = SipRequest::try_parse(&buf[..n]).unwrap().unwrap();
+    let rp_mr = submit.body_bytes[1];
+
+    let ack = rp_answer_request(&[0x03, rp_mr]);
+    let mut options = ack.clone();
+    options.method = "OPTIONS".into();
+    let mut served = Vec::new();
+    h.with_dispatch_params(control_addr, |session, params, reports, sink| {
+        served.push(serve_outside_call(session, params, reports, &options, sink));
+        served.push(serve_outside_call(session, params, reports, &ack, sink));
+    });
+    assert_eq!(served, [false, true]);
+    h.expect_ok(&ack);
+    assert_eq!(h.outbox.lock().unwrap().len(), 0, "the part is confirmed");
 }
 
 /// With delivery reports asked for, the part goes out with TP-SRR, the RP-ACK

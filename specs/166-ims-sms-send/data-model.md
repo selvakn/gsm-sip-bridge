@@ -166,7 +166,7 @@ Indexes: `idx_sms_outbox_created_at`, `_module`, `_send`, `_retry` (v7); `idx_sm
 
 Columns tried in review and dropped before v8 was released: `delivery_requested_at` (= `created_at`), `delivery_notice_since` (= `delivery_settled_at`), `delivery_notice_at` and `delivery_notice_error` (written, never read).
 
-## `sms_outbox_parts` (schema v8, `0103d82`)
+## `sms_outbox_parts` (schema v8, `0103d82`; `sent_at` v9, review fixes)
 
 One row per part of a message awaiting reports, from the part's first send until the message settles.
 
@@ -177,10 +177,25 @@ One row per part of a message awaiting reports, from the part's first send until
 | `tp_mr` | INTEGER 0–255 | What a report names the part by |
 | `accepted_at` | INTEGER, nullable | When the service centre was known to take it: its RP-ACK or a report. `NULL` = not taken, not waited for |
 | `waiting_since` | INTEGER | First send, then when taken, then the latest interim report; the timeout counts from it |
+| `sent_at` | INTEGER, nullable | First send; never moves. A report whose TP-SCTS is more than `REPORT_CLOCK_SLACK_SECS` (2 h) before it is not about this part (a first report long after its message settled). `NULL` when not known: a row the RP-ACK made, or one taken before v9 |
 | `status` | TEXT | `pending`, `delivered`, `undelivered` |
 | `tp_status`, `reported_at` | INTEGER | The latest report's TP-Status and time |
 
 Primary key `(outbox_id, part)`; index `idx_sms_outbox_parts_tp_mr (tp_mr, status)`.
+
+## `sms_report_fingerprints` (schema v9, review fixes)
+
+One row per final delivery report recorded, so a repeat of it is known after its message has settled and its part rows are gone. Written in `record_report`'s transaction; deleted by `expire` once `recorded_at` is `[sms].status_report_timeout_sec` old.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `module_id`, `transport` | TEXT | The line |
+| `tp_mr` | INTEGER 0–255 | As the report named it |
+| `recipient` | TEXT | As the report gave it; a repeat is byte-identical |
+| `sc_timestamp` | INTEGER | TP-SCTS, Unix seconds. The same in every report on one part, so only final reports leave a row |
+| `recorded_at` | INTEGER | When it was recorded |
+
+Primary key `(module_id, transport, tp_mr, recipient, sc_timestamp)`; index `idx_sms_report_fingerprints_recorded_at`.
 
 ## Schema v7 also changes the received side (`c754d64`)
 

@@ -171,7 +171,7 @@ Delivery outcome (`0103d82`). Title `SMS to <to> delivered`, `partially delivere
 
 ## Store (`c754d64`, `0103d82`)
 
-Schema v7 then v8, applied on upgrade: `sms_outbox`, `sms_outbox_parts`, `sms` renamed `sms_inbox` with its indexes, and `recent_sms` over both tables (`direction`, `contact`, `timestamp`). An external query on `sms` or on `recent_sms.sender`/`received_at` must use the new names. See `data-model.md`.
+Schema v7, v8 then v9, applied on upgrade: `sms_outbox`, `sms_outbox_parts` (with `sent_at` from v9), `sms_report_fingerprints` (v9), `sms` renamed `sms_inbox` with its indexes, and `recent_sms` over both tables (`direction`, `contact`, `timestamp`). An external query on `sms` or on `recent_sms.sender`/`received_at` must use the new names. See `data-model.md`.
 
 ## Metrics (`c754d64`)
 
@@ -196,6 +196,8 @@ Agent (`/tmp/ims-agent-N.out`):
 | info | `recorded a delivery report on a sent SMS part` / `every delivery report on a sent SMS is in` |
 | info | `a delivery report matches no sent SMS part awaiting one; ignored` (a repeat after the operator's 400, or a message already settled) |
 | info | `the service centre is still trying to deliver a sent SMS part` (interim report) |
+| info | `a repeat of a delivery report already recorded; not matched again` (`tp_mr`; review 2026-11-29) |
+| info | `a delivery report from before this part was sent is not about it: an older message used the same TP-MR` (`sms_id`, `part`, `tp_mr`; review 2026-11-29) |
 | warn | `could not hand a sent SMS's delivery outcome to Agent B; the supervisor posts it later` |
 
 Agent B: `sent SMS outcome forwarded to Discord` / `… Discord forwarding failed`; `sent SMS delivery outcome forwarded to Discord` / `… forwarding failed; the supervisor retries it`.

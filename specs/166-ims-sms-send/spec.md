@@ -304,6 +304,7 @@ Each settled delivery outcome is posted to the `[sms]` webhook as a second notif
 
 ### Edge Cases
 
+- **An RP-ACK or RP-ERROR while an inbound call rings** (review 2026-11-29). The ring and ACK waits park the dispatch loop, and used to drop every `MESSAGE`; the part then timed out and was sent again after it was delivered. They now hand it to the loop's `MESSAGE` handler (FR-012a).
 - **A late RP-ACK after the message left memory.** It matches nothing and is answered `200 OK` as received, with nothing else done.
 - **An RP-ERROR to an earlier attempt while a retry is in flight.** The retry stands, and no extra retry is scheduled. A *permanent* RP-ERROR to an earlier attempt fails the message only while the part is waiting, not while a newer attempt is in flight.
 - **The SC address changes at a full registration.** Every registration reads EF_SMSP again, and the outbox follows it before each pass.
@@ -317,9 +318,11 @@ Each settled delivery outcome is posted to the `[sms]` webhook as a second notif
 - **Reports on the first parts while later parts are still being sent.** They are recorded and the message becomes `in_delivery` in the store, but the outbox still shows `sending`, and no outcome is set until sending ends.
 - **The last report and the end of sending in either order.** Both run `settle`, which recounts the part rows, so the outcome is set once, by whichever comes second. The supervisor's pass writes only where no outcome is set yet.
 - **A TP-MR reused within the wait.** 256 values wrap within 7 days on a busy line. Among parts of the same line and recipient still awaiting a report, the one taken closest to the report's TP-SCTS wins.
+- **A report repeated after its message settled, once a newer part to the same recipient reused the TP-MR** (review 2026-11-29). Settling deleted the older message's part rows, so the repeat would match the newer part and give it the older outcome. The service centre resends reports routinely (the operator's `400`), and a busy line wraps its TP-MR in minutes. Every final report now leaves a fingerprint (line, TP-MR, recipient, TP-SCTS), and a report matching one is a repeat: it matches nothing and is acknowledged (FR-045a).
+- **A first report long after its message settled** (by timeout). No fingerprint knows it. A report whose TP-SCTS is more than 2 h before a part's first send is not about that part (FR-045b).
 - **A network that refuses our RP-ACK to its report.** Seen live: the operator answers `400` ("SMS: Failed to find user scb list") and the service centre resends the report about 1.5–2 min later. The repeat matches nothing (its part already has its outcome) and is ignored. Reports of a long message then arrive about every 12 s.
 - **The store cannot record a report** (an SQLite error, or no store this run). The report gets `200 OK` and no RP-ACK, and the service centre sends it again.
-- **A report recorded but not yet acknowledged.** Its RP-ACK goes on the dispatch loop's next pass. If the agent stops first, or a ringing call keeps the loop busy past the service centre's wait, the service centre sends the report again; the repeat matches nothing new and is acknowledged.
+- **A report recorded but not yet acknowledged.** Its RP-ACK goes on the dispatch loop's next pass. The ring wait of an inbound call sends it too (FR-012a). If the agent stops first, the service centre sends the report again; the repeat matches nothing new and is acknowledged.
 - **No webhook, or the webhook removed after an outcome settled.** The notification is `skipped` in the settling write; one already `pending` is skipped by the supervisor's next pass.
 - **A message that no part of was taken** (given up at once, e.g. RP-Cause 50, or interrupted while `queued`). Its delivery status is set back to `NULL` once sending ends: it shows `Not sent`, gets no delivery notification, and a late report on it matches nothing.
 - **Part rows left behind.** The supervisor's pass deletes any whose message no longer awaits reports.
@@ -351,6 +354,7 @@ Each settled delivery outcome is posted to the `[sms]` webhook as a second notif
 
 - **FR-011**: A part MUST count as delivered only on the SC's RP-ACK, or on a duplicate refusal (TP-FCS `0xC5`) of an attempt that carried TP-RD. A message MUST leave memory once every part is confirmed.
 - **FR-012**: A part MUST be sent again after a SIP failure, no SIP answer within 45 s (TR1M), a non-permanent RP-ERROR, or no RP-ACK within `sms_rp_ack_timeout_sec` of the network's 2xx. A retry MUST keep the part's TP-MR, set TP-RD, and use a new RP-MR and SIP transaction.
+- **FR-012a**: A `MESSAGE` (an RP-ACK or RP-ERROR, a delivery report, an incoming SMS) that arrives while the dispatch loop is parked in an inbound call's ring or ACK wait MUST be handled there by the loop's own `MESSAGE` handler, not dropped (review 2026-11-29).
 - **FR-013**: The wait before a retry MUST be 15 s, doubling per attempt to at most 300 s. A part MUST be given up after 10 attempts, failing its message.
 - **FR-014**: Every RP-MR a part was sent with MUST be remembered, and not given to another attempt, until the part is confirmed. An RP-ACK to any of them MUST confirm the part, including while a retry waits out its backoff.
 - **FR-015**: When the registration is replaced, only parts whose `MESSAGE` was never answered MUST be sent again at once. Accepted parts MUST keep waiting for their RP-ACK.
@@ -367,7 +371,7 @@ Each settled delivery outcome is posted to the `[sms]` webhook as a second notif
 
 **F. Web UI**
 
-- **FR-022**: Each VoWiFi and VoLTE line card MUST offer a send box (number, text, a running part count, a send button), unless SMS is off. A half-typed message and the last result MUST survive the overview's periodic redraws.
+- **FR-022**: Each VoWiFi and VoLTE line card MUST offer a send box (number, text, a running part count, a send button), unless SMS is off. The part count MUST follow FR-006, filling each part with whole characters (review 2026-11-29). A half-typed message and the last result MUST survive the overview's periodic redraws.
 - **FR-023**: `POST /api/lines/{id}/sms` MUST require a session and a JSON body (`415` otherwise), find the line's agent by card id, and answer `202` with `{id, parts}`, `400` for an empty number or text, `404` for a line that is not an IMS line, `422` with the agent's reason, `502` when the agent is unreachable or serves another line, and `403 sms_disabled` when SMS is off. `GET` on the route MUST be `405`.
 - **FR-024**: `GET /api/overview` MUST report `bridge.sms_enabled`.
 
@@ -407,6 +411,8 @@ Each settled delivery outcome is posted to the `[sms]` webhook as a second notif
 - **FR-043a**: The RP-ACK for a report on a sent SMS MUST go only after the store has recorded the report, and MUST name the report's `MESSAGE` in `In-Reply-To`; the `MESSAGE`'s SIP `200 OK` MUST NOT wait for it. A report the store could not record, or one received with no store, MUST NOT be acknowledged, so the service centre sends it again.
 - **FR-044**: Each part of a message awaiting reports MUST get a part row with its TP-MR when it is first sent. Its RP-ACK, or a report on it, MUST mark it taken, and only a taken part MUST be waited for.
 - **FR-045**: A report MUST be matched to a part of the same line and transport, still awaiting a final report, with its TP-MR and with a recipient equal by digits (leading zeros dropped; 7 or more digits also matching the end of a longer number). Among several, the part taken closest to the report's TP-SCTS MUST win.
+- **FR-045a**: Each final report recorded MUST leave a fingerprint (line and transport, TP-MR, recipient as reported, TP-SCTS), kept for `[sms].status_report_timeout_sec`. A report matching a fingerprint MUST match no part, whatever its TP-Status. Only final reports MUST leave one, since every report on a part carries the same TP-SCTS (review 2026-11-29, maintainer).
+- **FR-045b**: A part MUST NOT match a report whose TP-SCTS is more than 2 h before the part was first sent (`sent_at`). A part whose first send is not known, or a report without a readable TP-SCTS, MUST be matched as by FR-045 (review 2026-11-29).
 - **FR-046**: TP-Status `0x00`–`0x1F` MUST count as delivered, `0x40`–`0x7F` as undelivered, and anything else as not final, restarting that part's wait.
 - **FR-047**: The delivery status MUST be stored apart from the send status: `NULL` (no report asked, or nothing to report on: FR-048a), `pending` until the first report, `in_delivery` from it (even while parts are still being sent), then `delivered`, `partially_delivered`, `undelivered` or `unknown`.
 - **FR-048**: A message MUST settle only when it is no longer being sent and every taken part has its final report: `delivered` when every part was delivered, `undelivered` when none was, `partially_delivered` (with the count) otherwise, where the total counts every part of the message.
@@ -415,6 +421,7 @@ Each settled delivery outcome is posted to the `[sms]` webhook as a second notif
 - **FR-050**: A message's part rows MUST be deleted when it settles. Rows whose message no longer awaits reports MUST be deleted by the supervisor's pass.
 - **FR-051**: Reports MUST be handled whatever `request_status_reports` says now.
 - **FR-052**: Schema v8 MUST add `delivery_status`, `parts_delivered`, `delivery_settled_at`, `delivery_notice_status`, `delivery_notice_attempts`, `delivery_notice_last_attempt`, `delivery_notice_claimed_until` and `line_phone` to `sms_outbox`, and the `sms_outbox_parts` table with a declared foreign key to `sms_outbox`.
+- **FR-052a**: Schema v9 MUST add `sent_at` (first send, Unix seconds) to `sms_outbox_parts`, copied from `waiting_since` for a part not yet taken and `NULL` otherwise, and the `sms_report_fingerprints` table (review 2026-11-29).
 
 **L. Showing the delivery (`0103d82`)**
 
@@ -439,7 +446,7 @@ Each settled delivery outcome is posted to the `[sms]` webhook as a second notif
 - **Send request**: line id, destination and text, from any submitter to one line's agent. The answer is accepted (id, parts), rejected (reason) or wrong line (the line the agent serves).
 - **SIM SMS counter**: byte 1 of EF_SMSS, the TP-MR of the last SMS-SUBMIT sent with the SIM.
 - **Outbox row** (`sms_outbox`, `c754d64`): one sent message: line, transport, destination, text, `created_at`, parts total and sent, send status and error, `completed_at`, the forwarding and retry columns of the send notification, and (`0103d82`) the delivery status, parts delivered, `delivery_settled_at`, the delivery notification's columns and `line_phone`.
-- **Part row** (`sms_outbox_parts`, `0103d82`): one part of a message awaiting reports: part number, TP-MR, `accepted_at` (when taken; `NULL` until then), `waiting_since`, its own outcome and the TP-Status of its latest report. Exists only until its message settles.
+- **Part row** (`sms_outbox_parts`, `0103d82`): one part of a message awaiting reports: part number, TP-MR, `accepted_at` (when taken; `NULL` until then), `waiting_since`, `sent_at` (first send, v9), its own outcome and the TP-Status of its latest report. Exists only until its message settles.
 - **Delivery notice**: the delivery outcome's Discord notification, kept in the outbox row: status, attempts, last attempt, claim.
 - **Display status**: the one status the SMS Outbox shows, chosen from the send and delivery statuses when the outbox is read.
 

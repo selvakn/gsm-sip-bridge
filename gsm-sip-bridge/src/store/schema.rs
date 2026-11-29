@@ -1,7 +1,7 @@
 use crate::error::{BridgeError, BridgeResult};
 use rusqlite::Connection;
 
-const SCHEMA_VERSION: &str = "8";
+const SCHEMA_VERSION: &str = "9";
 
 /// Connection settings, applied on every open.
 const PRAGMAS_SQL: &str = r#"
@@ -416,6 +416,35 @@ CREATE TABLE IF NOT EXISTS sms_outbox_parts (
 CREATE INDEX IF NOT EXISTS idx_sms_outbox_parts_tp_mr ON sms_outbox_parts(tp_mr, status);
 "#;
 
+/// v9 (PR review, 2026-11-29), so that a delivery report on one message is
+/// never matched to a newer one that reused its TP-MR (`store::sms_delivery`):
+///
+/// - `sms_outbox_parts.sent_at`, when the part was first sent (Unix seconds),
+///   kept as `waiting_since` moves on. A report whose TP-SCTS is well before
+///   it is on an older message. `NULL` where it is not known: a row the
+///   RP-ACK made, and one taken before v9. A part not yet taken still has its
+///   first send in `waiting_since`, so it is copied from there.
+/// - `sms_report_fingerprints`, one row per final report recorded: the line,
+///   TP-MR, recipient as reported, and TP-SCTS. A repeat of a report is the
+///   same in all four and matches nothing. Kept for
+///   `[sms].status_report_timeout_sec` from `recorded_at`.
+const SCHEMA_V9_SQL: &str = r#"
+ALTER TABLE sms_outbox_parts ADD COLUMN sent_at INTEGER;
+UPDATE sms_outbox_parts SET sent_at = waiting_since WHERE accepted_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS sms_report_fingerprints (
+    module_id    TEXT    NOT NULL,
+    transport    TEXT    NOT NULL,
+    tp_mr        INTEGER NOT NULL CHECK (tp_mr BETWEEN 0 AND 255),
+    recipient    TEXT    NOT NULL,
+    sc_timestamp INTEGER NOT NULL,
+    recorded_at  INTEGER NOT NULL,
+    PRIMARY KEY (module_id, transport, tp_mr, recipient, sc_timestamp)
+);
+CREATE INDEX IF NOT EXISTS idx_sms_report_fingerprints_recorded_at
+    ON sms_report_fingerprints(recorded_at);
+"#;
+
 /// Every migration, in order: `(from_version, to_version, sql)`.
 ///
 /// To add one: append `SCHEMA_V<N+1>_SQL`, add a row here, and bump
@@ -430,6 +459,7 @@ const MIGRATIONS: &[(&str, &str, &str)] = &[
     ("5", "6", SCHEMA_V6_SQL),
     ("6", "7", SCHEMA_V7_SQL),
     ("7", "8", SCHEMA_V8_SQL),
+    ("8", "9", SCHEMA_V9_SQL),
 ];
 
 fn read_version(conn: &Connection) -> BridgeResult<String> {
@@ -899,7 +929,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "8");
+        assert_eq!(ver, SCHEMA_VERSION);
         let (status, delivered, settled): (Option<String>, i64, Option<String>) = conn
             .query_row(
                 "SELECT delivery_status, parts_delivered, delivery_settled_at FROM sms_outbox",
@@ -939,6 +969,72 @@ mod tests {
             )
             .is_err(),
             "a TP-MR is one octet"
+        );
+    }
+
+    #[test]
+    fn test_v8_to_v9_adds_sent_at_and_report_fingerprints() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+        for sql in [
+            SCHEMA_V2_SQL,
+            SCHEMA_V3_SQL,
+            SCHEMA_V4_SQL,
+            SCHEMA_V5_SQL,
+            SCHEMA_V6_SQL,
+            SCHEMA_V7_SQL,
+            SCHEMA_V8_SQL,
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute(
+            "UPDATE meta SET value = '8' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sms_outbox (module_id, destination, body, created_at, transport, parts_total, \
+                                     send_status, parts_sent, delivery_status)
+             VALUES ('line-a', '+919000000001', 'Hi', '2026-11-01T00:00:00Z', 'volte', 2, 'sending', 1, 'pending')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sms_outbox_parts (outbox_id, part, tp_mr, accepted_at, waiting_since) \
+             VALUES (1, 1, 10, 500, 500), (1, 2, 11, NULL, 400)",
+            [],
+        )
+        .unwrap();
+
+        init_schema(&conn).unwrap();
+
+        let ver: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ver, "9");
+        let sent_at: Vec<Option<i64>> = conn
+            .prepare("SELECT sent_at FROM sms_outbox_parts ORDER BY part")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            sent_at,
+            [None, Some(400)],
+            "a taken part's first send is not known; one not yet taken was sent at waiting_since"
+        );
+        let insert = "INSERT INTO sms_report_fingerprints \
+                      (module_id, transport, tp_mr, recipient, sc_timestamp, recorded_at) \
+                      VALUES ('line-a', 'volte', 10, '+919000000001', 1000, 2000)";
+        conn.execute(insert, []).unwrap();
+        assert!(
+            conn.execute(insert, []).is_err(),
+            "one fingerprint per report"
         );
     }
 
