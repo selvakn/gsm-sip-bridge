@@ -135,3 +135,13 @@ Both are resolved per line before Agent A starts. Agent B does not read them: it
 - Most of the logic is in Agent A's `LoopState`, whose existing unit-test rigs (`registration_tests.rs`, the `test_active_call` helper, fake `SipSink`s) can hold two calls. New tests use real `LoopState`, real SIP parsing and real sockets on loopback, with no mocks (Principle I).
 - Agent B's PJSIP side is covered by `pjsip-linked` tests, which `make test` does not build (#222 notes the same gap). They run with `cargo test -p gsm-sip-bridge --features pjsip-linked,amr-linked`, as #222 did, and the PR states it.
 - Live: quickstart.md, on the Jio Pi (VoWiFi) and the local Vodafone rig, with a phone that has its own call waiting.
+
+## Baseline (T001)
+
+Taken on `166-ims-call-waiting` rebased onto `origin/main` at `ffb7e27`, before any code change, with `CARGO_TARGET_DIR=$PWD/target-166` (logs in `tmp/166/t001-*.log`, not committed).
+
+- `make format && make lint && make test`: exit 0. **3598 passed, 0 failed, 11 ignored.** (Before the rebase, on `98205d0`, `test_sms_retry_sweep` failed once on timing; `#244` on main fixed that test, so the baseline was retaken after rebasing.)
+- `cargo test -p gsm-sip-bridge --features pjsip-linked,amr-linked --lib -- vowifi:: ims::`: **does not link on this host**. Only `libvo-amrwbenc` is installed, not the opencore AMR-NB/WB libraries, so `amr-linked` cannot be built here. It needs the Docker build or a host with those libraries.
+- `cargo test -p gsm-sip-bridge --features pjsip-linked --lib -- vowifi:: ims::` (PJSIP only): **aborts** (SIGABRT) in `vowifi::tests::a_message_split_across_a_read_timeout_is_not_lost`. The test builds `Call::from_id(0, …)` with no PJSUA endpoint created, and `service_active_outbound_call` → `poll_state` → `pjsua_call_get_info` fails PJSIP's assertion `call_id < pjsua_var.ua_cfg.max_calls`, which is `0` before `pjsua_create`. This predates this feature: the test was never safe under `pjsip-linked`. With that one test skipped (`--skip a_message_split_across_a_read_timeout_is_not_lost`): **1372 passed, 0 failed, 1 ignored.**
+
+Every later `pjsip-linked` run in this feature uses the same skip until that test is fixed, and says so.

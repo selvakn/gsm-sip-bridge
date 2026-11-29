@@ -1459,14 +1459,16 @@ impl LoopState {
             due: now + DRAIN,
             limit: now + DRAIN_LIMIT,
         });
-        // An answered call's later requests (BYE, session-timer UPDATE) are
-        // built from its dialog, which captured the address and security echo
-        // of the association it was set up under. They go out on the new
-        // connection now, so they must say so; the dialog's identity and routes
-        // do not change.
-        if let Some(call) = self.active_call.as_mut() {
+        // An answered call's later requests (BYE, session-timer UPDATE, hold
+        // re-INVITE) are built from its dialog, which captured the address and
+        // security echo of the association it was set up under. They go out on
+        // the new connection now, so they must say so — for every call on the
+        // line, not only the first (specs/166 D14); the dialogs' identities and
+        // routes do not change.
+        let security_verify = session.security_verify().map(str::to_string);
+        for call in self.calls.iter_mut() {
             call.dialog.local_addr = local;
-            call.dialog.security_verify = session.security_verify().map(str::to_string);
+            call.dialog.security_verify.clone_from(&security_verify);
         }
         // A probe in flight went out on the connection that was just retired.
         self.ping.reset();

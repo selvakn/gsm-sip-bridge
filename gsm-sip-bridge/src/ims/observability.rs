@@ -45,6 +45,10 @@ struct DetailsSource {
 /// not have to remember to update anything, and the web UI sees loss and
 /// jitter move during the call instead of only at teardown.
 pub struct LiveCall {
+    /// The carrier-side Call-ID: what the list of calls in progress is keyed
+    /// by, so a line's two calls (specs/166) are listed and ended separately.
+    /// Not on the wire.
+    pub call_id: String,
     pub remote: String,
     pub direction: crate::control::protocol::CallDirectionWire,
     pub started_at_unix: u64,
@@ -246,11 +250,21 @@ impl AgentObservability {
     }
 
     /// A call has been bridged: show it as in progress until
-    /// `set_active_calls(0)`.
+    /// [`Self::end_live_call`] (or `set_active_calls(0)`). Added beside any
+    /// other call on the line; a call already listed is replaced.
     pub fn begin_live_call(&self, call: LiveCall) {
         let mut live = self.details.live.lock().unwrap_or_else(|e| e.into_inner());
-        live.clear();
+        live.retain(|c| c.call_id != call.call_id);
         live.push(call);
+    }
+
+    /// The call `call_id` has ended: stop showing it, leaving any other.
+    pub fn end_live_call(&self, call_id: &str) {
+        self.details
+            .live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|c| c.call_id != call_id);
     }
 
     /// Replaces the calls-in-progress list reported to the web UI.
@@ -303,7 +317,8 @@ impl AgentObservability {
     }
 
     /// Mirrors "how many calls occupy this line" (connected plus being set
-    /// up) into the calls file, for the tunnel supervisor (specs/093).
+    /// up) into the calls file, for the tunnel supervisor (specs/093). A
+    /// waiting call ringing beside an answered one counts both (specs/166).
     fn sync_calls_file(&self) {
         let active = self
             .state
@@ -312,7 +327,7 @@ impl AgentObservability {
             .active_calls
             .unwrap_or(0);
         let mut setup = self.setup.lock().unwrap_or_else(|e| e.into_inner());
-        let n = active.max(u32::from(setup.inbound || setup.outbound));
+        let n = active + u32::from(setup.inbound || setup.outbound);
         // The signal poll stands aside while the line is occupied. This runs
         // on VoLTE too, which has no calls file.
         if let Some(slot) = self
@@ -679,6 +694,7 @@ mod tests {
         let tracker = Arc::new(Mutex::new(ReceiveTracker::new()));
         let far_end = Arc::new(Mutex::new(crate::ims::rtcp::FarEndQuality::default()));
         obs.begin_live_call(LiveCall {
+            call_id: "c1".into(),
             remote: "+919000000001".into(),
             direction: CallDirectionWire::Inbound,
             started_at_unix: 1,
@@ -714,6 +730,78 @@ mod tests {
 
         obs.set_active_calls(0);
         assert_eq!(obs.details.snapshot().active_call_details, Some(vec![]));
+    }
+
+    fn live(call_id: &str, remote: &str, started_at_unix: u64) -> LiveCall {
+        LiveCall {
+            call_id: call_id.into(),
+            remote: remote.into(),
+            direction: crate::control::protocol::CallDirectionWire::Inbound,
+            started_at_unix,
+            answered: true,
+            receive: None,
+            far_end: None,
+        }
+    }
+
+    /// specs/166 FR-016: a line's two calls are listed separately, and
+    /// ending one leaves the other.
+    #[test]
+    fn two_live_calls_are_both_listed_and_ending_one_keeps_the_other() {
+        let obs = obs_for_details();
+        obs.begin_live_call(live("c1", "+919000000001", 1));
+        obs.begin_live_call(live("c2", "+919000000002", 2));
+        let remotes = || {
+            obs.details
+                .snapshot()
+                .active_call_details
+                .unwrap()
+                .into_iter()
+                .map(|c| c.remote)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(remotes(), ["+919000000001", "+919000000002"]);
+
+        // Beginning a call already listed replaces it rather than doubling it.
+        obs.begin_live_call(live("c2", "+919000000002", 2));
+        assert_eq!(remotes().len(), 2);
+
+        obs.end_live_call("c1");
+        assert_eq!(remotes(), ["+919000000002"]);
+        obs.end_live_call("c2");
+        assert!(remotes().is_empty());
+    }
+
+    /// specs/166 D13: the calls file counts every call occupying the line —
+    /// two connected, or one connected and a waiting one ringing.
+    #[test]
+    fn the_calls_file_counts_two_calls() {
+        let dir = std::env::temp_dir().join(format!("obs-calls-two-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pcscf-0.calls");
+        let obs = AgentObservability::new(
+            Reporter::spawn(
+                dir.join("no-daemon.sock").display().to_string(),
+                crate::control::protocol::AgentKind::Ims,
+                "card0".into(),
+                std::time::Duration::from_secs(3600),
+            ),
+            "card0".into(),
+            None,
+            "sip:pbx@192.0.2.1".into(),
+            Transport::Vowifi,
+        )
+        .with_calls_file(path.clone());
+        let read = || std::fs::read_to_string(&path).unwrap();
+        obs.set_active_calls(1);
+        obs.set_inbound_setup(true);
+        assert_eq!(read(), "2\n", "one answered, one waiting call ringing");
+        obs.set_active_calls(2);
+        obs.set_inbound_setup(false);
+        assert_eq!(read(), "2\n", "both answered");
+        obs.set_active_calls(1);
+        assert_eq!(read(), "1\n", "one ended, the other still up");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

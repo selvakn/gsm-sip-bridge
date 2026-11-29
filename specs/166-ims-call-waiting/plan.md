@@ -39,6 +39,24 @@ Agent B serves each control connection and each dial-out on its own thread, rais
 
 Raw `grep` output is kept in `tmp/166/grep{1,2,3}.txt` in the repo root (scratch, not committed).
 
+**Re-checked at implementation start (T003)**, after rebasing on `origin/main` at `ffb7e27`: `git diff 98205d0 origin/main -- src/ims src/vowifi` is empty, so every line number below still holds. The same grep (`tmp/166/t003-grep.txt`, 219 lines) adds no site: its other hits are the circuit-switched path's own `has_active_call` (`modules/`, `sip/`, `webui/lines.rs:201`, `control/protocol.rs:777`), which FR-019 leaves unchanged.
+
+### Learnings that apply
+
+From `docs/greptile-review-learnings.md` Part 1 (T002), the classes this feature touches, and where:
+
+| Class | Where it applies here |
+|---|---|
+| Code that runs in a second place (#170) | The parked ring and ACK waits must call `dispatch_request`/`service_calls`, never a copy of a handler (D2, T024–T026). Agent B's per-connection and per-dial-out threads run the existing functions unchanged (D6, D11). |
+| State captured before a change | `DialogInfo.local_addr`/`security_verify` per call, rewritten for **every** call at a Gm switch (D14, T014). The hold re-INVITE is built from the dialog when sent, never from a copy. `live_call()` snapshots go stale once `held` exists, so the live list is updated on each change. |
+| Latching state | `ringing`, `set_inbound_setup`, `set_active_calls` must be released on every exit path, including a waiting call that fails. `PhoneHoldState.in_flight` must clear on every final response and on Timer B. |
+| Metrics label sets / distinct outcomes | `OutboundAttemptOutcome::RefusedAllLinesBusy` gets its own label at every match site (T058). |
+| Config inheritance and manifest round-trip | `[volte]` inherits `[vowifi]` when absent; both keys round-trip through the VoLTE line manifest and `BridgeLine` (T006). |
+| Configured maximum vs real capacity | PJSUA `max_calls` checked against `lines × 2 × 2 + 2` at startup (T017). |
+| Blocking waits / deadlines on the clock | The veth listener reads until a deadline, not N timeouts (T018). The ring wait stays ≤ 50 s and serves the other call meanwhile. |
+| Text classifiers | New log and error strings avoid `"timed out waiting for a sip response"` and `"Timer F"` (Implicit contracts below). |
+| Release notes | Versioned `## vX.Y.Z` heading, only the summary bolded (T064). |
+
 ### State and invariants inventory
 
 | Changed item | Readers (`grep -rn`) | Copies made at construction | Invariant comments | Decision |

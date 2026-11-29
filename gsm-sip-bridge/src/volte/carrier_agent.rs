@@ -257,6 +257,11 @@ pub(crate) fn run(
             line.reg_rejected_cooldown_sec
                 .unwrap_or(app_config.volte.reg_rejected_cooldown_sec),
         ),
+        // Resolved the same way (specs/166 FR-021).
+        call_waiting: line.call_waiting.unwrap_or(app_config.volte.call_waiting),
+        propagate_hold: line
+            .propagate_hold
+            .unwrap_or(app_config.volte.propagate_hold),
         answer_preference: sdp::AnswerPreference::cellular(),
         // Must equal the telephony line's `sip_leg_port`. They come from this
         // line's single derivation so they cannot drift apart.

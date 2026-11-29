@@ -265,8 +265,10 @@ fn only_one_refresh_is_outstanding_at_a_time() {
 #[test]
 fn a_refresh_goes_out_during_a_call_and_leaves_the_call_alone() {
     let mut rig = Rig::new();
-    rig.st.active_call = Some(test_active_call("c1", "our-to-tag", CALLER_FROM));
-    let cseq_before = rig.st.active_call.as_ref().unwrap().dialog.cseq;
+    rig.st
+        .calls
+        .push(test_active_call("c1", "our-to-tag", CALLER_FROM));
+    let cseq_before = rig.st.the_call().unwrap().dialog.cseq;
     let shared_cseq = rig.session.cseq;
 
     rig.drive().unwrap();
@@ -275,7 +277,7 @@ fn a_refresh_goes_out_during_a_call_and_leaves_the_call_alone() {
         rig.received().is_some(),
         "the refresh must not wait for the call"
     );
-    let call = rig.st.active_call.as_ref().expect("the call is still up");
+    let call = rig.st.the_call().expect("the call is still up");
     assert_eq!(call.call_id, "c1");
     assert_eq!(call.dialog.cseq, cseq_before);
     assert_eq!(
@@ -292,7 +294,9 @@ fn a_refresh_goes_out_during_a_call_and_leaves_the_call_alone() {
 #[test]
 fn an_accepted_refresh_moves_the_expiry_and_keeps_the_session() {
     let mut rig = Rig::new();
-    rig.st.active_call = Some(test_active_call("c1", "our-to-tag", CALLER_FROM));
+    rig.st
+        .calls
+        .push(test_active_call("c1", "our-to-tag", CALLER_FROM));
     rig.drive().unwrap();
     let request = rig.received().unwrap();
     let contact = rig.contact(3000);
@@ -318,7 +322,7 @@ fn an_accepted_refresh_moves_the_expiry_and_keeps_the_session() {
         "the lifetime the registrar granted"
     );
     drop(guard);
-    assert!(rig.st.active_call.is_some());
+    assert!(rig.st.the_call().is_some());
     assert!(
         rig.session.transport().is_ok(),
         "the connection is the same one"
@@ -523,9 +527,11 @@ fn statuses_that_need_the_initial_procedure_ask_for_a_full_registration() {
 #[test]
 fn a_rejected_refresh_does_not_discard_the_binding_or_end_the_call() {
     let mut rig = Rig::new();
-    rig.st.active_call = Some(test_active_call("c1", "our-to-tag", CALLER_FROM));
+    rig.st
+        .calls
+        .push(test_active_call("c1", "our-to-tag", CALLER_FROM));
     refused(&mut rig, 403, &[]);
-    assert!(rig.st.active_call.is_some());
+    assert!(rig.st.the_call().is_some());
     let guard = rig.status.lock().unwrap();
     assert_eq!(
         guard.state,
@@ -538,7 +544,9 @@ fn a_rejected_refresh_does_not_discard_the_binding_or_end_the_call() {
 #[test]
 fn a_recovery_asked_for_during_a_call_waits_for_the_call() {
     let mut rig = Rig::new();
-    rig.st.active_call = Some(test_active_call("c1", "our-to-tag", CALLER_FROM));
+    rig.st
+        .calls
+        .push(test_active_call("c1", "our-to-tag", CALLER_FROM));
     refused(&mut rig, 403, &[]);
     assert_eq!(
         rig.st
@@ -660,7 +668,9 @@ fn a_lapsed_binding_is_refreshed_in_place_only_while_a_call_holds_the_line() {
         !rig.st.in_place_refresh_possible(&rig.session, lapsed),
         "idle and lapsed: re-register in full"
     );
-    rig.st.active_call = Some(test_active_call("c1", "our-to-tag", CALLER_FROM));
+    rig.st
+        .calls
+        .push(test_active_call("c1", "our-to-tag", CALLER_FROM));
     assert!(
         rig.st.in_place_refresh_possible(&rig.session, lapsed),
         "a call is up: keep trying the refresh, recover when it ends"
@@ -670,10 +680,12 @@ fn a_lapsed_binding_is_refreshed_in_place_only_while_a_call_holds_the_line() {
 #[test]
 fn an_expiry_during_a_call_is_reported_without_ending_the_call() {
     let mut rig = Rig::new();
-    rig.st.active_call = Some(test_active_call("c1", "our-to-tag", CALLER_FROM));
+    rig.st
+        .calls
+        .push(test_active_call("c1", "our-to-tag", CALLER_FROM));
     rig.status.lock().unwrap().expires_at = Some(SystemTime::now() - Duration::from_secs(1));
     refused(&mut rig, 500, &[]);
-    assert!(rig.st.active_call.is_some());
+    assert!(rig.st.the_call().is_some());
     assert_eq!(rig.status.lock().unwrap().state, RegistrationState::Failed);
     assert!(
         rig.st.force_renewal,
@@ -684,12 +696,14 @@ fn an_expiry_during_a_call_is_reported_without_ending_the_call() {
 #[test]
 fn a_spent_budget_mid_call_is_owed_not_taken() {
     let mut rig = Rig::new();
-    rig.st.active_call = Some(test_active_call("c1", "our-to-tag", CALLER_FROM));
+    rig.st
+        .calls
+        .push(test_active_call("c1", "our-to-tag", CALLER_FROM));
     rig.st.consecutive_renewal_failures = MAX_CONSECUTIVE_RENEWAL_FAILURES - 1;
     rig.pool("127.0.0.2");
     refused(&mut rig, 503, &[("Retry-After", "30")]);
     assert!(rig.st.budget_exit_owed.is_some());
-    assert!(rig.st.active_call.is_some());
+    assert!(rig.st.the_call().is_some());
 }
 
 #[test]
@@ -1252,7 +1266,9 @@ fn client_port(request: &str) -> u16 {
 #[test]
 fn a_challenge_during_a_call_is_answered_in_the_background_and_activated_on_success() {
     let (mut rig, kernel) = Rig::with_sa(vec![success_reply()], Duration::from_millis(250));
-    rig.st.active_call = Some(test_active_call("c1", "our-to-tag", CALLER_FROM));
+    rig.st
+        .calls
+        .push(test_active_call("c1", "our-to-tag", CALLER_FROM));
     let working_port = rig.session.gm_state.as_ref().unwrap().proposal.port_c;
     let server_port = rig.session.gm_state.as_ref().unwrap().proposal.port_s;
     let old_states = kernel.states();
@@ -1276,7 +1292,7 @@ fn a_challenge_during_a_call_is_answered_in_the_background_and_activated_on_succ
         old_states,
         "nothing is installed before the SIM answers"
     );
-    assert!(rig.st.active_call.is_some());
+    assert!(rig.st.the_call().is_some());
 
     // The answer goes out from the proposed new client port, on the new
     // connection, over the associations the challenge offered.
@@ -1336,7 +1352,7 @@ fn a_challenge_during_a_call_is_answered_in_the_background_and_activated_on_succ
         .unwrap()
         .authorization
         .starts_with("Digest username="));
-    assert!(rig.st.active_call.is_some(), "the call was never touched");
+    assert!(rig.st.the_call().is_some(), "the call was never touched");
     assert_eq!(rig.st.retired_gm.len(), 1);
     assert!(!rig.st.force_renewal);
     assert_eq!(rig.st.last_refresh.as_ref().unwrap().1, "ok");
@@ -1386,7 +1402,9 @@ fn the_retired_association_stays_for_the_drain_and_longer_while_a_call_is_being_
 fn an_answer_the_network_does_not_confirm_leaves_the_working_association_exactly_as_it_was() {
     for how in ["timer-f", "rejected"] {
         let (mut rig, kernel) = Rig::with_sa(vec![success_reply()], Duration::ZERO);
-        rig.st.active_call = Some(test_active_call("c1", "our-to-tag", CALLER_FROM));
+        rig.st
+            .calls
+            .push(test_active_call("c1", "our-to-tag", CALLER_FROM));
         let (states, policies) = (kernel.states(), kernel.policies());
         let (local, proposal_port) = (
             rig.session.local_addr,
@@ -1423,7 +1441,7 @@ fn an_answer_the_network_does_not_confirm_leaves_the_working_association_exactly
             proposal_port,
             "{how}"
         );
-        assert!(rig.st.active_call.is_some(), "{how}: the call survives");
+        assert!(rig.st.the_call().is_some(), "{how}: the call survives");
         assert!(rig.st.retired_gm.is_empty(), "{how}");
 
         // A late answer from the abandoned attempt changes nothing.
@@ -1608,9 +1626,11 @@ fn ok_contact(rig: &Rig) -> String {
 #[test]
 fn an_answered_call_follows_the_switch_to_the_new_association() {
     let (mut rig, _kernel) = Rig::with_sa(vec![success_reply()], Duration::ZERO);
-    rig.st.active_call = Some(test_active_call("c1", "our-to-tag", CALLER_FROM));
+    rig.st
+        .calls
+        .push(test_active_call("c1", "our-to-tag", CALLER_FROM));
     let (remote_target, to) = {
-        let d = &rig.st.active_call.as_ref().unwrap().dialog;
+        let d = &rig.st.the_call().unwrap().dialog;
         (d.remote_target.clone(), d.to.clone())
     };
     rig.drive().unwrap();
@@ -1621,7 +1641,7 @@ fn an_answered_call_follows_the_switch_to_the_new_association() {
 
     // A BYE built now names the connection it is sent on and the association
     // in use, and is still the same dialog.
-    let call = rig.st.active_call.as_ref().unwrap();
+    let call = rig.st.the_call().unwrap();
     assert_eq!(call.dialog.local_addr.port(), from.port());
     assert_eq!(
         call.dialog.security_verify.as_deref(),
@@ -1635,6 +1655,45 @@ fn an_answered_call_follows_the_switch_to_the_new_association() {
         (call.dialog.remote_target.clone(), call.dialog.to.clone()),
         (remote_target, to)
     );
+}
+
+/// specs/166 D14: with two calls up, a Gm switch rewrites both dialogs, so
+/// the next BYE of each names the new connection and association.
+#[test]
+fn a_gm_switch_rewrites_every_calls_dialog() {
+    let (mut rig, _kernel) = Rig::with_sa(vec![success_reply()], Duration::ZERO);
+    rig.st
+        .calls
+        .push(test_active_call("c1", "our-to-tag", CALLER_FROM));
+    rig.st
+        .calls
+        .push(test_active_call("c2", "our-to-tag-2", CALLER_FROM));
+    rig.drive().unwrap();
+    let refresh = rig.received().unwrap();
+    rig.answer(&rig.challenge(&refresh));
+    let (answer, from) = rig.next_register();
+    rig.answer(&rig.reply_to(&answer, 200, &[("Contact", &rig.contact(3600))]));
+
+    let security_verify = rig.session.security_verify().map(str::to_string);
+    assert!(
+        security_verify.is_some(),
+        "the rig negotiates an association"
+    );
+    for call_id in ["c1", "c2"] {
+        let call = rig.st.calls.get(call_id).expect("both calls are still up");
+        let bye = call.dialog.build_bye_for(call_id);
+        assert!(
+            bye.contains(&format!(":{};branch=", from.port())),
+            "{call_id}: Via sent-by names the new connection: {bye}"
+        );
+        assert!(
+            bye.contains(&format!(
+                "Security-Verify: {}",
+                security_verify.as_deref().unwrap()
+            )),
+            "{call_id}: the new association's Security-Verify: {bye}"
+        );
+    }
 }
 
 #[test]
@@ -1817,7 +1876,7 @@ fn a_call_declined_busy_from_the_ring_wait_is_the_loops_decline() {
     .unwrap()
     .0;
     assert_eq!(
-        ack_disposition(&ack, None, &rig.st.recent_declines, Instant::now()),
+        ack_disposition(&ack, &[], &rig.st.recent_declines, Instant::now()),
         AckDisposition::DeclinedCall
     );
 }
@@ -1899,7 +1958,9 @@ fn set_expiry(rig: &Rig, at: SystemTime) {
 fn card_reader_challenge_survives_two_resets() {
     let (mut rig, _kernel, opens) =
         reader_rig(card_after(2, vec![success_reply()], Duration::ZERO));
-    rig.st.active_call = Some(test_active_call("c1", "our-to-tag", CALLER_FROM));
+    rig.st
+        .calls
+        .push(test_active_call("c1", "our-to-tag", CALLER_FROM));
     challenge_the_refresh(&mut rig);
     let (answer, _) = rig.next_register();
     assert!(answer.contains("response=\""), "{answer}");
@@ -1912,7 +1973,7 @@ fn card_reader_challenge_survives_two_resets() {
     assert!(rig.st.challenged.is_none());
     assert!(rig.st.awaiting_card.is_none());
     assert_eq!(opens.load(Ordering::SeqCst), 3);
-    assert!(rig.st.active_call.is_some(), "the call is untouched");
+    assert!(rig.st.the_call().is_some(), "the call is untouched");
 }
 
 #[test]
@@ -2065,7 +2126,9 @@ fn card_reader_margin_or_lapse_when_idle_registers_in_full() {
 fn card_reader_margin_during_a_call_keeps_waiting_and_refreshes_in_place() {
     let (opener, back) = card_until_flipped();
     let (mut rig, _kernel, _opens) = reader_rig_waiting(opener);
-    rig.st.active_call = Some(test_active_call("c1", "our-to-tag", CALLER_FROM));
+    rig.st
+        .calls
+        .push(test_active_call("c1", "our-to-tag", CALLER_FROM));
     set_expiry(&rig, SystemTime::now() - Duration::from_secs(1));
     drive_for(&mut rig, Duration::from_millis(100));
     assert!(
@@ -2076,7 +2139,7 @@ fn card_reader_margin_during_a_call_keeps_waiting_and_refreshes_in_place() {
     back.store(true, Ordering::SeqCst);
     let (request, _) = rig.next_register();
     assert!(request.contains("last-response"), "an in-place refresh");
-    assert!(rig.st.active_call.is_some());
+    assert!(rig.st.the_call().is_some());
 }
 
 /// A path that asks for a full registration, by name.

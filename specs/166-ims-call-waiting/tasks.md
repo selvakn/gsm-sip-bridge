@@ -23,7 +23,7 @@ description: "Task list for call waiting on a VoWiFi/VoLTE line"
 ## Phase 1: Setup
 
 - [ ] T001 Confirm the baseline: on this branch, before any change, run `make format && make lint && make test` with `CARGO_TARGET_DIR=$PWD/target-166`, and `cargo test -p gsm-sip-bridge --features pjsip-linked,amr-linked --lib vowifi:: ims::`. Record the pass counts in `specs/166-ims-call-waiting/research.md` under a new "Baseline" heading.
-- [ ] T002 Read `docs/greptile-review-learnings.md` Part 1 and list in `specs/166-ims-call-waiting/plan.md` (new "Learnings that apply" subsection under Blast Radius) the classes this feature touches: code that runs in a second place, state captured before a change, latching state, metrics label sets, config inheritance and manifest round-trip, blocking waits.
+- [X] T002 Read `docs/greptile-review-learnings.md` Part 1 and list in `specs/166-ims-call-waiting/plan.md` (new "Learnings that apply" subsection under Blast Radius) the classes this feature touches: code that runs in a second place, state captured before a change, latching state, metrics label sets, config inheritance and manifest round-trip, blocking waits.
 
 ---
 
@@ -33,26 +33,26 @@ description: "Task list for call waiting on a VoWiFi/VoLTE line"
 
 ### Audit
 
-- [ ] T003 Re-run the Blast Radius greps against the current tree (`grep -rn 'active_call\b\|\.busy()\|\.ringing\b\|self\.watch\|Admission::for_current\|CallSlot\|set_active_calls\|begin_live_call' src`) and update the table in `specs/166-ims-call-waiting/plan.md` if any site moved or was added since planning. Commit it with the plan.
+- [X] T003 Re-run the Blast Radius greps against the current tree (`grep -rn 'active_call\b\|\.busy()\|\.ringing\b\|self\.watch\|Admission::for_current\|CallSlot\|set_active_calls\|begin_live_call' src`) and update the table in `specs/166-ims-call-waiting/plan.md` if any site moved or was added since planning. Commit it with the plan.
 
 ### Settings
 
-- [ ] T004 [P] Write config tests in `src/config/mod.rs` (tests module): `vowifi_call_waiting_is_off_by_default`, `vowifi_propagate_hold_is_on_by_default`, `volte_call_waiting_inherits_vowifi_when_absent`, `volte_propagate_hold_overrides_vowifi`, `a_vowifi_line_overrides_call_waiting`, `a_volte_line_overrides_propagate_hold`, `call_waiting_rejects_a_non_boolean` (error names the key). They must fail.
-- [ ] T005 Add `call_waiting: bool` (default `false`) and `propagate_hold: bool` (default `true`) to `RawVowifi` and `VowifiConfig`, `Option<bool>` to `RawVolte` (inherits `[vowifi]` when `None`, like `sms_delivery_report`), and `Option<bool>` to `RawVowifiLine`, `RawVolteLine`, `VowifiLineOverride` and `VolteLineOverride`, in `src/config/raw.rs`, `src/config/build.rs` and `src/config/mod.rs`. T004 passes.
-- [ ] T006 Resolve both settings per line, following `reg_rejected_cooldown_sec` exactly: `src/vowifi/discovery.rs` (lines ~429 and ~571) for VoWiFi, and `src/volte/discovery.rs` (manifest fields ~72/~280, round-trip ~328) plus `src/volte/carrier_agent.rs` (~256) and `src/commands/volte.rs` (~707/~779) for VoLTE. Add `a_lines_call_waiting_override_reaches_its_config` (vowifi discovery) and `the_volte_manifest_round_trips_call_waiting_and_propagate_hold` (learnings: every manifest serializer round-trips all fields).
-- [ ] T007 Carry the resolved values into Agent A: `call_waiting` and `propagate_hold` fields on `DispatchParams` (`src/ims/agent/mod.rs` ~2015) and its construction (~1088). They are read nowhere yet.
-- [ ] T008 [P] Document both keys in `config.toml.example` (under `[vowifi]`, `[volte]` and a `[[vowifi.line]]` example). Run `tests/test_config_docs.rs` so the docs test covers the new keys.
+- [X] T004 [P] Write config tests in `src/config/mod.rs` (tests module): `vowifi_call_waiting_is_off_by_default`, `vowifi_propagate_hold_is_on_by_default`, `volte_call_waiting_inherits_vowifi_when_absent`, `volte_propagate_hold_overrides_vowifi`, `a_vowifi_line_overrides_call_waiting`, `a_volte_line_overrides_propagate_hold`, `call_waiting_rejects_a_non_boolean` (error names the key). They must fail.
+- [X] T005 Add `call_waiting: bool` (default `false`) and `propagate_hold: bool` (default `true`) to `RawVowifi` and `VowifiConfig`, `Option<bool>` to `RawVolte` (inherits `[vowifi]` when `None`, like `sms_delivery_report`), and `Option<bool>` to `RawVowifiLine`, `RawVolteLine`, `VowifiLineOverride` and `VolteLineOverride`, in `src/config/raw.rs`, `src/config/build.rs` and `src/config/mod.rs`. T004 passes.
+- [X] T006 Resolve both settings per line, following `reg_rejected_cooldown_sec` exactly: `src/vowifi/discovery.rs` (lines ~429 and ~571) for VoWiFi, and `src/volte/discovery.rs` (manifest fields ~72/~280, round-trip ~328) plus `src/volte/carrier_agent.rs` (~256) and `src/commands/volte.rs` (~707/~779) for VoLTE. Add `a_lines_call_waiting_override_reaches_its_config` (vowifi discovery) and `the_volte_manifest_round_trips_call_waiting_and_propagate_hold` (learnings: every manifest serializer round-trips all fields).
+- [X] T007 Carry the resolved values into Agent A: `call_waiting` and `propagate_hold` fields on `DispatchParams` (`src/ims/agent/mod.rs` ~2015) and its construction (~1088). They are read nowhere yet.
+- [X] T008 [P] Document both keys in `config.toml.example` (under `[vowifi]`, `[volte]` and a `[[vowifi.line]]` example). Run `tests/test_config_docs.rs` so the docs test covers the new keys.
 
 ### Admission rule
 
-- [ ] T009 [P] Write tests in `src/ims/lifecycle.rs`: `an_idle_line_accepts`, `one_answered_call_accepts_waiting_only_with_call_waiting_on`, `a_setup_in_progress_rejects_even_with_call_waiting_on` (FR-020), `two_calls_reject` (FR-002), `call_waiting_off_keeps_the_single_slot` (SC-004). Update the existing `a_second_call_is_rejected_busy_and_the_first_is_undisturbed` to name `call_waiting = false`. They must fail.
-- [ ] T010 Implement `LineOccupancy`, `Admission::{Accept, AcceptWaiting, RejectBusy}` and `Admission::for_line(&LineOccupancy, call_waiting)` in `src/ims/lifecycle.rs`. Give `CallSlot` a capacity and the flag, and remove `for_current`. Rewrite the doc comment at `lifecycle.rs:232-235`. T009 passes.
+- [X] T009 [P] Write tests in `src/ims/lifecycle.rs`: `an_idle_line_accepts`, `one_answered_call_accepts_waiting_only_with_call_waiting_on`, `a_setup_in_progress_rejects_even_with_call_waiting_on` (FR-020), `two_calls_reject` (FR-002), `call_waiting_off_keeps_the_single_slot` (SC-004). Update the existing `a_second_call_is_rejected_busy_and_the_first_is_undisturbed` to name `call_waiting = false`. They must fail.
+- [X] T010 Implement `LineOccupancy`, `Admission::{Accept, AcceptWaiting, RejectBusy}` and `Admission::for_line(&LineOccupancy, call_waiting)` in `src/ims/lifecycle.rs`. Give `CallSlot` a capacity and the flag, and remove `for_current`. Rewrite the doc comment at `lifecycle.rs:232-235`. T009 passes.
 
 ### Two-call collection (refactor, no behaviour change)
 
-- [ ] T011 Add `LineCalls` (data-model.md) in `src/ims/agent/call.rs` with `get`, `get_mut`, `take`, `take_all`, `push`, `iter_mut`, `len` and `is_empty`, plus `MAX_CALLS_PER_LINE = 2`. Unit tests: `line_calls_finds_a_call_by_call_id`, `take_all_empties_the_line`.
-- [ ] T012 Move `LoopState::watch` into `ActiveCall` as `watch: AttachmentWatch` (`src/ims/agent/call.rs`, `src/ims/agent/mod.rs` sites 3038, 3054, 3345, 3591, 4164). Each call starts with `AttachmentWatch::default()` at construction.
-- [ ] T013 Replace `LoopState::active_call: Option<ActiveCall>` with `calls: LineCalls` in `src/ims/agent/mod.rs`. Every non-test site in plan.md's table addresses its call by the request's or control message's Call-ID, or iterates:
+- [X] T011 Add `LineCalls` (data-model.md) in `src/ims/agent/call.rs` with `get`, `get_mut`, `take`, `take_all`, `push`, `iter_mut`, `len` and `is_empty`, plus `MAX_CALLS_PER_LINE = 2`. Unit tests: `line_calls_finds_a_call_by_call_id`, `take_all_empties_the_line`.
+- [X] T012 Move `LoopState::watch` into `ActiveCall` as `watch: AttachmentWatch` (`src/ims/agent/call.rs`, `src/ims/agent/mod.rs` sites 3038, 3054, 3345, 3591, 4164). Each call starts with `AttachmentWatch::default()` at construction.
+- [X] T013 Replace `LoopState::active_call: Option<ActiveCall>` with `calls: LineCalls` in `src/ims/agent/mod.rs`. Every non-test site in plan.md's table addresses its call by the request's or control message's Call-ID, or iterates:
   - PBX hangup (2990/3007): poll each call's `ctrl_rx`.
   - Attachment (3035/3041): per call, but a loss ends **all** calls (FR-017).
   - Session refresh (3074/3097): per call.
@@ -63,9 +63,9 @@ description: "Task list for call waiting on a VoWiFi/VoLTE line"
   - `busy()` becomes `!calls.is_empty() || origination.is_some() || ringing` (meaning unchanged).
 
   Update the tests that set `st.active_call = Some(..)` to `st.calls.push(..)`.
-- [ ] T014 `registration_refresh::activate_swap` (`src/ims/agent/registration_refresh.rs:1467`) rewrites `dialog.local_addr` and `dialog.security_verify` for every call in `calls` (D14). Test: `a_gm_switch_rewrites_every_calls_dialog`, with two calls, asserting the next `BYE` from each carries the new Via sent-by and `Security-Verify`.
-- [ ] T015 Observability counts: `set_active_calls(calls.len() as u32)` at every point that changes the count (`mod.rs:3343,3586`, `call.rs:485`, and the new teardown sites). `begin_live_call` adds by Call-ID without clearing, and a new `end_live_call(call_id)` is called at each teardown (`src/ims/observability.rs:250-285`). Test in `src/ims/observability.rs`: `two_live_calls_are_both_listed_and_ending_one_keeps_the_other`, and `the_calls_file_counts_two_calls`.
-- [ ] T016 Use `Admission::for_line(.., p.call_waiting)` at `handle_inbound_invite` (`mod.rs:3525`) and in `outbound_refusal` (`mod.rs:3368`, still answering exactly `"busy"`). With `call_waiting` off this is the same rule as before. Run the whole suite: it passes unchanged. **Checkpoint commit** ("refactor: Agent A holds its calls by Call-ID", no behaviour change).
+- [X] T014 `registration_refresh::activate_swap` (`src/ims/agent/registration_refresh.rs:1467`) rewrites `dialog.local_addr` and `dialog.security_verify` for every call in `calls` (D14). Test: `a_gm_switch_rewrites_every_calls_dialog`, with two calls, asserting the next `BYE` from each carries the new Via sent-by and `Security-Verify`.
+- [X] T015 Observability counts: `set_active_calls(calls.len() as u32)` at every point that changes the count (`mod.rs:3343,3586`, `call.rs:485`, and the new teardown sites). `begin_live_call` adds by Call-ID without clearing, and a new `end_live_call(call_id)` is called at each teardown (`src/ims/observability.rs:250-285`). Test in `src/ims/observability.rs`: `two_live_calls_are_both_listed_and_ending_one_keeps_the_other`, and `the_calls_file_counts_two_calls`.
+- [X] T016 Use `Admission::for_line(.., p.call_waiting)` at `handle_inbound_invite` (`mod.rs:3525`) and in `outbound_refusal` (`mod.rs:3368`, still answering exactly `"busy"`). With `call_waiting` off this is the same rule as before. Run the whole suite: it passes unchanged. **Checkpoint commit** ("refactor: Agent A holds its calls by Call-ID", no behaviour change).
 
 ### Agent B and PJSIP capacity
 
@@ -248,3 +248,7 @@ Within each story, tests come first and must fail. Then the implementation, then
 - The waiting call is never ringing at the same time as another setup (FR-020), so the single `origination`/`ringing` fields stay correct. Do not generalise them.
 - Do not touch the idle-line `180`/`200` header sets (#85).
 - A non-blocking inbound ring (no parked loop) is the cleaner end state (research D2). It is out of scope here: open it as a follow-up issue rather than folding it in.
+
+## Deviations (recorded during implementation)
+
+- **T001** (not ticked): the `make` baseline and a `pjsip-linked` run were taken (research.md "Baseline"), but `--features pjsip-linked,amr-linked` does not link on the implementation host, which lacks the opencore AMR libraries. The `pjsip-linked` run also needs `--skip a_message_split_across_a_read_timeout_is_not_lost`: that test aborts the binary under `pjsip-linked` (PJSIP assertion, no endpoint). Both predate this feature. The `amr-linked` run is owed on a host or image that has the libraries (T068). Fixing the aborting test is folded into T041, which touches the same loop.

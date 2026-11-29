@@ -25,14 +25,14 @@ fn bridged(call_id: &str, caller: &str) -> BridgedCall {
     c
 }
 
-// ---- one call at a time (US1, FR-006) -------------------------------------
+// ---- one call at a time (US1, FR-006): call waiting off, specs/166 SC-004 --
 
 #[test]
 fn a_second_call_is_refused_busy_while_one_is_bridged() {
     // The bridge fronts a single subscriber line, so a second call is refused
     // rather than queued. What matters as much as the refusal is that the
     // refusal does not disturb the call already up.
-    let mut slot = CallSlot::new();
+    let mut slot = CallSlot::new(false);
     assert!(slot.accept(bridged("first@carrier", "+919000000000")));
 
     assert_eq!(slot.admit(), Admission::RejectBusy);
@@ -46,7 +46,7 @@ fn a_second_call_is_refused_busy_while_one_is_bridged() {
 
 #[test]
 fn the_line_accepts_again_once_the_call_is_over() {
-    let mut slot = CallSlot::new();
+    let mut slot = CallSlot::new(false);
     slot.accept(bridged("first@carrier", "+919000000000"));
     slot.active_mut().unwrap().end(EndedBy::Caller);
 
@@ -123,7 +123,7 @@ fn losing_the_attachment_mid_call_is_not_recorded_as_a_hangup() {
 fn a_refresh_falling_due_during_a_call_is_not_held_back() {
     // An ordinary refresh is signalling on the connection the call already
     // uses and leaves its dialog alone (TS 24.229 5.1.1.4.1), so it runs.
-    let mut slot = CallSlot::new();
+    let mut slot = CallSlot::new(false);
     let mut policy = MaintenancePolicy::new();
     slot.accept(bridged("x@carrier", "+919000000000"));
 
@@ -138,7 +138,7 @@ fn a_refresh_falling_due_during_a_call_is_not_held_back() {
 fn registration_recovery_falling_due_during_a_call_waits_for_the_call_to_end() {
     // Rebuilding the registration replaces the transport the call's own BYE
     // needs.
-    let mut slot = CallSlot::new();
+    let mut slot = CallSlot::new(false);
     let mut policy = MaintenancePolicy::new();
     slot.accept(bridged("x@carrier", "+919000000000"));
 
@@ -167,7 +167,7 @@ fn reattachment_falling_due_during_a_call_waits_too() {
     // did not cover. The carrier tears the LTE attachment down roughly every
     // two hours, so an unguarded re-attach is not a rare edge case — it is a
     // dropped call every two hours, indefinitely.
-    let mut slot = CallSlot::new();
+    let mut slot = CallSlot::new(false);
     let mut policy = MaintenancePolicy::new();
     slot.accept(bridged("x@carrier", "+919000000000"));
 
@@ -235,7 +235,7 @@ fn deferred_maintenance_is_visible_rather_than_silent() {
 #[test]
 fn maintenance_while_the_line_is_idle_is_never_held_back() {
     let mut policy = MaintenancePolicy::new();
-    let slot = CallSlot::new();
+    let slot = CallSlot::new(false);
     for what in [Maintenance::Renewal, Maintenance::Reattachment] {
         assert_eq!(
             policy.decide(what, slot.is_busy()),

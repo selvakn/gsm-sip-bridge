@@ -838,6 +838,8 @@ pub(super) fn handle_invite(
                 // (`agent::reinvite`).
                 session_refresh: None,
                 established_media,
+                // A fresh call starts from a fresh media baseline.
+                watch: Default::default(),
             }))
         }
         ControlMessage::BridgeFailed {
@@ -1208,6 +1210,7 @@ fn handle_offerless_invite(
         // construction site.
         session_refresh: None,
         established_media,
+        watch: Default::default(),
     }))
 }
 

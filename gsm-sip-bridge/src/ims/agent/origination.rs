@@ -452,7 +452,8 @@ pub(super) fn begin_origination(
 
     // Lifecycle from the moment the INVITE is sent: `Offered → Answering`. This
     // is also what makes the line read as busy to an inbound INVITE arriving
-    // mid-attempt (`Admission::for_current`, FR-011) with no new rule.
+    // mid-attempt: a pending origination is a setup in progress to
+    // `Admission::for_line` (FR-011, specs/166 FR-020), with no new rule.
     let mut lifecycle = BridgedCall::new(call_id.clone(), destination.to_string(), None);
     lifecycle.advance_to(CallStage::Answering);
 
@@ -1779,6 +1780,8 @@ fn finish_origination(
         // A hold or resume re-INVITE is followed through the relay just
         // started or reused (`agent::reinvite`).
         established_media: established_media.map(|media| media.with_carrier_leg(carrier_leg)),
+        // A fresh call starts from a fresh media baseline.
+        watch: Default::default(),
     })
 }
 

@@ -10,7 +10,7 @@
 use super::observability;
 use super::reinvite::EstablishedMedia;
 use super::session_refresh::SessionRefreshState;
-use crate::ims::lifecycle::BridgedCall;
+use crate::ims::lifecycle::{BridgedCall, MAX_CALLS_PER_LINE};
 use crate::ims::session::respond;
 use crate::ims::session::Inbound;
 use crate::ims::sip_client::{
@@ -114,6 +114,74 @@ pub(super) struct ActiveCall {
     /// when the carrier's SDP had no `o=` line to compare with; every
     /// re-INVITE on that call is declined, as before.
     pub(super) established_media: Option<EstablishedMedia>,
+    /// FR-011 mid-call attachment watch: this call's own media baseline, so
+    /// one call's silence is never judged against another's counts (it was
+    /// `LoopState::watch`, reset per call, before a line could hold two).
+    pub(super) watch: AttachmentWatch,
+}
+
+/// The calls a line has connected: one, or two with call waiting on
+/// (specs/166 FR-002). Every handler addresses its call by the Call-ID the
+/// request or control message names, so "which call" is a lookup, never an
+/// order; nothing may rely on the order calls are held in.
+///
+/// Admission (`ims::lifecycle::Admission::for_line`) is what keeps this at
+/// most [`MAX_CALLS_PER_LINE`]; `push` only checks it in debug builds.
+#[derive(Default)]
+pub(super) struct LineCalls {
+    calls: Vec<ActiveCall>,
+}
+
+impl LineCalls {
+    pub(super) fn get(&self, call_id: &str) -> Option<&ActiveCall> {
+        self.calls.iter().find(|c| c.call_id == call_id)
+    }
+
+    pub(super) fn get_mut(&mut self, call_id: &str) -> Option<&mut ActiveCall> {
+        self.calls.iter_mut().find(|c| c.call_id == call_id)
+    }
+
+    /// Removes and returns the call with `call_id`, leaving any other.
+    pub(super) fn take(&mut self, call_id: &str) -> Option<ActiveCall> {
+        let i = self.calls.iter().position(|c| c.call_id == call_id)?;
+        Some(self.calls.remove(i))
+    }
+
+    /// Removes every call, for the teardowns that end them all (FR-017: a
+    /// lost registration, tunnel or attachment).
+    pub(super) fn take_all(&mut self) -> Vec<ActiveCall> {
+        std::mem::take(&mut self.calls)
+    }
+
+    pub(super) fn push(&mut self, call: ActiveCall) {
+        debug_assert!(
+            self.calls.len() < MAX_CALLS_PER_LINE,
+            "admission lets at most {MAX_CALLS_PER_LINE} calls onto a line"
+        );
+        self.calls.push(call);
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = &ActiveCall> {
+        self.calls.iter()
+    }
+
+    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = &mut ActiveCall> {
+        self.calls.iter_mut()
+    }
+
+    /// The Call-IDs of the calls up, for the checks that only ask whether a
+    /// request names one of them.
+    pub(super) fn call_ids(&self) -> impl Iterator<Item = &str> {
+        self.calls.iter().map(|c| c.call_id.as_str())
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.calls.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.calls.is_empty()
+    }
 }
 
 impl ActiveCall {
@@ -122,6 +190,7 @@ impl ActiveCall {
     /// placed did not.
     pub(super) fn live_call(&self) -> observability::LiveCall {
         observability::LiveCall {
+            call_id: self.call_id.clone(),
             remote: self.caller.clone(),
             direction: if self.answered_invite.is_some() {
                 crate::control::protocol::CallDirectionWire::Inbound
@@ -361,9 +430,11 @@ pub(super) fn spawn_control_reader(stream: TcpStream) -> mpsc::Receiver<ControlM
 }
 
 /// Reports an answered call ending — `CallCompleted{Answered}`, the history
-/// row, and `active_calls` back to 0 — shared by every path that can end an
-/// `ActiveCall` (carrier `BYE`, PBX-originated `CallEnded`, Agent B's
-/// control connection dropping mid-call).
+/// row, and the call off the in-progress list — shared by every path that can
+/// end an `ActiveCall` (carrier `BYE`, PBX-originated `CallEnded`, Agent B's
+/// control connection dropping mid-call). The `active_calls` count is the
+/// caller's to publish (`LoopState::publish_calls`): only it knows whether
+/// another call is still up on the line (specs/166).
 ///
 /// **Known, accepted staleness** (specs/046-rtcp-reporting, PR #66 review):
 /// every caller sets `call.stop` immediately before calling this, but the
@@ -482,7 +553,7 @@ pub(super) fn report_answered_call_ended(
             crate::store::calls::CallDirection::Outbound
         },
     );
-    obs.set_active_calls(0);
+    obs.end_live_call(&call.call_id);
 }
 
 /// Watches a call's carrier leg for a genuinely lost attachment (FR-011).
@@ -656,6 +727,7 @@ pub(super) fn test_active_call(call_id: &str, to_tag: &str, caller_from: &str) -
         rtcp: None,
         session_refresh: None,
         established_media: None,
+        watch: AttachmentWatch::default(),
     }
 }
 

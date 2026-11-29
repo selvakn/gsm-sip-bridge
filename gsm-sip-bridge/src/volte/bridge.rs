@@ -109,6 +109,10 @@ pub struct BridgeLine {
     /// This line's `[[volte.line]].reg_rejected_cooldown_sec` override;
     /// `None` uses `[volte]`'s value.
     pub reg_rejected_cooldown_sec: Option<u64>,
+    /// This line's `[[volte.line]].call_waiting` / `.propagate_hold`
+    /// overrides (specs/166); `None` uses `[volte]`'s value.
+    pub call_waiting: Option<bool>,
+    pub propagate_hold: Option<bool>,
     /// This line's carrier↔telephony leg port, control port, and status port —
     /// derived per line by [`super::discovery`] so several lines share one
     /// namespace without racing for a bind.
@@ -464,6 +468,8 @@ fn write_manifest(lines: &[BridgeLine]) {
                 pcscf: l.settings.pcscf.map(|a| a.to_string()).unwrap_or_default(),
                 msisdn: l.msisdn.clone().unwrap_or_default(),
                 reg_rejected_cooldown_sec: l.reg_rejected_cooldown_sec,
+                call_waiting: l.call_waiting,
+                propagate_hold: l.propagate_hold,
             })
             .collect(),
     };
@@ -723,6 +729,8 @@ mod tests {
             settings: super::super::VolteSettings::default(),
             msisdn: None,
             reg_rejected_cooldown_sec: None,
+            call_waiting: None,
+            propagate_hold: None,
             sip_leg_port: LOOPBACK_SIP_PORT,
             control_port: LOOPBACK_CONTROL_PORT,
             status_port: LOOPBACK_STATUS_PORT + super::super::discovery::LINE_PORT_STRIDE,

@@ -229,69 +229,123 @@ impl BridgedCall {
     }
 }
 
-/// Arbitrates the single call slot.
-///
-/// The bridge fronts one subscriber line, so a second concurrent call is
-/// **refused as busy rather than queued** (FR-006) — and refusing it must not
-/// disturb the call already up, which is the part worth testing.
-#[derive(Debug, Default)]
-pub struct CallSlot {
-    active: Option<BridgedCall>,
+/// The most calls one VoWiFi/VoLTE line carries at once: one, or two with
+/// call waiting on (specs/166 FR-002). Checked in one place, by
+/// [`Admission::for_line`].
+pub const MAX_CALLS_PER_LINE: usize = 2;
+
+/// What a line is doing, as the admission rule needs it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LineOccupancy {
+    /// Calls that are connected (bridged both ways).
+    pub connected: usize,
+    /// A call is being set up: an inbound one ringing the telephone side, or
+    /// an outbound one being placed. At most one at a time on a line.
+    pub setup_in_progress: bool,
 }
 
 /// What to do with a newly-offered call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Admission {
-    /// Take it.
+    /// Take it: the line is idle.
     Accept,
-    /// Refuse it as busy. The call in progress is untouched.
+    /// Take it as a waiting call: the line has one connected call and call
+    /// waiting is on (specs/166). The call already up is untouched.
+    AcceptWaiting,
+    /// Refuse it as busy. The calls in progress are untouched.
     RejectBusy,
 }
 
 impl Admission {
     /// The single admission rule, shared by [`CallSlot`] (the pure model, for
-    /// tests) and the `ims::agent` dispatch loop (which keeps its live call in
-    /// its own runtime struct, not a `CallSlot`, so it applies the rule to the
-    /// lifecycle it holds). One definition means the two cannot drift.
+    /// tests) and every place the `ims::agent` dispatch loop meets a new call:
+    /// an inbound INVITE, an INVITE reaching a wait that parks the loop, and
+    /// an outbound `PlaceCall`. One definition means they cannot drift.
     ///
-    /// Any call not yet `Ended` occupies the slot — including one still
-    /// `Offered` or `PbxRinging`, since those are calls a human is already
-    /// being asked to answer.
-    pub fn for_current(current: Option<&BridgedCall>) -> Admission {
-        match current {
-            Some(call) if call.stage != CallStage::Ended => Admission::RejectBusy,
-            _ => Admission::Accept,
+    /// - An idle line accepts.
+    /// - A call still being set up (ringing, or being placed) fills the line,
+    ///   with call waiting on or off: a line never rings the phone twice at
+    ///   once, and waiting starts only once a call is answered (FR-020).
+    /// - One connected call accepts a second as a waiting call only with
+    ///   `call_waiting` on; with it off, the line keeps its single slot, as
+    ///   before (specs/017 FR-006).
+    /// - [`MAX_CALLS_PER_LINE`] connected calls fill the line (FR-002).
+    pub fn for_line(line: &LineOccupancy, call_waiting: bool) -> Admission {
+        if line.setup_in_progress {
+            Admission::RejectBusy
+        } else if line.connected == 0 {
+            Admission::Accept
+        } else if call_waiting && line.connected < MAX_CALLS_PER_LINE {
+            Admission::AcceptWaiting
+        } else {
+            Admission::RejectBusy
         }
     }
 }
 
+/// Arbitrates a line's call slots.
+///
+/// One slot with call waiting off: a second concurrent call is **refused as
+/// busy rather than queued** (specs/017 FR-006). With it on, a call offered
+/// while one is connected takes the second slot as a waiting call
+/// (specs/166). Either way, refusing a call must not disturb the calls
+/// already up, which is the part worth testing.
+#[derive(Debug, Default)]
+pub struct CallSlot {
+    calls: Vec<BridgedCall>,
+    call_waiting: bool,
+}
+
 impl CallSlot {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(call_waiting: bool) -> Self {
+        Self {
+            calls: Vec::new(),
+            call_waiting,
+        }
+    }
+
+    /// The line as [`Admission::for_line`] reads it. Any call not yet
+    /// `Ended` and not yet `Bridged` is a setup in progress, including one
+    /// still `Offered` or `PbxRinging`, since a human is already being asked
+    /// to answer it.
+    pub fn occupancy(&self) -> LineOccupancy {
+        let live = || self.calls.iter().filter(|c| c.stage != CallStage::Ended);
+        LineOccupancy {
+            connected: live().filter(|c| c.stage == CallStage::Bridged).count(),
+            setup_in_progress: live().any(|c| c.stage != CallStage::Bridged),
+        }
     }
 
     /// Decides whether an offered call can be taken, via the shared
-    /// [`Admission::for_current`] rule.
+    /// [`Admission::for_line`] rule.
     pub fn admit(&self) -> Admission {
-        Admission::for_current(self.active.as_ref())
+        Admission::for_line(&self.occupancy(), self.call_waiting)
     }
 
-    /// Places a call in the slot. Returns `false` — leaving the existing call
-    /// **untouched** — if the slot is occupied.
+    /// Places a call in a free slot. Returns `false` — leaving the existing
+    /// calls **untouched** — if the rule refuses it.
     pub fn accept(&mut self, call: BridgedCall) -> bool {
         if self.admit() == Admission::RejectBusy {
             return false;
         }
-        self.active = Some(call);
+        self.calls.push(call);
         true
     }
 
+    /// The first call not yet ended, if any.
     pub fn active(&self) -> Option<&BridgedCall> {
-        self.active.as_ref().filter(|c| c.stage != CallStage::Ended)
+        self.calls.iter().find(|c| c.stage != CallStage::Ended)
+    }
+
+    /// The call with `call_id`, if it is not yet ended.
+    pub fn get_mut(&mut self, call_id: &str) -> Option<&mut BridgedCall> {
+        self.calls
+            .iter_mut()
+            .find(|c| c.call_id == call_id && c.stage != CallStage::Ended)
     }
 
     pub fn active_mut(&mut self) -> Option<&mut BridgedCall> {
-        self.active.as_mut().filter(|c| c.stage != CallStage::Ended)
+        self.calls.iter_mut().find(|c| c.stage != CallStage::Ended)
     }
 
     /// Whether a call is in progress — the input to [`MaintenancePolicy`].
@@ -299,12 +353,13 @@ impl CallSlot {
         self.active().is_some()
     }
 
-    /// Removes the finished call, returning it for recording.
+    /// Removes a finished call, returning it for recording.
     pub fn take_ended(&mut self) -> Option<BridgedCall> {
-        match &self.active {
-            Some(c) if c.stage == CallStage::Ended => self.active.take(),
-            _ => None,
-        }
+        let i = self
+            .calls
+            .iter()
+            .position(|c| c.stage == CallStage::Ended)?;
+        Some(self.calls.remove(i))
     }
 }
 
@@ -676,11 +731,107 @@ mod tests {
         assert_eq!(ok.call_status(false), CallStatus::Failed);
     }
 
-    // ---- the single call slot ---------------------------------------------
+    // ---- the call slots (specs/017 FR-006, specs/166) --------------------
+
+    fn bridged(call_id: &str) -> BridgedCall {
+        let mut c = BridgedCall::new(call_id.into(), "+919000000001".into(), None);
+        c.advance_to(CallStage::Answering);
+        c.advance_to(CallStage::PbxRinging);
+        c.advance_to(CallStage::Bridged);
+        c
+    }
+
+    fn occupancy(connected: usize, setup_in_progress: bool) -> LineOccupancy {
+        LineOccupancy {
+            connected,
+            setup_in_progress,
+        }
+    }
+
+    #[test]
+    fn an_idle_line_accepts() {
+        for call_waiting in [false, true] {
+            assert_eq!(
+                Admission::for_line(&LineOccupancy::default(), call_waiting),
+                Admission::Accept
+            );
+        }
+    }
+
+    #[test]
+    fn one_answered_call_accepts_waiting_only_with_call_waiting_on() {
+        assert_eq!(
+            Admission::for_line(&occupancy(1, false), true),
+            Admission::AcceptWaiting
+        );
+        assert_eq!(
+            Admission::for_line(&occupancy(1, false), false),
+            Admission::RejectBusy
+        );
+    }
+
+    /// FR-020: waiting applies only once a call is answered. A setup in
+    /// progress fills the line on its own, and also beside a connected call.
+    #[test]
+    fn a_setup_in_progress_rejects_even_with_call_waiting_on() {
+        for connected in [0, 1] {
+            for call_waiting in [false, true] {
+                assert_eq!(
+                    Admission::for_line(&occupancy(connected, true), call_waiting),
+                    Admission::RejectBusy,
+                    "connected={connected} call_waiting={call_waiting}"
+                );
+            }
+        }
+    }
+
+    /// FR-002: a third call is refused, whatever the setting.
+    #[test]
+    fn two_calls_reject() {
+        for call_waiting in [false, true] {
+            assert_eq!(
+                Admission::for_line(&occupancy(MAX_CALLS_PER_LINE, false), call_waiting),
+                Admission::RejectBusy
+            );
+        }
+        let mut slot = CallSlot::new(true);
+        assert!(slot.accept(bridged("one")));
+        assert_eq!(slot.admit(), Admission::AcceptWaiting);
+        assert!(slot.accept(bridged("two")));
+        assert_eq!(slot.admit(), Admission::RejectBusy);
+        assert!(!slot.accept(bridged("three")));
+        assert_eq!(slot.occupancy(), occupancy(2, false));
+    }
+
+    /// SC-004: with call waiting off the line keeps its single slot, exactly
+    /// as before specs/166.
+    #[test]
+    fn call_waiting_off_keeps_the_single_slot() {
+        let mut slot = CallSlot::new(false);
+        assert_eq!(slot.admit(), Admission::Accept);
+        assert!(slot.accept(bridged("one")));
+        assert_eq!(slot.admit(), Admission::RejectBusy);
+        assert!(!slot.accept(bridged("two")));
+        slot.active_mut().unwrap().end(EndedBy::Caller);
+        assert_eq!(slot.admit(), Admission::Accept);
+    }
+
+    #[test]
+    fn ending_a_waiting_call_frees_its_slot_and_keeps_the_other() {
+        let mut slot = CallSlot::new(true);
+        slot.accept(bridged("one"));
+        slot.accept(bridged("two"));
+        slot.get_mut("two").unwrap().end(EndedBy::Pbx);
+        let ended = slot.take_ended().expect("the ended call is returned");
+        assert_eq!(ended.call_id, "two");
+        assert_eq!(slot.active().unwrap().call_id, "one");
+        assert_eq!(slot.admit(), Admission::AcceptWaiting);
+    }
 
     #[test]
     fn a_second_call_is_rejected_busy_and_the_first_is_undisturbed() {
-        let mut slot = CallSlot::new();
+        // call_waiting = false: specs/017 FR-006's single slot.
+        let mut slot = CallSlot::new(false);
         let mut first = call();
         first.advance_to(CallStage::Answering);
         first.advance_to(CallStage::PbxRinging);
@@ -701,17 +852,20 @@ mod tests {
 
     #[test]
     fn a_still_ringing_call_also_occupies_the_slot() {
-        // A human is already being asked to answer it.
-        let mut slot = CallSlot::new();
-        let mut c = call();
-        c.advance_to(CallStage::Answering);
-        slot.accept(c);
-        assert_eq!(slot.admit(), Admission::RejectBusy);
+        // A human is already being asked to answer it, so the line is full
+        // even with call waiting on (FR-020).
+        for call_waiting in [false, true] {
+            let mut slot = CallSlot::new(call_waiting);
+            let mut c = call();
+            c.advance_to(CallStage::Answering);
+            slot.accept(c);
+            assert_eq!(slot.admit(), Admission::RejectBusy);
+        }
     }
 
     #[test]
     fn the_slot_frees_once_the_call_ends() {
-        let mut slot = CallSlot::new();
+        let mut slot = CallSlot::new(false);
         slot.accept(call());
         slot.active_mut().unwrap().end(EndedBy::Caller);
 

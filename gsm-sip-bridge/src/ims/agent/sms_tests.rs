@@ -95,6 +95,8 @@ impl SmsHarness {
             obs: &self.obs,
             progress: &self.progress,
             reg_rejected_cooldown: Duration::from_secs(300),
+            call_waiting: false,
+            propagate_hold: true,
             pcscf_source: None,
         };
         operation(&mut self.session, &params, &mut self.reports, &self.sink);
