@@ -156,6 +156,36 @@ pub(crate) struct RuntimeLine {
     /// line's SMS to Discord. `None` ⇒ the forward's phone field renders
     /// `unknown`.
     pub msisdn: Option<String>,
+    /// This line's resolved `call_waiting` (specs/166): whether Agent A may
+    /// put a second call on it. Agent B serves whatever Agent A admits; it
+    /// reads this only to size PJSIP's call table ([`pjsua_calls_needed`]).
+    pub call_waiting: bool,
+}
+
+/// How many PJSUA calls Agent B may hold at once for `lines`: two legs (the
+/// phone/PBX one and the veth one) for each call a line can carry — one, or
+/// two with call waiting on (specs/166 D7). With call waiting on anywhere, two
+/// more, for a dial-out's phone leg that is still being refused while every
+/// line is full, and an inbound leg racing it. Without it the count is exactly
+/// what a line used before specs/166, so no existing install is refused.
+pub(crate) fn pjsua_calls_needed(lines: &[RuntimeLine]) -> u32 {
+    let legs: usize = lines
+        .iter()
+        .map(|l| {
+            let calls = if l.call_waiting {
+                crate::ims::lifecycle::MAX_CALLS_PER_LINE
+            } else {
+                1
+            };
+            calls * 2
+        })
+        .sum();
+    let slack = if lines.iter().any(|l| l.call_waiting) {
+        2
+    } else {
+        0
+    };
+    u32::try_from(legs + slack).unwrap_or(u32::MAX)
 }
 
 /// Reads the `discover` subcommand's line-resolution file and returns every
@@ -191,6 +221,8 @@ fn runtime_lines_from_resolution(resolution: &discovery::LineResolution) -> Vec<
             // specs/034-alert-identity: the msisdn of the `[[vowifi.line]]`
             // override that pinned this line (auto-discovered lines have none).
             msisdn: l.configured_msisdn(),
+            // Discovery already applied this line's `[[vowifi.line]]` override.
+            call_waiting: l.config.call_waiting,
         })
         .collect()
 }
@@ -292,7 +324,16 @@ pub(crate) fn run_telephony_side(
         snd_rec_latency_ms: config.audio.snd_rec_latency_ms,
         snd_play_latency_ms: config.audio.snd_play_latency_ms,
         public_addr: config.sip.public_addr,
+        required_calls: pjsua_calls_needed(&lines),
     };
+    // A build whose PJSIP cannot hold the calls these lines may carry is a
+    // configuration error, said at start rather than as a call failing inside
+    // PJSIP later; `Config` so the VoLTE path does not retry it forever
+    // (learnings: every configured maximum is checked against real capacity).
+    if let Some(available) = pjsua_safe::compiled_max_calls() {
+        pjsua_safe::check_call_capacity(ep_config.required_calls, available)
+            .map_err(|e| BridgeError::Config(format!("{agent_label}: {e}")))?;
+    }
     let endpoint = Endpoint::create(ep_config)
         .map_err(|e| BridgeError::Ims(format!("PJSIP endpoint creation failed: {e}")))?;
     endpoint
@@ -3387,6 +3428,39 @@ mod tests {
         let lines = runtime_lines_from_resolution(&resolution);
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].status_port, AGENT_A_STATUS_PORT);
+    }
+
+    fn runtime_line(index: u32, call_waiting: bool) -> RuntimeLine {
+        RuntimeLine {
+            index,
+            card_id: format!("card{index}"),
+            veth_local_addr: "10.99.0.1".to_string(),
+            veth_peer_addr: "10.99.0.2".to_string(),
+            control_port: 7050,
+            sip_leg_port: VETH_SIP_PORT,
+            status_port: AGENT_A_STATUS_PORT,
+            msisdn: None,
+            call_waiting,
+        }
+    }
+
+    /// specs/166 D7: two legs per call a line can carry. Without call waiting
+    /// the count is what lines used before, so two lines still fit a stock
+    /// PJSIP's four calls; with it a line needs four on its own.
+    #[test]
+    fn pjsua_calls_needed_counts_two_legs_per_call_a_line_can_carry() {
+        assert_eq!(pjsua_calls_needed(&[runtime_line(0, false)]), 2);
+        assert_eq!(
+            pjsua_calls_needed(&[runtime_line(0, false), runtime_line(1, false)]),
+            4
+        );
+        assert_eq!(pjsua_calls_needed(&[runtime_line(0, true)]), 4 + 2);
+        assert_eq!(
+            pjsua_calls_needed(&[runtime_line(0, true), runtime_line(1, false)]),
+            4 + 2 + 2
+        );
+        let eight: Vec<_> = (0..8).map(|i| runtime_line(i, true)).collect();
+        assert_eq!(pjsua_calls_needed(&eight), 8 * 4 + 2);
     }
 
     #[test]

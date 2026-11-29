@@ -71,11 +71,14 @@ where possible:
 - **Locally built/installed PJSIP missing this project's `config_site.h`.**
   The Docker image always builds PJSIP with `docker/pjsip-config-site.h`
   (enables `PJMEDIA_CODEC_L16_HAS_16KHZ_MONO`, the VoWiFi bridge's wideband
-  codec, and `PJ_GETHOSTIP_DISABLE_LOCAL_RESOLUTION`). The `libpjproject-dev`
-  apt package this doc's own Prerequisites section tells you to install does
-  **not** set either — so `--features pjsip-linked` tests that depend on
-  those (e.g. anything asserting an `L16/16000` codec offer) fail locally
-  even though the Docker build is fine. `pjsua-sys/build.rs` detects this
+  codec, `PJ_GETHOSTIP_DISABLE_LOCAL_RESOLUTION`, and `PJSUA_MAX_CALLS` /
+  `PJ_IOQUEUE_MAX_HANDLES`, the room call waiting needs). The
+  `libpjproject-dev` apt package this doc's own Prerequisites section tells
+  you to install does **not** set any of them — so `--features pjsip-linked`
+  tests that depend on those (e.g. anything asserting an `L16/16000` codec
+  offer) fail locally even though the Docker build is fine, and a linked
+  Agent B refuses to start a line with `call_waiting` on (stock PJSIP holds
+  only 4 calls). `pjsua-sys/build.rs` detects this
   and warns at build time, naming the missing defines. To fix it for real,
   rebuild PJSIP from source with the project's `config_site.h` in place —
   version pinned by `docker/Dockerfile`'s `PJSIP_VERSION` build arg

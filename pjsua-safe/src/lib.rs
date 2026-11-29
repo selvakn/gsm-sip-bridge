@@ -11,7 +11,8 @@ pub use account::{Account, AccountConfig, RegistrationListener};
 pub use audio_media_port::{AudioMediaPort, MediaPortHandle};
 pub use call::{Call, CallState, CallStateListener, SlotId};
 pub use endpoint::{
-    ensure_pjsip_thread, CodecInfo, Disconnect, Endpoint, EndpointConfig, TransportType,
+    check_call_capacity, compiled_max_calls, ensure_pjsip_thread, CodecInfo, Disconnect, Endpoint,
+    EndpointConfig, TransportType,
 };
 pub use error::PjsipError;
 pub use passthrough::{ClientMedia, OfferCheck, OfferedAudio, OfferedCodec};

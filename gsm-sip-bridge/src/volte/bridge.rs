@@ -207,8 +207,10 @@ fn run_inner(service: ServiceConfig, app_config: &AppConfig) -> BridgeResult<()>
     // `veth_carrier_addr`/`veth_telephony_addr` (the diagnostic single-`--modem`
     // path — research.md R7) falls back to `LOOPBACK`, exactly as before this
     // feature.
-    let telephony_lines: Vec<crate::vowifi::RuntimeLine> =
-        lines.iter().map(BridgeLine::to_runtime_line).collect();
+    let telephony_lines: Vec<crate::vowifi::RuntimeLine> = lines
+        .iter()
+        .map(|l| l.to_runtime_line(app_config.volte.call_waiting))
+        .collect();
 
     // Whether the telephone-side half has the PBX registration the outbound
     // bridge leg needs. All halves are threads here, so they share it directly:
@@ -422,7 +424,9 @@ impl BridgeLine {
     /// there's no `..Default::default()` to quietly drop one (this is exactly
     /// how `status_port` went missing before it existed on `RuntimeLine`: the
     /// literal just didn't set it, and nothing caught that at compile time).
-    fn to_runtime_line(&self) -> crate::vowifi::RuntimeLine {
+    /// `volte_call_waiting` is `[volte].call_waiting`, which a line without its
+    /// own override follows.
+    fn to_runtime_line(&self, volte_call_waiting: bool) -> crate::vowifi::RuntimeLine {
         crate::vowifi::RuntimeLine {
             index: self.settings_index(),
             card_id: self.card_id.clone(),
@@ -434,6 +438,7 @@ impl BridgeLine {
             // specs/034-alert-identity: the VoLTE line's configured MSISDN,
             // shown when forwarding this line's SMS to Discord.
             msisdn: self.msisdn.clone().filter(|m| !m.is_empty()),
+            call_waiting: self.call_waiting.unwrap_or(volte_call_waiting),
         }
     }
 }
@@ -738,7 +743,7 @@ mod tests {
             veth_carrier_addr: String::new(),
             veth_telephony_addr: String::new(),
         };
-        let runtime = line.to_runtime_line();
+        let runtime = line.to_runtime_line(false);
         assert_eq!(runtime.status_port, line.status_port);
         assert_ne!(
             runtime.status_port,
