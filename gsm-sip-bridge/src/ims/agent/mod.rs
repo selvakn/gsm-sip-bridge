@@ -43,7 +43,11 @@ mod registration_refresh;
 mod registration_tests;
 mod reinvite;
 mod session_refresh;
+#[cfg(test)]
+mod test_rig;
 mod veth;
+#[cfg(test)]
+mod waiting_tests;
 pub(crate) mod watchdog;
 
 use crate::config::VowifiConfig;
@@ -2113,6 +2117,7 @@ impl DispatchParams<'_> {
 
     fn invite_ctx(&self) -> inbound::InviteContext<'_> {
         inbound::InviteContext {
+            waiting: false,
             control_addr: self.control_addr,
             veth_local_ip: self.veth_local_ip,
             wideband: self.wideband,
@@ -2249,7 +2254,7 @@ struct LoopState {
     after_blocking_handler: bool,
     /// An incoming call is ringing and the loop is parked in its wait. The
     /// line is occupied from then on, so failures met meanwhile are deferred
-    /// like those of a connected call. Set by [`registration_refresh::RingRefresh`].
+    /// like those of a connected call. Set by [`registration_refresh::RingLoop`].
     ringing: bool,
     /// Call-ID of the last INVITE whose caller identity was unreadable and
     /// already logged, so a retransmission of it (our final response lost)
@@ -3002,7 +3007,7 @@ impl LoopState {
     fn dispatch_request(
         &mut self,
         session: &mut crate::ims::RegisteredSession,
-        inbound: &mut Inbound,
+        inbound: &Inbound,
         p: &DispatchParams,
         req: &SipRequest,
         sink: &SipSink,
@@ -3679,11 +3684,40 @@ impl LoopState {
         // FR-011): it is a setup in progress, so an inbound INVITE during an
         // attempt is refused `486` at once, through this same rule, rather
         // than waiting out the attempt.
-        let admission = Admission::for_line(&self.occupancy(), p.call_waiting);
+        let occupancy = self.occupancy();
+        let admission = Admission::for_line(&occupancy, p.call_waiting);
         if admission == Admission::RejectBusy {
-            tracing::info!("declining inbound call: another VoWiFi call is already active");
+            let call_id = req.header("Call-ID").unwrap_or_default();
+            if occupancy.connected >= crate::ims::lifecycle::MAX_CALLS_PER_LINE {
+                tracing::info!(
+                    call_id,
+                    calls = occupancy.connected,
+                    "declining inbound call: the line already has two calls"
+                );
+            } else if occupancy.setup_in_progress {
+                tracing::info!(
+                    call_id,
+                    "declining inbound call: another call is still being set up on this line"
+                );
+            } else {
+                tracing::info!(
+                    call_id,
+                    call_waiting = p.call_waiting,
+                    "declining inbound call: another VoWiFi call is already active"
+                );
+            }
             self.decline_busy(p.obs, req, sink);
             return;
+        }
+        let waiting_behind = (admission == Admission::AcceptWaiting)
+            .then(|| self.calls.call_ids().next().map(str::to_string))
+            .flatten();
+        if let Some(behind) = &waiting_behind {
+            tracing::info!(
+                call_id = req.header("Call-ID").unwrap_or_default(),
+                waiting_behind = %behind,
+                "offering a waiting call"
+            );
         }
         // If the telephone-side half has no PBX registration, the outbound leg
         // cannot be placed — decline immediately with `480` rather than
@@ -3724,16 +3758,12 @@ impl LoopState {
         // only once the call connects (specs/093).
         p.obs.set_inbound_setup(true);
         let handled = {
-            let mut ring = registration_refresh::RingRefresh::new(self, p.refresh_ctx(), inbound);
-            inbound::handle_invite(
-                session,
-                req,
-                sink,
-                inbound,
-                &p.invite_ctx(),
-                &to_tag,
-                Some(&mut ring),
-            )
+            let ctx = inbound::InviteContext {
+                waiting: waiting_behind.is_some(),
+                ..p.invite_ctx()
+            };
+            let mut ring = registration_refresh::RingLoop::with_params(self, p, inbound);
+            inbound::handle_invite(session, req, sink, inbound, &ctx, &to_tag, Some(&mut ring))
         };
         match handled {
             Ok(call) => {

@@ -1720,35 +1720,57 @@ fn run_line_listener(
         "vowifi-sip-agent listening for Agent A"
     );
 
-    for stream in listener.incoming() {
-        let stream = match stream {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(card_id = %card_id, error = %e, "control channel accept failed");
-                continue;
+    // Each connection on its own thread (specs/166 D6): an `IncomingCall`
+    // holds its connection until the call ends, so served one after another a
+    // second call — a waiting call, or a status query or SMS during a call —
+    // would sit in the backlog until the first hung up. Agent A's admission
+    // is the one limit on how many calls a line carries; this serves what it
+    // is offered. Scoped, so every borrow stays as it was; the scope never
+    // ends in normal operation, like the accept loop before it.
+    let reporter = &reporter;
+    std::thread::scope(|scope| {
+        for stream in listener.incoming() {
+            let stream = match stream {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!(card_id = %card_id, error = %e, "control channel accept failed");
+                    continue;
+                }
+            };
+            let store_tx = store_tx.clone();
+            let spawned = std::thread::Builder::new()
+                .name(format!("vowifi-conn-{card_id}"))
+                .spawn_scoped(scope, move || {
+                    pjsua_safe::ensure_pjsip_thread();
+                    if let Err(e) = handle_connection(
+                        stream,
+                        card_id,
+                        leg_addr,
+                        leg_port,
+                        transport,
+                        endpoint,
+                        account,
+                        bindings,
+                        call_placement_lock,
+                        config,
+                        recent_calls,
+                        discord_client,
+                        sms_runtime,
+                        store_tx,
+                        reporter,
+                        line_msisdn,
+                    ) {
+                        tracing::warn!(card_id = %card_id, error = %e, "error handling Agent A control connection");
+                    }
+                });
+            if let Err(e) = spawned {
+                // The stream moved into the closure that failed to start and
+                // was dropped with it, which closes the connection: Agent A
+                // sees it fail, as on any other Agent B error.
+                tracing::error!(card_id = %card_id, error = %e, "could not start a thread for an Agent A control connection");
             }
-        };
-        if let Err(e) = handle_connection(
-            stream,
-            card_id,
-            leg_addr,
-            leg_port,
-            transport,
-            endpoint,
-            account,
-            bindings,
-            call_placement_lock,
-            config,
-            recent_calls,
-            discord_client,
-            sms_runtime,
-            store_tx.clone(),
-            &reporter,
-            line_msisdn,
-        ) {
-            tracing::warn!(card_id = %card_id, error = %e, "error handling Agent A control connection");
         }
-    }
+    });
 }
 
 /// Builds the Discord client used to forward relayed VoWiFi `MESSAGE`s,

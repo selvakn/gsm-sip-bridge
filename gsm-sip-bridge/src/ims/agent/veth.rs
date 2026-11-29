@@ -516,6 +516,82 @@ mod tests {
         UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()
     }
 
+    /// specs/166 FR-007: two calls on one line each run their own relay, and
+    /// a packet — audio or a DTMF event — reaches only its own call's other
+    /// leg, never the other call's.
+    #[test]
+    fn two_calls_relays_keep_each_calls_media_and_digits_to_itself() {
+        struct Call {
+            carrier_peer: UdpSocket,
+            veth_peer: UdpSocket,
+            stop: Arc<AtomicBool>,
+            handle: std::thread::JoinHandle<()>,
+        }
+        let start = |dtmf: Option<u8>| {
+            let pair = || {
+                let side = loopback_socket();
+                let peer = loopback_socket();
+                side.connect(peer.local_addr().unwrap()).unwrap();
+                peer.connect(side.local_addr().unwrap()).unwrap();
+                peer.set_read_timeout(Some(Duration::from_millis(400)))
+                    .unwrap();
+                (side, peer)
+            };
+            let (carrier, carrier_peer) = pair();
+            let (veth, veth_peer) = pair();
+            let stop = Arc::new(AtomicBool::new(false));
+            let meter = crate::ims::media_stats::MediaMeter::new();
+            let (crx, prx) = (meter.carrier_rx_counter(), meter.pbx_rx_counter());
+            let leg = pcmu_leg(dtmf.map(|pt| (pt, 8000)));
+            let s = stop.clone();
+            let handle = std::thread::spawn(move || {
+                relay_rtp(
+                    carrier,
+                    veth,
+                    s,
+                    crx,
+                    prx,
+                    leg,
+                    dtmf.map(|pt| (pt, 8000)),
+                    None,
+                )
+            });
+            Call {
+                carrier_peer,
+                veth_peer,
+                stop,
+                handle,
+            }
+        };
+        let one = start(Some(101));
+        let two = start(Some(101));
+        let rtp = |pt: u8, tag: u8| {
+            crate::ims::rtp::build_packet(1, 160, 0x1111_0000 + u32::from(tag), pt, &[tag; 4])
+        };
+        let mut buf = [0u8; 256];
+
+        for (from, to, other_to, tag) in [
+            (&one.carrier_peer, &one.veth_peer, &two.veth_peer, 1u8),
+            (&two.carrier_peer, &two.veth_peer, &one.veth_peer, 2),
+            (&one.veth_peer, &one.carrier_peer, &two.carrier_peer, 3),
+            (&two.veth_peer, &two.carrier_peer, &one.carrier_peer, 4),
+        ] {
+            for pt in [0u8, 101] {
+                from.send(&rtp(pt, tag)).unwrap();
+                let n = to.recv(&mut buf).expect("reaches its own call's other leg");
+                assert_eq!(&buf[n - 4..n], &[tag; 4], "payload type {pt}");
+                assert!(
+                    other_to.recv(&mut buf).is_err(),
+                    "never the other call's (payload type {pt})"
+                );
+            }
+        }
+        for call in [one, two] {
+            call.stop.store(true, Ordering::Relaxed);
+            call.handle.join().unwrap();
+        }
+    }
+
     #[test]
     fn relay_rtp_forwards_packets_in_both_directions_until_stopped() {
         // Simulate the two "legs": ims_side <-> veth_side, each with its own

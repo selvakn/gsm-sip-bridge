@@ -1909,7 +1909,7 @@ fn a_call_declined_busy_from_the_ring_wait_is_the_loops_decline() {
             obs: &rig.obs,
             reg_cfg: &rig.cfg,
         };
-        let mut ring = registration_refresh::RingRefresh::new(&mut rig.st, ctx, &rig.link.inbound);
+        let mut ring = registration_refresh::RingLoop::new(&mut rig.st, ctx, &rig.link.inbound);
         ring.decline_busy(&invite, &sink);
     }
 

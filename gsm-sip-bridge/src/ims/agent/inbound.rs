@@ -23,10 +23,10 @@ use crate::ims::session::{
     caller_identity_is_private, extract_caller, extract_caller_name, respond, Inbound,
 };
 use crate::ims::sip_client::{
-    build_100_trying, build_180_ringing, build_415_unsupported_media, build_420_bad_extension,
-    build_486_busy_here, build_488_incompatible_transport, build_488_not_acceptable,
-    build_580_precondition_failure, build_uas_response, build_uas_response_with_headers,
-    format_sip_addr, random_hex, SipMessage, SipRequest, SipSink,
+    build_100_trying, build_180_ringing, build_180_ringing_with, build_415_unsupported_media,
+    build_420_bad_extension, build_486_busy_here, build_488_incompatible_transport,
+    build_488_not_acceptable, build_580_precondition_failure, build_uas_response,
+    build_uas_response_with_headers, format_sip_addr, random_hex, SipMessage, SipRequest, SipSink,
 };
 use crate::vowifi::control::{reason, write_msg, ControlMessage};
 use jiff::Timestamp;
@@ -96,6 +96,10 @@ pub(super) fn session_uas_contact(session: &crate::ims::RegisteredSession) -> St
 
 /// Everything `handle_invite` needs that is fixed for the life of the agent.
 pub(super) struct InviteContext<'a> {
+    /// The call was admitted as a waiting call (`Admission::AcceptWaiting`,
+    /// specs/166): another call is up on the line, and the carrier is told
+    /// so while this one alerts (FR-004).
+    pub(super) waiting: bool,
     pub(super) control_addr: SocketAddr,
     pub(super) veth_local_ip: IpAddr,
     pub(super) wideband: bool,
@@ -472,7 +476,7 @@ pub(super) fn handle_invite(
     // Ring the caller. The network turns this into audible ringback and keeps
     // playing it until we answer — which we now deliberately don't do until a
     // human picks up the PBX extension (see `await_pbx_answer`).
-    sink.send(&build_180_ringing(req, to_tag, &contact))?;
+    sink.send(&ringing_180(req, to_tag, &contact, ctx.waiting))?;
 
     let mut control = TcpStream::connect_timeout(&ctx.control_addr, CONTROL_TIMEOUT)
         .map_err(|e| BridgeError::Ims(format!("failed to reach Agent B control channel: {e}")))?;
@@ -569,6 +573,7 @@ pub(super) fn handle_invite(
                 req,
                 to_tag,
                 &contact,
+                ctx.waiting,
                 sink,
                 Some(&mut forward_offer),
                 &mut held,
@@ -912,7 +917,7 @@ fn handle_offerless_invite(
     let veth_rx = spawn_veth_uas_listener(ctx.veth_local_ip, ctx.veth_sip_port, veth_wideband)?;
 
     let contact = session_uas_contact(session);
-    sink.send(&build_180_ringing(req, to_tag, &contact))?;
+    sink.send(&ringing_180(req, to_tag, &contact, ctx.waiting))?;
 
     let mut control = TcpStream::connect_timeout(&ctx.control_addr, CONTROL_TIMEOUT)
         .map_err(|e| BridgeError::Ims(format!("failed to reach Agent B control channel: {e}")))?;
@@ -984,6 +989,7 @@ fn handle_offerless_invite(
         req,
         to_tag,
         &contact,
+        ctx.waiting,
         sink,
         None,
         &mut held,
@@ -1333,6 +1339,26 @@ impl ForwardOffer<'_> {
     }
 }
 
+/// The value 3GPP TS 24.615 §4.5.2 has a UE put in `Alert-Info` while it
+/// alerts the user to a waiting call (specs/166 D5).
+pub(super) const CALL_WAITING_ALERT_INFO: &str = "<urn:alert:service:call-waiting>";
+
+/// The `180 Ringing` for `req`: a lone call's is exactly what it always was
+/// (#85 — its header set must not drift); a waiting call's adds `Alert-Info`
+/// through a sibling builder, never by editing the shared one.
+pub(super) fn ringing_180(req: &SipRequest, to_tag: &str, contact: &str, waiting: bool) -> String {
+    if waiting {
+        build_180_ringing_with(
+            req,
+            to_tag,
+            contact,
+            &[("Alert-Info", CALL_WAITING_ALERT_INFO)],
+        )
+    } else {
+        build_180_ringing(req, to_tag, contact)
+    }
+}
+
 /// Why we stopped ringing. The carrier has already been sent its final
 /// response in every case; the distinction is whether **Agent B** still needs
 /// telling — if it does and we don't, the PBX extension keeps ringing at
@@ -1350,8 +1376,11 @@ enum RingOutcome {
     Abandoned { reason: &'static str },
 }
 
-/// Work the ring wait does for the dispatch loop while that loop is parked,
-/// so a registration refresh keeps its replies and timers while a call rings.
+/// The dispatch loop's own work, done from inside a wait that parks it (an
+/// inbound call ringing, or awaiting its ACK): a registration refresh keeps
+/// its replies and timers, and — with call waiting (specs/166 D2) — a call
+/// already up on the line keeps being served by the loop's own entry points
+/// while the next one rings.
 pub(super) trait RingService {
     /// Takes a SIP response if it belongs to the service. `true` consumes it.
     fn answer(
@@ -1364,39 +1393,55 @@ pub(super) trait RingService {
     /// Refuses `invite`, a second call offered to this occupied line, `486
     /// Busy Here` on `sink`, the way the dispatch loop refuses one itself.
     fn decline_busy(&mut self, invite: &SipRequest, sink: &SipSink);
+    /// Serves `req`, a request that is not the waiting call's own, as the
+    /// loop would: the other call's `BYE`, re-INVITE, `UPDATE`, `ACK`, and
+    /// every request not scoped to a call. A new call is refused busy, since
+    /// a line never rings twice at once (FR-020). The default only declines
+    /// an INVITE, for a service with no loop behind it.
+    fn serve(
+        &mut self,
+        _session: &mut crate::ims::RegisteredSession,
+        req: &SipRequest,
+        sink: &SipSink,
+    ) {
+        if req.method == "INVITE" {
+            self.decline_busy(req, sink);
+        } else {
+            tracing::debug!(method = %req.method, "ignoring inbound request received while ringing");
+        }
+    }
 }
 
-/// Refuses an INVITE for a new call that reaches a wait parking the dispatch
-/// loop while this line's call (`call_id`) is still being set up — ringing
-/// the PBX, or answered and awaiting its ACK. The line is occupied, so it is
-/// declined `486 Busy Here` at once, exactly as the loop declines one during
-/// a connected call. Ignoring it instead would leave it unanswered for good:
-/// over a reliable transport the network never retransmits it, so the caller
-/// hears ringback until the network's own transaction timer expires, and it
-/// never comes back to the loop's busy check. `false` for anything else,
-/// including every request of `call_id`'s own dialog, which is the wait's to
-/// handle.
-fn decline_second_call(
+/// Hands a request that reaches a wait parking the dispatch loop, while
+/// this line's call (`call_id`) is being set up, to the loop's own entry
+/// point when it is not that call's own (specs/166 D2): another call's
+/// in-dialog request is served exactly as the loop serves it, and a new
+/// call's INVITE is refused `486 Busy Here` at once — the line never rings
+/// twice — rather than left unanswered until the network's own timer
+/// expires. `false` for every request of `call_id`'s own dialog, which is
+/// the wait's to handle.
+fn serve_other_request(
     req: &SipRequest,
     req_sink: &SipSink,
     call_id: &str,
-    service: Option<&mut (dyn RingService + '_)>,
+    work: Option<(
+        &mut crate::ims::RegisteredSession,
+        &mut (dyn RingService + '_),
+    )>,
 ) -> bool {
-    if req.method != "INVITE" || req.header("Call-ID") == Some(call_id) {
+    if req.header("Call-ID") == Some(call_id) {
         return false;
     }
-    tracing::info!(
-        call_id = ?req.header("Call-ID"),
-        setting_up = %call_id,
-        "declining inbound call: another VoWiFi call is still being set up on this line"
-    );
-    match service {
-        Some(service) => service.decline_busy(req, req_sink),
-        None => respond(
+    match work {
+        Some((session, service)) => service.serve(session, req, req_sink),
+        None if req.method == "INVITE" => respond(
             req_sink,
             "486 Busy Here (line busy)",
             &build_486_busy_here(req, &random_hex(4)),
         ),
+        None => {
+            tracing::debug!(method = %req.method, "ignoring inbound request received while ringing");
+        }
     }
     true
 }
@@ -1511,13 +1556,19 @@ fn await_offerless_ack(
     to_tag: &str,
     sip_rx: &mpsc::Receiver<(SipMessage, SipSink)>,
     held: &mut HeldMessages<'_>,
-    session: &crate::ims::RegisteredSession,
+    session: &mut crate::ims::RegisteredSession,
     mut service: Option<&mut (dyn RingService + '_)>,
     timeout: Duration,
 ) -> AckWait {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         while let Ok((msg, req_sink)) = sip_rx.try_recv() {
+            if let (SipMessage::Response(response), Some(service)) = (&msg, service.as_deref_mut())
+            {
+                if service.answer(session, response) {
+                    continue;
+                }
+            }
             let Some((candidate, req_sink)) = held.take_response(msg, req_sink, Some(session))
             else {
                 continue;
@@ -1543,10 +1594,15 @@ fn await_offerless_ack(
                 );
                 return AckWait::CallerBye;
             }
-            if decline_second_call(&candidate, &req_sink, call_id, service.as_deref_mut()) {
+            let work = service.as_deref_mut().map(|s| (&mut *session, s));
+            if serve_other_request(&candidate, &req_sink, call_id, work) {
                 continue;
             }
             tracing::debug!(method = %candidate.method, "ignoring inbound request while awaiting the offerless call's ACK");
+        }
+        // The loop's timers and the other call's per-pass work (specs/166).
+        if let Some(service) = service.as_deref_mut() {
+            service.tick(session);
         }
         std::thread::sleep(RING_POLL_INTERVAL);
     }
@@ -1571,6 +1627,8 @@ fn await_pbx_answer(
     invite: &SipRequest,
     to_tag: &str,
     contact: &str,
+    // A waiting call (specs/166): its resent `180` keeps the `Alert-Info`.
+    waiting: bool,
     sink: &SipSink,
     mut forward: Option<&mut ForwardOffer<'_>>,
     held: &mut HeldMessages<'_>,
@@ -1632,15 +1690,15 @@ fn await_pbx_answer(
                 respond(
                     &req_sink,
                     "180 Ringing (retransmit)",
-                    &build_180_ringing(&req, to_tag, contact),
+                    &ringing_180(&req, to_tag, contact, waiting),
                 );
                 continue;
             }
-            let service = work.as_mut().map(|w| &mut *w.service);
-            if decline_second_call(&req, &req_sink, call_id, service) {
+            let other = work.as_mut().map(|w| (&mut *w.session, &mut *w.service));
+            if serve_other_request(&req, &req_sink, call_id, other) {
                 continue;
             }
-            tracing::debug!(method = %req.method, "ignoring inbound request received while ringing");
+            tracing::debug!(method = %req.method, "ignoring a request of the ringing call's own dialog");
         }
 
         // Replies were read above; only now are the service's timers judged,
@@ -1779,6 +1837,7 @@ mod tests {
                 &req,
                 "tag180",
                 "<sip:me@10.0.0.9>",
+                false,
                 &sink,
                 None,
                 &mut held,
@@ -1872,6 +1931,7 @@ mod tests {
             &req,
             "tag",
             "<sip:me@10.0.0.9>",
+            false,
             &sink,
             None,
             &mut held,
@@ -1936,6 +1996,7 @@ mod tests {
             &req,
             "tag",
             "<sip:me@10.0.0.9>",
+            false,
             &sink,
             None,
             &mut held,
@@ -1989,30 +2050,43 @@ mod tests {
         }
     }
 
-    /// Only an INVITE for some other call is a second call; every request of
-    /// the call being set up, and every other method, stays the wait's.
+    /// Every request of the call being set up stays the wait's; anything
+    /// else goes to the dispatch loop's service (specs/166 D2), where a new
+    /// call's INVITE is declined busy.
     #[test]
-    fn only_an_invite_for_another_call_is_declined_as_a_second_call() {
+    fn only_the_ringing_calls_own_requests_stay_with_the_wait() {
         let carrier = UdpSocket::bind("127.0.0.1:0").unwrap();
         let sink =
             crate::ims::sip_client::SipTransport::connect(carrier.local_addr().unwrap(), false)
                 .unwrap()
                 .sink()
                 .unwrap();
+        let mut session =
+            crate::ims::test_session_with_sa(None, carrier.local_addr().unwrap(), None);
         let mut busy = BusyLoop::default();
         let own = invite_with_headers("From: <sip:+919000000000@ims.example>;tag=abc\r\n");
         let mut options = second_invite("other");
         options.method = "OPTIONS".into();
 
-        assert!(!decline_second_call(&own, &sink, "c1", Some(&mut busy)));
-        assert!(!decline_second_call(&options, &sink, "c1", Some(&mut busy)));
+        assert!(!serve_other_request(
+            &own,
+            &sink,
+            "c1",
+            Some((&mut session, &mut busy))
+        ));
         assert!(busy.declined.is_empty());
 
-        assert!(decline_second_call(
+        assert!(
+            serve_other_request(&options, &sink, "c1", Some((&mut session, &mut busy))),
+            "another dialog's request is the loop's to serve"
+        );
+        assert!(busy.declined.is_empty(), "an OPTIONS is not a call");
+
+        assert!(serve_other_request(
             &second_invite("c2"),
             &sink,
             "c1",
-            Some(&mut busy)
+            Some((&mut session, &mut busy))
         ));
         assert_eq!(busy.declined, ["c2"], "the loop declines it");
     }
@@ -2056,6 +2130,7 @@ mod tests {
             &req,
             "tag",
             "<sip:me@10.0.0.9>",
+            false,
             &sink,
             None,
             &mut held,
@@ -2093,6 +2168,7 @@ mod tests {
             &req,
             "tag",
             "<sip:me@10.0.0.9>",
+            false,
             &sink,
             None,
             &mut held,
@@ -2148,7 +2224,8 @@ mod tests {
             .send((SipMessage::Request(ack_for_first_call("tag")), sink.clone()))
             .unwrap();
         let invite = invite_with_headers("From: <sip:+919000000000@ims.example>;tag=abc\r\n");
-        let session = crate::ims::test_session_with_sa(None, carrier.local_addr().unwrap(), None);
+        let mut session =
+            crate::ims::test_session_with_sa(None, carrier.local_addr().unwrap(), None);
         let mut busy = BusyLoop::default();
 
         let mut held = HeldMessages::new(&sip_tx, false);
@@ -2158,7 +2235,7 @@ mod tests {
             "tag",
             &sip_rx,
             &mut held,
-            &session,
+            &mut session,
             Some(&mut busy),
             Duration::from_secs(2),
         );
@@ -2184,7 +2261,7 @@ mod tests {
             let transport =
                 crate::ims::sip_client::SipTransport::connect(client.local_addr().unwrap(), false)
                     .unwrap();
-            let session = crate::ims::test_session_with_sa(
+            let mut session = crate::ims::test_session_with_sa(
                 Some(transport),
                 client.local_addr().unwrap(),
                 None,
@@ -2202,7 +2279,7 @@ mod tests {
                 "tag",
                 &sip_rx,
                 &mut held,
-                &session,
+                &mut session,
                 None,
                 Duration::from_millis(100),
             );
@@ -2840,6 +2917,7 @@ mod tests {
             &req,
             "tag",
             "<sip:me@10.0.0.9>",
+            false,
             &sink,
             Some(&mut offer),
             &mut held,

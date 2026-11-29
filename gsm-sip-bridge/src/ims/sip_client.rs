@@ -550,6 +550,25 @@ pub fn build_180_ringing(request: &SipRequest, to_tag: &str, contact: &str) -> S
     build_uas_response(180, "Ringing", request, Some(to_tag), Some(contact), None)
 }
 
+/// [`build_180_ringing`] plus `extra_headers`: the waiting call's alerting
+/// (specs/166, `Alert-Info`). A sibling, so the plain `180` never changes.
+pub fn build_180_ringing_with(
+    request: &SipRequest,
+    to_tag: &str,
+    contact: &str,
+    extra_headers: &[(&str, &str)],
+) -> String {
+    build_uas_response_with_headers(
+        180,
+        "Ringing",
+        request,
+        Some(to_tag),
+        Some(contact),
+        None,
+        extra_headers,
+    )
+}
+
 /// `200 OK` answering an `INVITE`, carrying the SDP answer body.
 pub fn build_200_ok_invite(
     request: &SipRequest,
