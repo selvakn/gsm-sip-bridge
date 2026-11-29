@@ -1,14 +1,17 @@
 //! The shared Discord webhook client for every alert category
 //! (specs/022-discord-critical-alerts). `forward_sms` is the original
-//! SMS-forwarding method (specs/006-sms-discord-forward), kept byte-for-byte
-//! behaviorally unchanged (FR-001) — its embed shape is specific to SMS and
-//! is not reused by `send_alert`. What *is* shared is the retry/backoff/
+//! SMS-forwarding method (specs/006-sms-discord-forward); its embed shape is
+//! specific to SMS and is not reused by `send_alert`. It is unchanged since
+//! (FR-001) but for a leading `Category` field (`sms_received`), which every
+//! notification now carries so one program can sort them: `sms_received`,
+//! `sms_send` and `sms_delivery` for SMS, the alert category for the others. What *is* shared is the retry/backoff/
 //! timeout POST loop (`post_with_retry`), which both methods call with
 //! their own embed payload.
 
 use crate::alerts::{AlertCategory, CriticalEvent, CriticalEventKind};
 use crate::config::secret::Secret;
 use crate::error::{BridgeError, BridgeResult};
+use crate::store::sms_delivery::{DeliveryNotice, DeliveryStatus};
 use crate::store::sms_outbox::{OutboxReport, SendStatus};
 use std::time::Duration;
 
@@ -125,6 +128,7 @@ impl DiscordClient {
         let description = truncate_description(body);
 
         let mut fields = vec![
+            category_field("sms_received"),
             serde_json::json!({ "name": "Module", "value": module_id, "inline": true }),
             serde_json::json!({ "name": "Sender", "value": sender, "inline": true }),
             serde_json::json!({ "name": "Phone", "value": phone_field(phone_number), "inline": true }),
@@ -170,6 +174,9 @@ impl DiscordClient {
     ) -> Result<u16, PostError> {
         let sent = report.status == SendStatus::Sent;
         let mut fields = vec![
+            sms_id_field(report.id),
+            category_field("sms_send"),
+            status_field(report.status.as_str()),
             serde_json::json!({ "name": "Module", "value": report.module_id, "inline": true }),
             serde_json::json!({ "name": "To", "value": report.destination, "inline": true }),
             serde_json::json!({ "name": "Phone", "value": phone_field(phone_number), "inline": true }),
@@ -209,6 +216,76 @@ impl DiscordClient {
         });
         if !report.completed_at.is_empty() {
             embed["timestamp"] = serde_json::json!(report.completed_at);
+        }
+        let payload = serde_json::json!({ "embeds": [embed] });
+
+        self.post_with_retry(self.webhook_url.expose_secret(), payload)
+            .await
+    }
+
+    /// The settled delivery outcome of an SMS this bridge sent, from the
+    /// service centre's delivery reports (`store::sms_delivery`): green when
+    /// every part was delivered, orange when only some were, red when none,
+    /// grey when no report came in time. Shaped like
+    /// [`DiscordClient::forward_sms_report`]'s embed and posted to the same
+    /// `[sms]` webhook; `late` marks a retried post.
+    pub async fn forward_sms_delivery(
+        &self,
+        notice: &DeliveryNotice,
+        phone_number: Option<&str>,
+        late: bool,
+    ) -> Result<u16, PostError> {
+        let (outcome, color) = match notice.status {
+            DeliveryStatus::Delivered => ("delivered".to_string(), 3066993),
+            DeliveryStatus::PartiallyDelivered => (
+                format!(
+                    "partially delivered ({}/{})",
+                    notice.parts_delivered, notice.parts_total
+                ),
+                15105570,
+            ),
+            DeliveryStatus::Undelivered => ("undelivered".to_string(), 15158332),
+            DeliveryStatus::Unknown | DeliveryStatus::Pending | DeliveryStatus::InDelivery => {
+                ("delivery unknown".to_string(), 9807270)
+            }
+        };
+        let mut fields = vec![
+            sms_id_field(notice.id),
+            category_field("sms_delivery"),
+            status_field(notice.status.as_str()),
+            serde_json::json!({ "name": "Module", "value": notice.module_id, "inline": true }),
+            serde_json::json!({ "name": "To", "value": notice.destination, "inline": true }),
+            serde_json::json!({ "name": "Phone", "value": phone_field(phone_number), "inline": true }),
+            // Plain numbers on every message, as the send notification's.
+            serde_json::json!({ "name": "Parts delivered", "value": notice.parts_delivered.to_string(), "inline": true }),
+            serde_json::json!({ "name": "Parts total", "value": notice.parts_total.to_string(), "inline": true }),
+        ];
+        fields.push(serde_json::json!({
+            "name": "Sent",
+            "value": notice.created_at,
+            "inline": false
+        }));
+        if late {
+            fields.push(serde_json::json!({
+                "name": "Originally settled",
+                "value": notice.settled_at,
+                "inline": false
+            }));
+        }
+        let title = format!(
+            "{}SMS to {} {outcome}",
+            if late { "[Late] " } else { "" },
+            notice.destination,
+        );
+        let mut embed = serde_json::json!({
+            "title": title,
+            "description": truncate_description(&notice.body),
+            "color": color,
+            "fields": fields,
+            "footer": self.footer()
+        });
+        if !notice.settled_at.is_empty() {
+            embed["timestamp"] = serde_json::json!(notice.settled_at);
         }
         let payload = serde_json::json!({ "embeds": [embed] });
 
@@ -367,6 +444,28 @@ fn truncate_description(text: &str) -> String {
 /// The value for an embed's `Phone` field (specs/034-alert-identity, FR-005):
 /// the resolved number when present and non-empty, else the literal
 /// `unknown` — never a fabricated or empty-looking value.
+/// The `sms_outbox` id of a sent SMS, the `id` the web UI's answer to the
+/// send gives: what ties its send and delivery notifications to the message
+/// the sender queued.
+fn sms_id_field(id: i64) -> serde_json::Value {
+    serde_json::json!({ "name": "SMS ID", "value": id.to_string(), "inline": true })
+}
+
+/// What an SMS notification is, for a program reading the webhook, under the
+/// same field name as an alert's category: `sms_received` (a received text),
+/// `sms_send` (a sent SMS's send outcome) or `sms_delivery` (its settled
+/// delivery).
+fn category_field(category: &str) -> serde_json::Value {
+    serde_json::json!({ "name": "Category", "value": category, "inline": true })
+}
+
+/// The outcome the title words for people, as a stable value for a program:
+/// `sent` or `failed` for `sms_send`; `delivered`, `partially_delivered`,
+/// `undelivered` or `unknown` for `sms_delivery`.
+fn status_field(status: &str) -> serde_json::Value {
+    serde_json::json!({ "name": "Status", "value": status, "inline": true })
+}
+
 fn phone_field(phone_number: Option<&str>) -> String {
     match phone_number.map(str::trim) {
         Some(n) if !n.is_empty() => n.to_string(),

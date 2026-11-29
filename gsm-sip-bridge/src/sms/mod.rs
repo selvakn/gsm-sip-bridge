@@ -1,3 +1,4 @@
+pub mod delivery;
 pub mod discord;
 pub mod reader;
 pub mod retry;
@@ -7,6 +8,7 @@ use crate::control::protocol::{AgentState, ObservedEvent, SmsOutcome};
 use crate::metrics;
 use crate::observability::reporter::Reporter;
 use crate::store::sms::{SmsDirection, SmsForwardingByTimeUpdate, SmsRecord};
+use crate::store::sms_delivery::DeliveryNotice;
 use crate::store::sms_outbox::{FirstAttempt, OutboxReport};
 use crate::store::{StoreCommand, Transport};
 use crossbeam_channel::Sender;
@@ -119,9 +121,7 @@ pub fn record_and_forward(
     let Some(forwarder) = forwarder else {
         return;
     };
-    if let Some(phone) = phone_number.as_deref().filter(|p| !p.trim().is_empty()) {
-        forwarder.remember_phone(&module_id, phone);
-    }
+    let phone_number = forwarder.resolve_phone(&module_id, phone_number);
 
     handle.spawn(async move {
         let result = forwarder
@@ -215,9 +215,7 @@ pub fn forward_outbox_report(
         }));
         return;
     };
-    if let Some(phone) = phone_number.as_deref().filter(|p| !p.trim().is_empty()) {
-        forwarder.remember_phone(&report.module_id, phone);
-    }
+    let phone_number = forwarder.resolve_phone(&report.module_id, phone_number);
     handle.spawn(async move {
         let result = forwarder
             .client
@@ -268,6 +266,57 @@ pub fn forward_outbox_report(
             Some(retry::JustAttempted::Outbox(report.id)),
         )
         .await;
+    });
+}
+
+/// Posts the settled delivery outcome of an SMS this bridge sent
+/// (`store::sms_delivery`, relayed by the line's IMS agent as
+/// `ControlMessage::SmsDeliveryReport` with its notification already claimed)
+/// and records the attempt, which releases the claim. Without a client, or if
+/// the post fails, the supervisor posts it later: once the claim runs out, or
+/// as a late retry (`sms::delivery`).
+pub fn forward_delivery_notice(
+    handle: &Handle,
+    store_tx: Sender<StoreCommand>,
+    forwarder: Option<SmsForwarder>,
+    notice: DeliveryNotice,
+    phone_number: Option<String>,
+) {
+    let Some(forwarder) = forwarder else {
+        tracing::info!(
+            sms_id = notice.id,
+            "no Discord client here for a sent SMS's delivery outcome; the supervisor posts it"
+        );
+        return;
+    };
+    let phone_number = forwarder.resolve_phone(&notice.module_id, phone_number);
+    handle.spawn(async move {
+        let result = forwarder
+            .client
+            .forward_sms_delivery(&notice, phone_number.as_deref(), notice.attempts > 0)
+            .await;
+        let _ = store_tx.send(StoreCommand::UpdateDeliveryNotice {
+            id: notice.id,
+            posted: result.is_ok(),
+        });
+        match &result {
+            Ok(code) => tracing::info!(
+                sms_id = notice.id,
+                module = %notice.module_id,
+                delivery = notice.status.as_str(),
+                status = code,
+                "sent SMS delivery outcome forwarded to Discord"
+            ),
+            Err(e) => tracing::warn!(
+                sms_id = notice.id,
+                module = %notice.module_id,
+                error = %e,
+                "sent SMS delivery outcome Discord forwarding failed; the supervisor retries it"
+            ),
+        }
+        if let Err(discord::PostError::RateLimited { retry_after }) = &result {
+            forwarder.note_rate_limit(*retry_after);
+        }
     });
 }
 

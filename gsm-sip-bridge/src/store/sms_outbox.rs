@@ -20,6 +20,9 @@
 //! ([`claim_unreported`]), and the retry sweep posts it for a line that does
 //! not. An agent restarted on its own fails its line's messages itself
 //! ([`fail_interrupted`]).
+//!
+//! Delivery reports, when a message was queued asking for them, are tracked
+//! beside the send outcome in `store::sms_delivery`.
 
 use crate::error::BridgeResult;
 use crate::store::sms::FIRST_ATTEMPT_LEASE_SECS;
@@ -108,6 +111,12 @@ pub struct NewOutboxSms {
     pub transport: Transport,
     pub parts_total: u32,
     pub forwarding: Forwarding,
+    /// Its parts ask the service centre for delivery reports
+    /// (`[sms].request_status_reports` when it was queued).
+    pub status_reports: bool,
+    /// The sending line's own number as its IMS agent learned it at
+    /// registration, for the notifications' `Phone` field.
+    pub line_phone: Option<String>,
 }
 
 /// The outcome of a whole message.
@@ -138,6 +147,10 @@ pub struct OutboxReport {
     pub parts_sent: u32,
     pub parts_total: u32,
     pub error: Option<String>,
+    /// The sending line's own number from registration, when known: the
+    /// `Phone` field when `msisdn` is not configured for the line.
+    #[serde(default)]
+    pub line_phone: Option<String>,
 }
 
 /// The result of an outcome's first Discord attempt.
@@ -162,8 +175,8 @@ pub fn insert(conn: &Connection, sms: &NewOutboxSms) -> BridgeResult<i64> {
     };
     conn.execute(
         "INSERT INTO sms_outbox (module_id, destination, body, created_at, transport, parts_total, \
-                                 send_status, forwarding_status) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7)",
+                                 send_status, forwarding_status, delivery_status, line_phone) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, CASE WHEN ?8 THEN 'pending' END, ?9)",
         rusqlite::params![
             sms.module_id,
             sms.destination,
@@ -172,6 +185,8 @@ pub fn insert(conn: &Connection, sms: &NewOutboxSms) -> BridgeResult<i64> {
             sms.transport.as_str(),
             sms.parts_total,
             forwarding_status,
+            sms.status_reports,
+            sms.line_phone,
         ],
     )?;
     Ok(conn.last_insert_rowid())
@@ -207,6 +222,11 @@ pub fn record_progress(conn: &Connection, id: i64, parts_sent: u32) -> BridgeRes
 /// `forwarding_status` other than `pending` is left as it is and the
 /// first-attempt lease is taken only for a still-`pending` notification.
 /// Returns `false` when the row was already finished.
+///
+/// A message awaiting delivery reports may settle now (every part the
+/// service centre took already reported on, or none taken): the caller runs
+/// `sms_delivery::settle` after this, and the supervisor's pass settles what
+/// it misses.
 pub fn finish(conn: &Connection, c: &Completion, now: i64) -> BridgeResult<bool> {
     let changed = conn.execute(
         &format!(
@@ -274,6 +294,14 @@ pub fn fail_interrupted(
             now,
         )?;
         if finished {
+            // Its delivery, if every report is already in: posted by the
+            // supervisor, like everything a restart left.
+            crate::store::sms_delivery::settle(
+                conn,
+                id,
+                now,
+                crate::store::sms_delivery::Notice::queue_if(forwarding.forward),
+            )?;
             if let Some(report) = report(conn, id)? {
                 reports.push(report);
             }
@@ -283,7 +311,8 @@ pub fn fail_interrupted(
 }
 
 const REPORT_COLUMNS: &str = "id, module_id, destination, body, created_at, \
-     COALESCE(completed_at, ''), transport, send_status, parts_sent, parts_total, send_error";
+     COALESCE(completed_at, ''), transport, send_status, parts_sent, parts_total, send_error, \
+     line_phone";
 
 fn report_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxReport> {
     let status: String = r.get(7)?;
@@ -299,6 +328,7 @@ fn report_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxReport> {
         parts_sent: r.get(8)?,
         parts_total: r.get(9)?,
         error: r.get(10)?,
+        line_phone: r.get(11)?,
     })
 }
 
@@ -452,6 +482,8 @@ mod tests {
             transport: Transport::Vowifi,
             parts_total: parts,
             forwarding,
+            status_reports: false,
+            line_phone: None,
         }
     }
 

@@ -456,7 +456,18 @@ pub struct SmsConfig {
     /// sent; a submission beyond it is refused, not queued
     /// (`ims::agent::sms_outbound`).
     pub outbox_capacity: usize,
+    /// Ask the service centre for a delivery report (SMS-STATUS-REPORT,
+    /// TS 23.040 §9.2.2.3) on every part of an SMS this bridge sends.
+    /// Reports for messages already sent with the request are handled
+    /// whatever this says now.
+    pub request_status_reports: bool,
+    /// A sent SMS whose reports have not all arrived this long after it was
+    /// queued is settled with what did arrive (`store::sms_delivery`).
+    pub status_report_timeout_sec: u64,
 }
+
+/// Default for `[sms].status_report_timeout_sec`: 7 days.
+pub const DEFAULT_STATUS_REPORT_TIMEOUT_SEC: u64 = 604_800;
 
 #[derive(Clone, Debug)]
 pub struct MetricsConfig {

@@ -85,7 +85,7 @@ fn a_v4_database_migrates_with_every_row_history_only() {
 
     init_schema(&conn).unwrap();
 
-    assert_eq!(version(&conn), "7");
+    assert_eq!(version(&conn), "8");
     let (n, eligible): (i64, i64) = conn
         .query_row(
             "SELECT COUNT(*), SUM(retry_eligible) FROM sms_inbox",
@@ -112,9 +112,9 @@ fn a_v4_database_migrates_with_every_row_history_only() {
 fn a_fresh_database_is_current_and_init_is_idempotent() {
     let dir = tempfile::tempdir().unwrap();
     let conn = fresh(&dir);
-    assert_eq!(version(&conn), "7");
+    assert_eq!(version(&conn), "8");
     init_schema(&conn).unwrap();
-    assert_eq!(version(&conn), "7");
+    assert_eq!(version(&conn), "8");
 }
 
 #[test]
@@ -361,7 +361,7 @@ fn a_failed_migration_rolls_back_and_can_be_retried() {
 
     conn.execute_batch("DROP TABLE sms_v5").unwrap();
     init_schema(&conn).unwrap();
-    assert_eq!(version(&conn), "7");
+    assert_eq!(version(&conn), "8");
     let n: i64 = conn
         .query_row("SELECT COUNT(*) FROM sms_inbox", [], |r| r.get(0))
         .unwrap();

@@ -71,6 +71,8 @@ fn seed_outbox(conn: &Connection, now: i64) {
                 transport: Transport::Volte,
                 parts_total: 2,
                 forwarding: on,
+                status_reports: false,
+                line_phone: None,
             },
         )
         .unwrap();

@@ -7,6 +7,7 @@
 //! nothing here can write even by mistake, and a slow page cannot hold up the
 //! store's writer thread: WAL lets the reader and the writer run together.
 
+use crate::store::sms_outbox::SendStatus;
 use jiff::Timestamp;
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
@@ -93,6 +94,41 @@ pub struct OutboxRow {
     pub parts_sent: u32,
     pub forwarding_status: String,
     pub forwarded_at: Option<String>,
+    /// `None` when no delivery report was asked for; otherwise `pending`,
+    /// `in_delivery`, `delivered`, `partially_delivered`, `undelivered` or
+    /// `unknown` (`store::sms_delivery`).
+    pub delivery_status: Option<String>,
+    /// Parts reported delivered, once the reports settled.
+    pub parts_delivered: u32,
+    /// The Discord notification of the settled delivery outcome: `None`
+    /// until it settles, then `pending`, `sent`, `failed`, `skipped` or
+    /// `abandoned` (`store::sms_delivery`).
+    pub delivery_notice_status: Option<String>,
+    /// The one status to show for the message ([`outbox_status`]): its send
+    /// status, or its delivery status once that says more.
+    pub status: String,
+}
+
+/// Which of a sent SMS's two independent statuses to show, decided at read
+/// time so neither is written to suit the other:
+///
+/// - `queued` while the line has sent no part yet, then `sending` while any
+///   part is still being sent, whatever reports on the parts already sent
+///   say;
+/// - then `sent` or `failed` while no report has arrived (`delivery_status`
+///   `NULL`, no report asked for, or `pending`);
+/// - then the delivery status: `in_delivery`, `delivered`,
+///   `partially_delivered`, `undelivered` or `unknown`.
+pub fn outbox_status(send_status: &str, delivery_status: Option<&str>) -> String {
+    let unfinished = matches!(
+        SendStatus::parse(send_status),
+        Some(SendStatus::Queued | SendStatus::Sending)
+    );
+    match delivery_status {
+        Some(delivery) if !unfinished && delivery != "pending" => delivery,
+        _ => send_status,
+    }
+    .to_string()
 }
 
 #[derive(Debug, Default, Clone)]
@@ -318,14 +354,18 @@ impl StoreReader {
             )?;
             let mut stmt = conn.prepare(&format!(
                 "SELECT id, module_id, destination, body, created_at, completed_at, transport, \
-                        send_status, send_error, parts_total, parts_sent, forwarding_status, forwarded_at \
+                        send_status, send_error, parts_total, parts_sent, forwarding_status, forwarded_at, \
+                        delivery_status, parts_delivered, delivery_notice_status \
                  FROM sms_outbox {where_sql} ORDER BY created_at DESC, id DESC LIMIT {} OFFSET {}",
                 page.per_page,
                 page.offset()
             ))?;
             let items = stmt
                 .query_map(rusqlite::params_from_iter(params.iter()), |r| {
+                        let send_status: String = r.get(7)?;
+                        let delivery_status: Option<String> = r.get(13)?;
                     Ok(OutboxRow {
+                        status: outbox_status(&send_status, delivery_status.as_deref()),
                         id: r.get(0)?,
                         module_id: r.get(1)?,
                         destination: r.get(2)?,
@@ -333,12 +373,15 @@ impl StoreReader {
                         created_at: r.get(4)?,
                         completed_at: r.get(5)?,
                         transport: r.get(6)?,
-                        send_status: r.get(7)?,
+                        send_status,
                         send_error: r.get(8)?,
                         parts_total: r.get(9)?,
                         parts_sent: r.get(10)?,
                         forwarding_status: r.get(11)?,
                         forwarded_at: r.get(12)?,
+                        delivery_status,
+                        parts_delivered: r.get(14)?,
+                        delivery_notice_status: r.get(15)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -630,6 +673,29 @@ fn text_where(filter: &SmsFilter, number_column: &str) -> (String, Vec<String>) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_outbox_shows_sending_then_the_send_outcome_then_the_delivery() {
+        use super::outbox_status;
+        // Reports on the first parts while the last are still being sent.
+        assert_eq!(outbox_status("sending", Some("in_delivery")), "sending");
+        assert_eq!(outbox_status("sending", Some("pending")), "sending");
+        assert_eq!(outbox_status("sending", None), "sending");
+        assert_eq!(outbox_status("queued", Some("pending")), "queued");
+        assert_eq!(outbox_status("queued", None), "queued");
+        // Sent, no report yet or none asked for.
+        assert_eq!(outbox_status("sent", Some("pending")), "sent");
+        assert_eq!(outbox_status("sent", None), "sent");
+        assert_eq!(outbox_status("failed", None), "failed");
+        // Then the reports.
+        assert_eq!(outbox_status("sent", Some("in_delivery")), "in_delivery");
+        assert_eq!(outbox_status("sent", Some("delivered")), "delivered");
+        assert_eq!(
+            outbox_status("failed", Some("partially_delivered")),
+            "partially_delivered"
+        );
+        assert_eq!(outbox_status("sent", Some("unknown")), "unknown");
+    }
+
     use super::*;
 
     #[test]

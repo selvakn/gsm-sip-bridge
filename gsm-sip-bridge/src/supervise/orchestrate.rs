@@ -801,6 +801,12 @@ pub fn run(config_path: &Path) -> std::process::ExitCode {
         };
     if _events_store.is_some() {
         fail_unfinished_sms(&config.sms);
+        // Delivery reports of sent SMS: settles overdue ones on every line,
+        // and posts the settled outcomes to Discord.
+        crate::sms::delivery::spawn(
+            &config,
+            _alerts_runtime.as_ref().ok().map(|rt| rt.handle().clone()),
+        );
     }
 
     let started = Arc::new(Mutex::new(StartedState::default()));

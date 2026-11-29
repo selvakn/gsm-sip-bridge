@@ -87,6 +87,20 @@ impl SmsForwarder {
         }
     }
 
+    /// The `Phone` of a fresh notification for `module_id`: `phone` when given
+    /// (remembered for later ones), else the number last given for that line.
+    /// So a received SMS from the modem-storage route, which knows no number,
+    /// still names the line's.
+    pub(super) fn resolve_phone(&self, module_id: &str, phone: Option<String>) -> Option<String> {
+        match phone.filter(|p| !p.trim().is_empty()) {
+            Some(p) => {
+                self.remember_phone(module_id, &p);
+                Some(p)
+            }
+            None => self.phone_for(module_id),
+        }
+    }
+
     fn phone_for(&self, module_id: &str) -> Option<String> {
         self.phones.lock().ok()?.get(module_id).cloned()
     }
@@ -337,6 +351,9 @@ pub async fn sweep_excluding(
                     .await
             }
             Candidate::Outbox(r) => {
+                // A line with no `msisdn` configured: the number its agent
+                // recorded with the message.
+                let phone = phone.or_else(|| r.line_phone.clone());
                 fwd.client
                     .forward_sms_report(r, phone.as_deref(), true)
                     .await
@@ -448,4 +465,59 @@ pub fn spawn_timer(
             sweep(&fwd, &reporter).await;
         }
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::secret::Secret;
+
+    fn forwarder(phones: HashMap<String, String>) -> SmsForwarder {
+        let cfg = SmsConfig {
+            enabled: true,
+            discord_webhook_url: Secret::new("http://127.0.0.1:9/hook".into()),
+            db_path: String::new(),
+            retry_enabled: true,
+            retry_interval_sec: 3_600,
+            retry_max_age_sec: 604_800,
+            outbox_capacity: crate::config::DEFAULT_SMS_OUTBOX_CAPACITY,
+            request_status_reports: false,
+            status_report_timeout_sec: 604_800,
+        };
+        let client =
+            DiscordClient::new(Secret::new("http://127.0.0.1:9/hook".into()), "test".into())
+                .unwrap();
+        SmsForwarder::new(client, &cfg, phones)
+    }
+
+    /// A notification from a route that knows no number (the modem storage)
+    /// names the one the line gave last.
+    #[test]
+    fn a_line_without_a_number_now_gets_the_one_it_gave_last() {
+        let fwd = forwarder(HashMap::new());
+        assert_eq!(fwd.resolve_phone("line-a", None), None);
+        assert_eq!(
+            fwd.resolve_phone("line-a", Some("+919000000000".into())),
+            Some("+919000000000".into())
+        );
+        assert_eq!(
+            fwd.resolve_phone("line-a", None),
+            Some("+919000000000".into())
+        );
+        assert_eq!(
+            fwd.resolve_phone("line-a", Some("  ".into())),
+            Some("+919000000000".into()),
+            "a blank number is no number"
+        );
+        assert_eq!(fwd.resolve_phone("line-b", None), None, "per line");
+    }
+
+    #[test]
+    fn a_configured_number_is_the_starting_point() {
+        let fwd = forwarder([("line-a".to_string(), "+919000000001".to_string())].into());
+        assert_eq!(
+            fwd.resolve_phone("line-a", None),
+            Some("+919000000001".into())
+        );
+    }
 }

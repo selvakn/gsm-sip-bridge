@@ -1757,8 +1757,12 @@ fn handle_connection(
             sender,
             body,
             received_at,
+            line_phone,
         } => {
             reporter.report(AgentState::default(), vec![ObservedEvent::SmsReceived]);
+            // The configured `msisdn` first; else the number Agent A had from
+            // registration.
+            let phone = line_msisdn.map(str::to_string).or(line_phone);
             forward_vowifi_sms(
                 store_tx,
                 discord_client,
@@ -1769,26 +1773,46 @@ fn handle_connection(
                 received_at,
                 reporter.clone(),
                 transport,
-                line_msisdn.map(str::to_string),
+                phone,
             );
             return Ok(());
         }
         ControlMessage::SmsSendReport { report } => {
             // The outcome of an SMS this line sent: posted like a received
             // text, to the same webhook, and recorded on its `sms_outbox` row.
+            // The configured `msisdn` first; else the number Agent A had
+            // from registration.
+            let phone = line_msisdn
+                .map(str::to_string)
+                .or_else(|| report.line_phone.clone());
             sms::forward_outbox_report(
                 sms_runtime.handle(),
                 store_tx,
                 discord_client.clone(),
                 *report,
-                line_msisdn.map(str::to_string),
+                phone,
                 Some(reporter.clone()),
+            );
+            return Ok(());
+        }
+        ControlMessage::SmsDeliveryReport { notice } => {
+            // The settled delivery of an SMS this line sent: posted like its
+            // send outcome, and recorded on its `sms_outbox` row.
+            let phone = line_msisdn
+                .map(str::to_string)
+                .or_else(|| notice.line_phone.clone());
+            sms::forward_delivery_notice(
+                sms_runtime.handle(),
+                store_tx,
+                discord_client.clone(),
+                *notice,
+                phone,
             );
             return Ok(());
         }
         other => {
             return Err(BridgeError::Ims(format!(
-                "expected IncomingCall, StatusQuery, SmsReceived or SmsSendReport as the first message on a control connection, got {other:?}"
+                "expected IncomingCall, StatusQuery, SmsReceived, SmsSendReport or SmsDeliveryReport as the first message on a control connection, got {other:?}"
             )));
         }
     };

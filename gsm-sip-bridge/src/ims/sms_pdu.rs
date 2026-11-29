@@ -24,8 +24,10 @@
 //! The submitting direction (MS→network) lives here too, at the RP layer:
 //! [`build_rp_data_submit`] wraps an SMS-SUBMIT TPDU (`sms_submit`) for the
 //! network, and the network's verdict comes back through
-//! [`decode_vnd_3gpp_sms`] as [`DecodedRp::Ack`] or [`DecodedRp::Error`]. The
-//! character and address coding both directions share is in `sms_codec`.
+//! [`decode_vnd_3gpp_sms`] as [`DecodedRp::Ack`] or [`DecodedRp::Error`], and
+//! the delivery report on it, when one was asked for, as
+//! [`DecodedRp::StatusReport`]. The character and address coding both
+//! directions share is in `sms_codec`.
 
 pub use super::sms_codec::ConcatPart;
 use super::sms_codec::{
@@ -84,10 +86,14 @@ pub enum DecodedRp {
         cause: Option<u8>,
         tp_fcs: Option<u8>,
     },
+    /// RP-DATA (network→MS) carrying an SMS-STATUS-REPORT: the service
+    /// centre's delivery report on a part this line submitted with TP-SRR
+    /// set. Owed an RP-ACK like any RP-DATA, never relayed as text.
+    StatusReport { rp_mr: u8, report: SmsStatusReport },
     /// specs/045 SMS-02: the RP-DATA envelope was fine, but the TPDU inside
-    /// it isn't SMS-DELIVER (its own TP-MTI says SMS-SUBMIT-REPORT or
-    /// SMS-STATUS-REPORT) — recognized, not garbled, and not a deliverable
-    /// message either. Same "nothing to forward" treatment as `Ack`/`Error`;
+    /// it isn't SMS-DELIVER (its own TP-MTI says SMS-SUBMIT-REPORT, or
+    /// SMS-STATUS-REPORT too short to read) — recognized, not garbled, and not
+    /// a deliverable message either. Same "nothing to forward" treatment as `Ack`/`Error`;
     /// the RP-DATA itself was still received, so the caller still owes an
     /// RP-ACK, not an RP-ERROR.
     UnsupportedTpdu { rp_mr: u8, kind: TpduMessageType },
@@ -96,6 +102,86 @@ pub enum DecodedRp {
     /// failure, unlike `UnsupportedTpdu`. The caller sends an RP-ERROR
     /// instead of relaying `req.body` as if it were text.
     Undecodable { rp_mr: u8 },
+}
+
+/// An SMS-STATUS-REPORT TPDU (TS 23.040 §9.2.2.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmsStatusReport {
+    /// TP-MR of the SMS-SUBMIT it reports on.
+    pub tp_mr: u8,
+    /// TP-RA: the recipient of that SMS-SUBMIT, `+<digits>` when
+    /// international.
+    pub recipient: String,
+    /// TP-SCTS: when the service centre took the SMS-SUBMIT.
+    pub scts: [u8; 7],
+    /// TP-DT: when it delivered it, or gave up.
+    pub discharge_time: [u8; 7],
+    /// TP-ST (§9.2.3.15).
+    pub tp_status: u8,
+    /// TP-SRQ (§9.2.3.26): the report is on an SMS-COMMAND, which this
+    /// bridge never sends, not on an SMS-SUBMIT.
+    pub for_command: bool,
+}
+
+impl SmsStatusReport {
+    fn parse(buf: &[u8]) -> Result<Self, String> {
+        let first_octet = *buf.first().ok_or("empty TPDU")?;
+        if TpduMessageType::from_first_octet(first_octet) != TpduMessageType::StatusReport {
+            return Err("TPDU is not SMS-STATUS-REPORT".into());
+        }
+        let tp_mr = *buf.get(1).ok_or("TPDU truncated before TP-MR")?;
+        let ra_digits = usize::from(*buf.get(2).ok_or("TPDU truncated before TP-RA length")?);
+        let ra_type = *buf.get(3).ok_or("TPDU truncated before TP-RA type")?;
+        let mut pos = 4 + ra_digits.div_ceil(2);
+        let ra = buf.get(4..pos).ok_or("TP-RA digits exceed the buffer")?;
+        let recipient = decode_address(ra_type, ra_digits, ra);
+        let mut timestamp = |field: &str| -> Result<[u8; 7], String> {
+            let octets = buf
+                .get(pos..pos + 7)
+                .and_then(|b| <[u8; 7]>::try_from(b).ok())
+                .ok_or_else(|| format!("TPDU truncated at {field}"))?;
+            pos += 7;
+            Ok(octets)
+        };
+        let scts = timestamp("TP-SCTS")?;
+        let discharge_time = timestamp("TP-DT")?;
+        let tp_status = *buf.get(pos).ok_or("TPDU truncated before TP-ST")?;
+        Ok(Self {
+            tp_mr,
+            recipient,
+            scts,
+            discharge_time,
+            tp_status,
+            for_command: first_octet & 0x20 != 0,
+        })
+    }
+}
+
+/// A TP-SCTS or TP-DT (TS 23.040 §9.2.3.11) as Unix seconds: semi-octet
+/// year, month, day, hour, minute and second, then the offset from UTC in
+/// quarter hours with its sign in bit 3. `None` for a value that is not a
+/// real time.
+pub fn sc_timestamp_unix(octets: &[u8; 7]) -> Option<i64> {
+    fn bcd(octet: u8) -> Option<i8> {
+        let (tens, units) = (octet & 0x0F, octet >> 4);
+        if tens > 9 || units > 9 {
+            return None;
+        }
+        i8::try_from(tens * 10 + units).ok()
+    }
+    let date = jiff::civil::Date::new(
+        2000 + i16::from(bcd(octets[0])?),
+        bcd(octets[1])?,
+        bcd(octets[2])?,
+    )
+    .ok()?;
+    let time = jiff::civil::Time::new(bcd(octets[3])?, bcd(octets[4])?, bcd(octets[5])?, 0).ok()?;
+    let tz = octets[6];
+    let quarters = bcd(tz & !0x08)?;
+    let sign = if tz & 0x08 != 0 { -1 } else { 1 };
+    let offset = jiff::tz::Offset::from_seconds(sign * i32::from(quarters) * 15 * 60).ok()?;
+    let timestamp = offset.to_timestamp(date.to_datetime(time)).ok()?;
+    Some(timestamp.as_second())
 }
 
 /// TS 23.040 §9.2.3.1, SC→MS direction (the only direction this bridge
@@ -149,6 +235,14 @@ pub fn decode_vnd_3gpp_sms(body: &[u8]) -> Result<DecodedRp, String> {
                 .first()
                 .map(|&b| TpduMessageType::from_first_octet(b))
                 .unwrap_or(TpduMessageType::Reserved);
+            if kind == TpduMessageType::StatusReport {
+                if let Ok(report) = SmsStatusReport::parse(rp.user_data) {
+                    return Ok(DecodedRp::StatusReport {
+                        rp_mr: rp.mr,
+                        report,
+                    });
+                }
+            }
             if kind != TpduMessageType::Deliver {
                 return Ok(DecodedRp::UnsupportedTpdu { rp_mr: rp.mr, kind });
             }
@@ -1091,6 +1185,65 @@ mod tests {
                 kind: TpduMessageType::StatusReport,
             }
         );
+    }
+
+    /// An SMS-STATUS-REPORT as a service centre sends one: TP-SRQ clear,
+    /// TP-MR, the recipient, TP-SCTS, TP-DT, TP-ST, then TP-PI with nothing
+    /// after it.
+    fn status_report_tpdu(tp_mr: u8, tp_status: u8) -> Vec<u8> {
+        let mut tpdu = vec![0x06, tp_mr, 0x0C, 0x91];
+        tpdu.extend(bcd_encode("919000000001"));
+        // 2026-11-22 10:15:30 at UTC+05:30 (22 quarter hours).
+        tpdu.extend([0x62, 0x11, 0x22, 0x01, 0x51, 0x03, 0x22]);
+        // Delivered a minute later.
+        tpdu.extend([0x62, 0x11, 0x22, 0x01, 0x61, 0x03, 0x22]);
+        tpdu.push(tp_status);
+        tpdu.push(0x00);
+        tpdu
+    }
+
+    #[test]
+    fn a_status_report_is_decoded_with_what_matches_it_to_its_part() {
+        let rp = rp_data(0x21, &status_report_tpdu(0x37, 0x00));
+        let DecodedRp::StatusReport { rp_mr, report } = decode_vnd_3gpp_sms(&rp).unwrap() else {
+            panic!("not decoded as a status report");
+        };
+        assert_eq!(rp_mr, 0x21);
+        assert_eq!(report.tp_mr, 0x37);
+        assert_eq!(report.recipient, "+919000000001");
+        assert_eq!(report.tp_status, 0x00);
+        assert!(!report.for_command);
+        let expected = "2026-11-22T04:45:30Z".parse::<jiff::Timestamp>().unwrap();
+        assert_eq!(sc_timestamp_unix(&report.scts), Some(expected.as_second()));
+        assert_eq!(
+            sc_timestamp_unix(&report.discharge_time),
+            Some(expected.as_second() + 60)
+        );
+    }
+
+    #[test]
+    fn a_status_report_cut_short_stays_unsupported_and_is_still_acknowledged() {
+        let mut tpdu = status_report_tpdu(0x37, 0x00);
+        tpdu.truncate(tpdu.len() - 3);
+        assert_eq!(
+            decode_vnd_3gpp_sms(&rp_data(0x22, &tpdu)).unwrap(),
+            DecodedRp::UnsupportedTpdu {
+                rp_mr: 0x22,
+                kind: TpduMessageType::StatusReport,
+            }
+        );
+    }
+
+    #[test]
+    fn a_service_centre_timestamp_west_of_utc_or_invalid() {
+        // 2026-01-02 03:04:05 at UTC-04:00: the sign is bit 3 of the TZ octet.
+        let west = [0x62, 0x10, 0x20, 0x30, 0x40, 0x50, 0x69];
+        let expected = "2026-01-02T07:04:05Z".parse::<jiff::Timestamp>().unwrap();
+        assert_eq!(sc_timestamp_unix(&west), Some(expected.as_second()));
+        let month_13 = [0x62, 0x31, 0x20, 0x30, 0x40, 0x50, 0x00];
+        assert_eq!(sc_timestamp_unix(&month_13), None);
+        let not_bcd = [0x6A, 0x10, 0x20, 0x30, 0x40, 0x50, 0x00];
+        assert_eq!(sc_timestamp_unix(&not_bcd), None);
     }
 
     /// A submit-report TPDU gets the same treatment.

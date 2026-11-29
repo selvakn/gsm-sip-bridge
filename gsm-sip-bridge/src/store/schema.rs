@@ -1,7 +1,7 @@
 use crate::error::{BridgeError, BridgeResult};
 use rusqlite::Connection;
 
-const SCHEMA_VERSION: &str = "7";
+const SCHEMA_VERSION: &str = "8";
 
 /// Connection settings, applied on every open.
 const PRAGMAS_SQL: &str = r#"
@@ -365,6 +365,57 @@ CREATE VIEW recent_sms AS
     LIMIT 200;
 "#;
 
+/// Delivery reports for SMS this bridge sends (`[sms].request_status_reports`,
+/// `store::sms_delivery`).
+///
+/// On `sms_outbox`: `delivery_status` is `NULL` for a message sent without
+/// asking for reports, `pending` until the first report on it arrives,
+/// `in_delivery` after, and the settled outcome at the end (`delivered`,
+/// `partially_delivered`, `undelivered`, `unknown`); `parts_delivered` is how
+/// many parts were reported delivered, `delivery_settled_at` when it settled.
+/// The `delivery_notice_*` columns track the Discord notification of the
+/// settled outcome; it is abandoned counting from `delivery_settled_at`, and a
+/// message still being sent waits for its reports counting from `created_at`.
+/// `line_phone` is the sending line's own number as its IMS agent knew it
+/// (`P-Associated-URI`), for the notifications' `Phone` field when `msisdn`
+/// is not configured.
+///
+/// `sms_outbox_parts` holds one row per part sent, from its first
+/// submission, with the TP-MR a report names it by, so a report that
+/// overtakes the part's RP-ACK still finds it. `accepted_at` is `NULL` until
+/// the service centre is known to have taken the part (its RP-ACK, or a
+/// report on it); only a taken part is waited for. `waiting_since` is when
+/// it was first sent, then when it was taken, then its latest interim
+/// report: `[sms].status_report_timeout_sec` counts from it. The rows exist
+/// only while their message awaits reports and are deleted when it settles.
+const SCHEMA_V8_SQL: &str = r#"
+ALTER TABLE sms_outbox ADD COLUMN delivery_status TEXT
+    CHECK (delivery_status IN ('pending','in_delivery','delivered','partially_delivered','undelivered','unknown'));
+ALTER TABLE sms_outbox ADD COLUMN parts_delivered INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sms_outbox ADD COLUMN delivery_settled_at TEXT;
+ALTER TABLE sms_outbox ADD COLUMN delivery_notice_status TEXT
+    CHECK (delivery_notice_status IN ('pending','sent','failed','skipped','abandoned'));
+ALTER TABLE sms_outbox ADD COLUMN delivery_notice_attempts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sms_outbox ADD COLUMN delivery_notice_last_attempt INTEGER;
+ALTER TABLE sms_outbox ADD COLUMN delivery_notice_claimed_until INTEGER;
+ALTER TABLE sms_outbox ADD COLUMN line_phone TEXT;
+CREATE INDEX IF NOT EXISTS idx_sms_outbox_delivery ON sms_outbox(delivery_status);
+CREATE INDEX IF NOT EXISTS idx_sms_outbox_delivery_notice ON sms_outbox(delivery_notice_status);
+
+CREATE TABLE IF NOT EXISTS sms_outbox_parts (
+    outbox_id     INTEGER NOT NULL REFERENCES sms_outbox(id),
+    part          INTEGER NOT NULL CHECK (part >= 1),
+    tp_mr         INTEGER NOT NULL CHECK (tp_mr BETWEEN 0 AND 255),
+    accepted_at   INTEGER,
+    waiting_since INTEGER NOT NULL,
+    status        TEXT    NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','delivered','undelivered')),
+    tp_status     INTEGER,
+    reported_at   INTEGER,
+    PRIMARY KEY (outbox_id, part)
+);
+CREATE INDEX IF NOT EXISTS idx_sms_outbox_parts_tp_mr ON sms_outbox_parts(tp_mr, status);
+"#;
+
 /// Every migration, in order: `(from_version, to_version, sql)`.
 ///
 /// To add one: append `SCHEMA_V<N+1>_SQL`, add a row here, and bump
@@ -378,6 +429,7 @@ const MIGRATIONS: &[(&str, &str, &str)] = &[
     ("4", "5", SCHEMA_V5_SQL),
     ("5", "6", SCHEMA_V6_SQL),
     ("6", "7", SCHEMA_V7_SQL),
+    ("7", "8", SCHEMA_V8_SQL),
 ];
 
 fn read_version(conn: &Connection) -> BridgeResult<String> {
@@ -477,7 +529,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_fresh_schema_is_v7() {
+    fn test_fresh_schema_is_current() {
         let conn = Connection::open_in_memory().unwrap();
         init_schema(&conn).unwrap();
         let ver: String = conn
@@ -487,7 +539,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "7");
+        assert_eq!(ver, SCHEMA_VERSION);
         // Verify new tables exist
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM card_slots", [], |r| r.get(0))
@@ -496,7 +548,7 @@ mod tests {
     }
 
     #[test]
-    fn test_v1_to_v7_migration() {
+    fn test_v1_migrates_to_current() {
         let conn = Connection::open_in_memory().unwrap();
         // Bootstrap a v1 schema manually
         conn.execute_batch(SCHEMA_SQL).unwrap();
@@ -509,7 +561,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "7");
+        assert_eq!(ver, SCHEMA_VERSION);
         // Tables should exist after migration
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM card_mode_prefs", [], |r| r.get(0))
@@ -551,7 +603,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "7");
+        assert_eq!(ver, SCHEMA_VERSION);
 
         let call_transport: String = conn
             .query_row("SELECT transport FROM calls LIMIT 1", [], |r| r.get(0))
@@ -742,7 +794,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(ver, "7");
+        assert_eq!(ver, SCHEMA_VERSION);
         let kept: i64 = conn
             .query_row("SELECT COUNT(*) FROM sms_inbox", [], |r| r.get(0))
             .unwrap();
@@ -808,6 +860,85 @@ mod tests {
             )
             .is_err(),
             "a message has at least one part"
+        );
+    }
+
+    #[test]
+    fn test_v7_to_v8_adds_delivery_tracking_and_keeps_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+        for sql in [
+            SCHEMA_V2_SQL,
+            SCHEMA_V3_SQL,
+            SCHEMA_V4_SQL,
+            SCHEMA_V5_SQL,
+            SCHEMA_V6_SQL,
+            SCHEMA_V7_SQL,
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute(
+            "UPDATE meta SET value = '7' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sms_outbox (module_id, destination, body, created_at, transport, parts_total, \
+                                     send_status, parts_sent)
+             VALUES ('line-a', '+919000000001', 'Hi', '2026-11-01T00:00:00Z', 'volte', 1, 'sent', 1)",
+            [],
+        )
+        .unwrap();
+
+        init_schema(&conn).unwrap();
+
+        let ver: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ver, "8");
+        let (status, delivered, settled): (Option<String>, i64, Option<String>) = conn
+            .query_row(
+                "SELECT delivery_status, parts_delivered, delivery_settled_at FROM sms_outbox",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (status, delivered, settled),
+            (None, 0, None),
+            "a message sent before v8 asked for no report"
+        );
+        assert!(
+            conn.execute("UPDATE sms_outbox SET delivery_status = 'lost'", [])
+                .is_err(),
+            "only the known delivery states are stored"
+        );
+        conn.execute(
+            "INSERT INTO sms_outbox_parts (outbox_id, part, tp_mr, accepted_at, waiting_since) \
+             VALUES (1, 1, 255, NULL, 0)",
+            [],
+        )
+        .expect("a part sent but not yet taken has no accepted_at");
+        let parent: String = conn
+            .query_row(
+                "SELECT \"table\" || '.' || \"to\" FROM pragma_foreign_key_list('sms_outbox_parts')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(parent, "sms_outbox.id", "a part row belongs to its message");
+        assert!(
+            conn.execute(
+                "INSERT INTO sms_outbox_parts (outbox_id, part, tp_mr, accepted_at, waiting_since) \
+                 VALUES (1, 2, 256, 0, 0)",
+                [],
+            )
+            .is_err(),
+            "a TP-MR is one octet"
         );
     }
 

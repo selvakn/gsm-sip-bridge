@@ -25,6 +25,7 @@ struct SmsHarness {
     /// Records sent SMS in a throwaway store and relays their outcomes to
     /// `report_listener`, standing in for Agent B.
     outbox_record: OutboxRecorder,
+    report_acks: ReportAcks,
     report_listener: TcpListener,
     store: crate::store::StoreHandle,
     db_path: std::path::PathBuf,
@@ -69,13 +70,15 @@ impl SmsHarness {
             Duration::from_secs(2),
             Some(store.sender()),
         );
+        let status = Arc::new(Mutex::new(crate::ims::RegistrationStatus::default()));
+        let outbox_record = outbox_record.with_line_status(Arc::clone(&status));
         Self {
             session,
             sink,
             peer,
             reports: ReportsInFlight::default(),
             reg_cfg: crate::ims::test_register_config(),
-            status: Arc::new(Mutex::new(crate::ims::RegistrationStatus::default())),
+            status,
             dedupe: Arc::new(Mutex::new(Dedupe::default())),
             reassembly: Arc::new(Mutex::new(Reassembly::default())),
             outbox: Arc::new(Mutex::new(Outbox::new(
@@ -83,6 +86,7 @@ impl SmsHarness {
                 crate::config::DEFAULT_SMS_OUTBOX_CAPACITY,
             ))),
             outbox_record,
+            report_acks: ReportAcks::default(),
             report_listener,
             store,
             db_path,
@@ -118,6 +122,7 @@ impl SmsHarness {
             reassembly: &self.reassembly,
             outbox: &self.outbox,
             outbox_record: &self.outbox_record,
+            report_acks: &self.report_acks,
             sms_delivery_report: true,
             sms_report_pcscf_route: true,
             originating_headers: Default::default(),
@@ -177,6 +182,15 @@ impl SmsHarness {
     }
 
     fn expect_ack(&self, request: &SipRequest, rp_mr: u8) {
+        self.expect_ok(request);
+        let mut buf = [0u8; 4096];
+        let n = self.peer.recv(&mut buf).expect("expected an RP-ACK report");
+        let (report, _) = SipRequest::try_parse(&buf[..n]).unwrap().unwrap();
+        assert_rp_ack(&report, request, rp_mr);
+    }
+
+    /// The SIP `200 OK` to `request`, and nothing else yet.
+    fn expect_ok(&self, request: &SipRequest) {
         let mut buf = [0u8; 4096];
         let n = self.peer.recv(&mut buf).expect("expected SIP 200 OK");
         let Some(SipMessage::Response(response)) =
@@ -187,12 +201,29 @@ impl SmsHarness {
         };
         assert_eq!(response.status, 200);
         assert_eq!(response.header("Call-ID"), request.header("Call-ID"));
+    }
 
-        let n = self.peer.recv(&mut buf).expect("expected an RP-ACK report");
-        let (report, _) = SipRequest::try_parse(&buf[..n]).unwrap().unwrap();
-        assert_eq!(report.method, "MESSAGE");
-        assert_eq!(report.header("In-Reply-To"), request.header("Call-ID"));
-        assert_eq!(report.body_bytes, [0x02, rp_mr, 0x41, 0x02, 0x00, 0x00]);
+    /// Runs the dispatch loop's RP-ACK step ([`send_recorded_report_acks`])
+    /// until it sends one, for at most `within`; the RP-ACK it sent, if any.
+    fn rp_ack_sent_within(&mut self, within: Duration) -> Option<SipRequest> {
+        let control_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let deadline = Instant::now() + within;
+        loop {
+            self.with_dispatch_params(control_addr, |session, params, reports, _| {
+                send_recorded_report_acks(session, params, reports);
+            });
+            self.peer.set_nonblocking(true).unwrap();
+            let mut buf = [0u8; 4096];
+            let received = self.peer.recv(&mut buf);
+            self.peer.set_nonblocking(false).unwrap();
+            if let Ok(n) = received {
+                return Some(SipRequest::try_parse(&buf[..n]).unwrap().unwrap().0);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn expect_no_ack(&self) {
@@ -201,6 +232,14 @@ impl SmsHarness {
         self.peer.set_nonblocking(false).unwrap();
         assert_eq!(result.unwrap_err().kind(), ErrorKind::WouldBlock);
     }
+}
+
+/// `report` is the RP-ACK owed for `request`, whose RP-MR is `rp_mr`: a
+/// `MESSAGE` naming the request's `Call-ID` in `In-Reply-To`.
+fn assert_rp_ack(report: &SipRequest, request: &SipRequest, rp_mr: u8) {
+    assert_eq!(report.method, "MESSAGE");
+    assert_eq!(report.header("In-Reply-To"), request.header("Call-ID"));
+    assert_eq!(report.body_bytes, [0x02, rp_mr, 0x41, 0x02, 0x00, 0x00]);
 }
 
 fn control_listener() -> TcpListener {
@@ -610,12 +649,18 @@ fn sms_handler_expiry_flush_retries_and_confirms_the_original_timestamped_keys()
 /// The network's RP-ACK (TS 24.341 §5.3.1.3) for the submission whose RP-MR
 /// is `rp_mr`: a `MESSAGE` of its own from the service centre.
 fn rp_answer_request(rp: &[u8]) -> SipRequest {
+    rp_request_with_call_id(rp, "rp-answer@example.test")
+}
+
+/// A `MESSAGE` from the service centre carrying the RP message `rp`, with
+/// its own `Call-ID`.
+fn rp_request_with_call_id(rp: &[u8], call_id: &str) -> SipRequest {
     let mut raw = format!(
         "MESSAGE sip:subscriber@example.test SIP/2.0\r\n\
          Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKrpack\r\n\
          From: <sip:smsc@example.test>;tag=smsc\r\n\
          To: <sip:subscriber@example.test>\r\n\
-         Call-ID: rp-answer@example.test\r\n\
+         Call-ID: {call_id}\r\n\
          CSeq: 1 MESSAGE\r\n\
          Content-Type: application/vnd.3gpp.sms\r\n\
          Content-Length: {}\r\n\r\n",
@@ -624,6 +669,71 @@ fn rp_answer_request(rp: &[u8]) -> SipRequest {
     .into_bytes();
     raw.extend_from_slice(rp);
     SipRequest::try_parse(&raw).unwrap().unwrap().0
+}
+
+/// An RP-DATA (network to MS) with RP-MR `rp_mr` carrying an
+/// SMS-STATUS-REPORT on the part numbered `tp_mr` sent to `+919000000001`,
+/// with TP-ST `tp_status`.
+fn status_report_rp_data(rp_mr: u8, tp_mr: u8, tp_status: u8) -> Vec<u8> {
+    let mut report = vec![0x06, tp_mr, 0x0C, 0x91];
+    report.extend(crate::ims::sms_codec::encode_semi_octets("919000000001"));
+    report.extend([0x62, 0x11, 0x22, 0x01, 0x51, 0x03, 0x22]);
+    report.extend([0x62, 0x11, 0x22, 0x01, 0x61, 0x03, 0x22]);
+    report.push(tp_status);
+    let mut rp_data = vec![0x01, rp_mr, 0x00, 0x00, u8::try_from(report.len()).unwrap()];
+    rp_data.extend(report);
+    rp_data
+}
+
+/// Sends a one-part SMS to `+919000000001` asking for a delivery report, has
+/// the service centre take it (its RP-ACK), and waits until the store has the
+/// message `sent` with its part taken. Returns the message's id and its
+/// part's TP-MR.
+fn send_part_awaiting_report(h: &mut SmsHarness) -> (i64, u8) {
+    let smsc = h.session.smsc().cloned().unwrap();
+    {
+        let mut outbox = h.outbox.lock().unwrap();
+        outbox.set_smsc(Some(&smsc));
+        outbox.set_status_reports(true);
+    }
+    let accepted = accept_sms(&h.outbox, &h.outbox_record, "+919000000001", "Hello").unwrap();
+    let control_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    h.with_dispatch_params(control_addr, |session, params, _, _| {
+        drive_outbox(session, params);
+    });
+    let mut buf = [0u8; 4096];
+    let n = h
+        .peer
+        .recv(&mut buf)
+        .expect("expected the SMS-SUBMIT MESSAGE");
+    let (submit, _) = SipRequest::try_parse(&buf[..n]).unwrap().unwrap();
+    let rp = &submit.body_bytes;
+    let rp_mr = rp[1];
+    let tpdu = &rp[4 + usize::from(rp[3]) + 1..];
+    assert_eq!(tpdu[0] & 0x20, 0x20, "TP-SRR set");
+    let tp_mr = tpdu[1];
+
+    h.receive(control_addr, &rp_answer_request(&[0x03, rp_mr]));
+    h.peer
+        .recv(&mut buf)
+        .expect("expected 200 OK to the RP-ACK");
+    let taken = |h: &SmsHarness| -> bool {
+        let conn = rusqlite::Connection::open(&h.db_path).unwrap();
+        conn.query_row(
+            "SELECT o.send_status = 'sent' AND p.accepted_at IS NOT NULL \
+             FROM sms_outbox o JOIN sms_outbox_parts p ON p.outbox_id = o.id \
+             WHERE o.id = ?1",
+            [accepted.id],
+            |r| r.get(0),
+        )
+        .unwrap_or(false)
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !taken(h) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(taken(h), "the message is sent and its part taken");
+    (accepted.id, tp_mr)
 }
 
 /// End to end through the production handlers: a submission is stored as one
@@ -736,6 +846,159 @@ fn a_submitted_sms_is_sent_to_the_smsc_and_released_only_by_its_rp_ack() {
     }
     assert_eq!(row(&h), ("sent".to_string(), 1, 1, "Hello".to_string()));
     let _ = &h.store;
+}
+
+/// With delivery reports asked for, the part goes out with TP-SRR, the RP-ACK
+/// records it with its TP-MR, and the service centre's SMS-STATUS-REPORT, a
+/// `MESSAGE` of its own, is answered `200 OK` at once and RP-ACK only once
+/// the store has recorded it, settling the message `delivered`.
+#[test]
+fn a_delivery_report_is_acknowledged_and_settles_the_sent_sms() {
+    let mut h = SmsHarness::new();
+    // The line's own number, as registration gave it; no `msisdn` configured.
+    h.status.lock().unwrap().msisdn = Some("+919000000000".into());
+    let (id, tp_mr) = send_part_awaiting_report(&mut h);
+
+    let control_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    // TP-ST 0x00: received by the recipient.
+    let status_report = rp_request_with_call_id(
+        &status_report_rp_data(0x44, tp_mr, 0x00),
+        "status-report@example.test",
+    );
+    h.receive(control_addr, &status_report);
+    h.expect_ok(&status_report);
+    h.expect_no_ack();
+
+    let delivery = |h: &SmsHarness| -> (Option<String>, u32, i64) {
+        let conn = rusqlite::Connection::open(&h.db_path).unwrap();
+        conn.query_row(
+            "SELECT delivery_status, parts_delivered, \
+                    (SELECT COUNT(*) FROM sms_outbox_parts WHERE outbox_id = ?1) \
+             FROM sms_outbox WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    };
+    let rp_ack = h
+        .rp_ack_sent_within(Duration::from_secs(5))
+        .expect("the RP-ACK once the report is recorded");
+    assert_rp_ack(&rp_ack, &status_report, 0x44);
+    assert_eq!(
+        delivery(&h),
+        (Some("delivered".to_string()), 1, 0),
+        "recorded before the RP-ACK went out"
+    );
+    h.expect_no_ack();
+
+    // Agent B is handed both outcomes: sent, then delivered, claimed for it.
+    h.report_listener
+        .set_nonblocking(false)
+        .expect("blocking accept");
+    let mut delivered = None;
+    for _ in 0..2 {
+        let (stream, _) = h.report_listener.accept().expect("a relay to Agent B");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        match read_msg(&mut BufReader::new(stream)).unwrap() {
+            ControlMessage::SmsDeliveryReport { notice } => delivered = Some(notice),
+            ControlMessage::SmsSendReport { report } => {
+                assert_eq!(report.line_phone.as_deref(), Some("+919000000000"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    let notice = delivered.expect("SmsDeliveryReport");
+    assert_eq!(notice.id, id);
+    assert_eq!(
+        notice.status,
+        crate::store::sms_delivery::DeliveryStatus::Delivered
+    );
+    assert_eq!((notice.parts_delivered, notice.parts_total), (1, 1));
+    assert_eq!(
+        notice.line_phone.as_deref(),
+        Some("+919000000000"),
+        "for the Phone field"
+    );
+    let conn = rusqlite::Connection::open(&h.db_path).unwrap();
+    let claimed: Option<i64> = conn
+        .query_row(
+            "SELECT delivery_notice_claimed_until FROM sms_outbox WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(claimed.is_some(), "the supervisor leaves it to Agent B");
+    let _ = &h.store;
+}
+
+/// A report the store fails to record is answered `200 OK` but gets no
+/// RP-ACK, so the service centre sends it again; a report after it that
+/// matches nothing is still recorded as such and acknowledged.
+#[test]
+fn a_delivery_report_the_store_cannot_record_is_not_acknowledged() {
+    let mut h = SmsHarness::new();
+    let (_, tp_mr) = send_part_awaiting_report(&mut h);
+    // Recording a report on the part has to mark the message in delivery;
+    // make the store refuse that.
+    rusqlite::Connection::open(&h.db_path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_delivery BEFORE UPDATE OF delivery_status ON sms_outbox \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+
+    let control_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let lost = rp_request_with_call_id(
+        &status_report_rp_data(0x44, tp_mr, 0x00),
+        "lost-report@example.test",
+    );
+    h.receive(control_addr, &lost);
+    h.expect_ok(&lost);
+    // The writer handles commands in order: once this one is acknowledged,
+    // the first was handled before it.
+    let unmatched = rp_request_with_call_id(
+        &status_report_rp_data(0x45, tp_mr.wrapping_add(1), 0x00),
+        "unmatched-report@example.test",
+    );
+    h.receive(control_addr, &unmatched);
+    h.expect_ok(&unmatched);
+
+    let rp_ack = h
+        .rp_ack_sent_within(Duration::from_secs(5))
+        .expect("an RP-ACK for the report that matched nothing");
+    assert_rp_ack(&rp_ack, &unmatched, 0x45);
+    assert!(
+        h.rp_ack_sent_within(Duration::ZERO).is_none(),
+        "no RP-ACK for the report the store did not record"
+    );
+    let _ = &h.store;
+}
+
+/// Without a store, a delivery report is answered `200 OK` and never gets an
+/// RP-ACK.
+#[test]
+fn a_delivery_report_without_a_store_is_not_acknowledged() {
+    let mut h = SmsHarness::new();
+    h.outbox_record = OutboxRecorder::from_parts(
+        h.db_path.to_string_lossy().into_owned(),
+        "sms-test",
+        Transport::Vowifi,
+        Default::default(),
+        "127.0.0.1:9".parse().unwrap(),
+        Duration::from_millis(10),
+        None,
+    );
+    let control_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let report = rp_request_with_call_id(
+        &status_report_rp_data(0x44, 7, 0x00),
+        "status-report@example.test",
+    );
+    h.receive(control_addr, &report);
+    h.expect_ok(&report);
+    assert!(h.rp_ack_sent_within(Duration::ZERO).is_none());
 }
 
 /// A store that cannot take the row refuses the submission: nothing is sent

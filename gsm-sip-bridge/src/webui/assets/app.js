@@ -688,23 +688,46 @@
     };
   }
 
-  // How a sent SMS stands as a whole; resent parts are not shown.
-  var SEND = {
-    queued: ["info", "Queued"],
-    sending: ["info", "Sending"],
-    sent: ["ok", "Sent"],
-    failed: ["bad", "Not sent"]
+  // The one status the backend chose for a sent SMS (`status`): its send
+  // status until a delivery report says more. Resent parts are not shown.
+  var OUTBOX_STATUS = {
+    queued: ["info", "Queued", "Waiting for its turn: the line sends at most 4 parts of all its messages at once."],
+    sending: ["info", "Sending", "Some part is still being sent."],
+    sent: ["ok", "Sent", "The service centre took every part."],
+    failed: ["bad", "Not sent", "A part could not be sent."],
+    in_delivery: ["info", "In delivery", "Some delivery reports have arrived; the others are still awaited."],
+    delivered: ["ok", "Delivered", "Every part was reported delivered."],
+    partially_delivered: ["warn", "Partially delivered", "Only some parts were reported delivered; the rest failed or were not reported in time."],
+    undelivered: ["bad", "Undelivered", "No part was delivered."],
+    unknown: ["stale", "Unknown", "No delivery report arrived in time."]
   };
 
+  // The Discord notification of the delivery outcome, a post of its own
+  // after the send notification's. It exists once the outcome settled, and
+  // `pending` then means it is being posted.
+  var REPORT_FORWARD = {
+    sent: ["ok", "Report forwarded"],
+    failed: ["bad", "Report forward failed"],
+    pending: ["info", "Forwarding report"],
+    skipped: ["stale", "Report not forwarded"],
+    abandoned: ["bad", "Report forward abandoned"]
+  };
+
+  function statusBadge(m) {
+    var d = OUTBOX_STATUS[m.status] || ["stale", m.status, ""];
+    var text = d[1];
+    if (m.status === "partially_delivered") text += " " + m.parts_delivered + "/" + m.parts_total;
+    return el("span", { class: "badge " + d[0], text: text, title: d[2] });
+  }
+
   function outboxCard(m) {
-    var send = SEND[m.send_status] || ["stale", m.send_status];
     var fwd = FORWARD[m.forwarding_status] || ["stale", m.forwarding_status];
     var head = el("div", { class: "sms-head" },
       el("span", { class: "from", text: m.destination }),
       el("span", { text: "← " + m.module_id }),
       el("span", { class: "chip", text: TRANSPORT[m.transport] || m.transport }),
       el("span", { text: fmtTime(m.created_at) }),
-      el("span", { class: "badge " + send[0], text: send[1] }));
+      statusBadge(m));
     // Only a message split into several parts shows its part count.
     if (m.parts_total > 1) {
       head.appendChild(el("span", { class: "parts", text: m.parts_sent + "/" + m.parts_total + " parts sent" }));
@@ -715,6 +738,13 @@
     var unfinished = m.send_status === "queued" || m.send_status === "sending";
     if (!(unfinished && m.forwarding_status === "pending")) {
       head.appendChild(el("span", { class: "badge " + fwd[0], text: fwd[1] }));
+    }
+    // With SMS or the webhook off both notifications are skipped: one
+    // "Not forwarded" says it.
+    var notice = m.delivery_notice_status;
+    if (notice && !(notice === "skipped" && m.forwarding_status === "skipped")) {
+      var rep = REPORT_FORWARD[notice] || ["stale", notice];
+      head.appendChild(el("span", { class: "badge " + rep[0], text: rep[1] }));
     }
     var parts = [head, el("div", { class: "sms-body", text: m.body })];
     if (m.send_status === "failed" && m.send_error) {

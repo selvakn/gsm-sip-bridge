@@ -166,6 +166,7 @@ async fn forward_sms_embed_includes_instance_footer_and_phone_field() {
     let embed = captured_embed(&server).await;
     assert_eq!(embed["footer"]["text"], "gsm-sip-bridge · bridge-01");
     assert_eq!(field_value(&embed, "Phone"), Some("+919000000001"));
+    assert_eq!(field_value(&embed, "Category"), Some("sms_received"));
 }
 
 /// T012 (US1): dispatching a `ModuleLifecycle` event posts an embed
@@ -497,6 +498,7 @@ async fn forward_sms_late_payload_differs_only_by_prefix_and_field() {
                 "timestamp": "2026-08-11T00:00:00Z",
                 "color": 3447003,
                 "fields": [
+                    { "name": "Category", "value": "sms_received", "inline": true },
                     { "name": "Module", "value": "ec20-A1B2C3", "inline": true },
                     { "name": "Sender", "value": "+919000000000", "inline": true },
                     { "name": "Phone", "value": "+919000000001", "inline": true }

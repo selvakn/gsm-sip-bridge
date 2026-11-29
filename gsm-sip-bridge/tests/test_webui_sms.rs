@@ -248,6 +248,8 @@ fn seed_outbox(f: &Fixture) -> gsm_sip_bridge::store::StoreHandle {
                     transport: Transport::Volte,
                     parts_total: parts,
                     forwarding: on,
+                    status_reports: false,
+                    line_phone: None,
                 },
             )
             .unwrap(),
@@ -273,6 +275,15 @@ fn seed_outbox(f: &Fixture) -> gsm_sip_bridge::store::StoreHandle {
         )
         .unwrap();
     }
+    // The failed one asked for delivery reports, one of its parts arrived,
+    // and posting that outcome failed.
+    conn.execute(
+        "UPDATE sms_outbox SET delivery_status = 'partially_delivered', parts_delivered = 1, \
+             delivery_notice_status = 'failed' \
+         WHERE id = ?1",
+        [ids[2]],
+    )
+    .unwrap();
     store
 }
 
@@ -292,7 +303,24 @@ async fn the_outbox_lists_one_row_per_message_with_its_status_and_parts() {
     assert_eq!(items[0]["parts_sent"], 2);
     assert_eq!(items[0]["parts_total"], 3);
     assert_eq!(items[0]["forwarding_status"], "pending");
+    assert_eq!(items[0]["delivery_status"], "partially_delivered");
+    assert_eq!(items[0]["parts_delivered"], 1);
+    assert_eq!(
+        items[0]["status"], "partially_delivered",
+        "a delivery report says more than the send outcome"
+    );
+    assert_eq!(items[0]["delivery_notice_status"], "failed");
+    assert!(
+        items[1]["delivery_notice_status"].is_null(),
+        "no delivery outcome to post"
+    );
+    assert_eq!(items[1]["status"], "sent");
+    assert_eq!(items[2]["status"], "sending");
     assert_eq!(items[1]["send_status"], "sent");
+    assert!(
+        items[1]["delivery_status"].is_null(),
+        "sent without asking for a report"
+    );
     assert_eq!(items[1]["parts_total"], 1);
     assert_eq!(items[2]["send_status"], "sending");
     assert_eq!(items[2]["parts_sent"], 1);

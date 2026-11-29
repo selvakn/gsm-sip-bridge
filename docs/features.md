@@ -92,7 +92,12 @@ re-bridging audio the modem has already decoded.
   sending off along with the rest of SMS. Each message is one row in the
   store's `sms_outbox` table, with its outcome and how many parts were
   confirmed, and the outcome is posted to the SMS Discord webhook like a
-  received text.
+  received text. With `[sms].request_status_reports` (on by default) the service centre's
+  delivery reports are collected per part, apart from the send status; once
+  every part is sent and a report has arrived, the SMS Outbox shows the
+  message in delivery, then delivered, partially delivered
+  (`n/N` parts), undelivered, or unknown when no report came in time, and
+  that outcome is posted to the SMS Discord webhook.
 - SQLite store: calls (caller ID, line, duration, outcome), received and sent SMS, card slots and
   per-slot network mode. sqlite-web is included for read-only browsing.
 - Discord webhooks: SMS as embeds, plus alerts for module/SIM lifecycle,

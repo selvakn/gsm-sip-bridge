@@ -85,10 +85,22 @@
 //! ([`Outbox::take_events`]): a message's first part about to go out (it is
 //! `sending` from then on, no longer `queued`: at most
 //! [`MAX_PARTS_IN_FLIGHT`] parts of all the line's messages are out at once,
-//! so a message may wait its turn), a part confirmed, and a message finished,
-//! sent or given up. The parts themselves live only in memory: a restart loses
+//! so a message may wait its turn), a part first sent (when the message asks
+//! for delivery reports), a part confirmed, and a message finished, sent or
+//! given up. The parts themselves live only in memory: a restart loses
 //! whatever was still unconfirmed, and the next agent marks those rows failed
 //! (`store::sms_outbox::fail_interrupted`).
+//!
+//! # Delivery reports
+//!
+//! With `[sms].request_status_reports` on when a message is prepared, each of
+//! its parts asks the service centre for an SMS-STATUS-REPORT (TP-SRR). Each
+//! part is reported with its TP-MR when it is first sent
+//! ([`OutboxEvent::PartSubmitted`]), so the store can match a report to it
+//! even when the report overtakes the part's RP-ACK, and again when it is
+//! confirmed ([`OutboxEvent::PartAccepted`]) (`store::sms_delivery`). The
+//! reports themselves may come back long after the message has left memory,
+//! so they go to the store, not here.
 
 use super::sms_counter::TpMrWriter;
 use crate::ims::sms_codec::PhoneNumber;
@@ -181,6 +193,7 @@ pub(crate) struct Prepared {
     destination: PhoneNumber,
     text: String,
     parts: Vec<SubmitPart>,
+    status_reports: bool,
 }
 
 impl Prepared {
@@ -195,6 +208,11 @@ impl Prepared {
     pub(crate) fn text(&self) -> &str {
         &self.text
     }
+
+    /// Its parts will ask for delivery reports.
+    pub(crate) fn status_reports(&self) -> bool {
+        self.status_reports
+    }
 }
 
 /// What the store must record, in the order it happened.
@@ -207,6 +225,14 @@ pub(crate) enum OutboxEvent {
     /// parts are now confirmed. A part confirmed again after a resend is not
     /// counted twice.
     Progress { id: i64, parts_sent: u32 },
+    /// Part `part` (1-based) of message `id`, which asked for delivery
+    /// reports, was sent for the first time with `tp_mr`, which every
+    /// retransmission repeats and its report will name it by.
+    PartSubmitted { id: i64, part: u32, tp_mr: u8 },
+    /// The service centre took part `part` (1-based) of message `id`, which
+    /// asked for delivery reports; its report will name it by `tp_mr`.
+    /// Precedes the part's `Progress`.
+    PartAccepted { id: i64, part: u32, tp_mr: u8 },
     /// Message `id` left memory: every part confirmed, or given up.
     Finished(Finished),
 }
@@ -292,6 +318,8 @@ struct Message {
     failed: Option<String>,
     /// Some part has been handed to the network ([`OutboxEvent::Started`]).
     started: bool,
+    /// Every part asks for a delivery report (TP-SRR).
+    status_reports: bool,
 }
 
 impl Message {
@@ -306,6 +334,23 @@ impl Message {
             .filter(|p| p.state == PartState::Confirmed)
             .count();
         u32::try_from(n).unwrap_or(u32::MAX)
+    }
+
+    /// Marks part `index` confirmed and records it in `events`.
+    fn confirm(&mut self, index: usize, events: &mut Vec<OutboxEvent>) {
+        self.parts[index].state = PartState::Confirmed;
+        // A confirmed part was sent, so it has its TP-MR.
+        if let (true, Some(tp_mr)) = (self.status_reports, self.parts[index].tp_mr) {
+            events.push(OutboxEvent::PartAccepted {
+                id: self.id,
+                part: u32::try_from(index + 1).unwrap_or(u32::MAX),
+                tp_mr,
+            });
+        }
+        events.push(OutboxEvent::Progress {
+            id: self.id,
+            parts_sent: self.confirmed(),
+        });
     }
 
     fn finished(&self, error: Option<String>) -> OutboxEvent {
@@ -344,6 +389,9 @@ pub(crate) struct Outbox {
     /// is refused, not queued: the submitter is told so, and nothing grows
     /// without bound behind a slow network.
     capacity: usize,
+    /// `[sms].request_status_reports`: messages prepared from now on ask for
+    /// delivery reports.
+    status_reports: bool,
 }
 
 impl Outbox {
@@ -356,6 +404,7 @@ impl Outbox {
         Self {
             rp_ack_timeout,
             capacity,
+            status_reports: false,
             messages: VecDeque::new(),
             smsc: None,
             events: Vec::new(),
@@ -382,6 +431,12 @@ impl Outbox {
             self.next_tp_mr = last_used.wrapping_add(1);
         }
         self.tp_mr_writer = writer;
+    }
+
+    /// Asks for delivery reports on the messages prepared from now on
+    /// (`[sms].request_status_reports`).
+    pub(crate) fn set_status_reports(&mut self, on: bool) {
+        self.status_reports = on;
     }
 
     /// Keeps the service centre in step with the registration, which reads
@@ -441,6 +496,7 @@ impl Outbox {
             destination,
             text: text.to_string(),
             parts,
+            status_reports: self.status_reports,
         })
     }
 
@@ -456,6 +512,7 @@ impl Outbox {
             destination,
             text,
             parts,
+            status_reports,
         } = prepared;
         let parts: Vec<Part> = parts
             .into_iter()
@@ -485,6 +542,7 @@ impl Outbox {
             parts,
             failed: None,
             started: false,
+            status_reports,
         });
         accepted
     }
@@ -578,11 +636,23 @@ impl Outbox {
                         tp_mr
                     }
                 };
-                let tpdu =
-                    encode_sms_submit(&part.body, &message.destination, tp_mr, reject_duplicates);
+                let tpdu = encode_sms_submit(
+                    &part.body,
+                    &message.destination,
+                    tp_mr,
+                    reject_duplicates,
+                    message.status_reports,
+                );
                 let rp_data = build_rp_data_submit(rp_mr, smsc, &tpdu);
                 match send(smsc, &rp_data) {
                     Some(call_id) => {
+                        if message.status_reports && part.rp_mrs.is_empty() {
+                            self.events.push(OutboxEvent::PartSubmitted {
+                                id: message.id,
+                                part: u32::try_from(index + 1).unwrap_or(u32::MAX),
+                                tp_mr,
+                            });
+                        }
                         part.rp_mrs.push(rp_mr);
                         remembered.push(rp_mr);
                         tracing::info!(
@@ -682,11 +752,7 @@ impl Outbox {
             // waiting for its retry, which would only be refused again.
             match answer {
                 SubmitAnswer::Ack { .. } => {
-                    message.parts[index].state = PartState::Confirmed;
-                    self.events.push(OutboxEvent::Progress {
-                        id: message.id,
-                        parts_sent: message.confirmed(),
-                    });
+                    message.confirm(index, &mut self.events);
                     tracing::info!(
                         sms_id = message.id,
                         part = %message.label(index),
@@ -726,11 +792,7 @@ impl Outbox {
         );
         match answer {
             SubmitAnswer::Ack { .. } => {
-                message.parts[index].state = PartState::Confirmed;
-                self.events.push(OutboxEvent::Progress {
-                    id: message.id,
-                    parts_sent: message.confirmed(),
-                });
+                message.confirm(index, &mut self.events);
                 tracing::info!(
                     sms_id = message.id,
                     part = %message.label(index),
@@ -742,11 +804,7 @@ impl Outbox {
                 tp_fcs: Some(TP_FCS_DUPLICATE_SM),
                 ..
             } if carried_rd => {
-                message.parts[index].state = PartState::Confirmed;
-                self.events.push(OutboxEvent::Progress {
-                    id: message.id,
-                    parts_sent: message.confirmed(),
-                });
+                message.confirm(index, &mut self.events);
                 tracing::info!(
                     sms_id = message.id,
                     part = %message.label(index),
@@ -1488,6 +1546,114 @@ mod tests {
             refused.starts_with("2 messages are already waiting"),
             "{refused}"
         );
+    }
+
+    #[test]
+    fn a_message_asking_for_reports_names_each_confirmed_part_by_its_tp_mr() {
+        let mut o = outbox();
+        o.set_status_reports(true);
+        let now = Instant::now();
+        let accepted = o.submit("+919000000001", &"x".repeat(200), now).unwrap();
+        let mut sent = Vec::new();
+        service(&mut o, now, &mut sent, true);
+        for s in &sent {
+            assert_eq!(tpdu(&s.rp_data)[0] & 0x20, 0x20, "TP-SRR on every part");
+        }
+        let tp_mr_1 = tpdu(&sent[0].rp_data)[1];
+        let tp_mr_2 = tpdu(&sent[1].rp_data)[1];
+        assert_eq!(
+            o.take_events(),
+            vec![
+                OutboxEvent::Started { id: accepted.id },
+                OutboxEvent::PartSubmitted {
+                    id: accepted.id,
+                    part: 1,
+                    tp_mr: tp_mr_1,
+                },
+                OutboxEvent::PartSubmitted {
+                    id: accepted.id,
+                    part: 2,
+                    tp_mr: tp_mr_2,
+                },
+            ],
+            "each part is named before any report on it can come"
+        );
+        assert!(o.on_rp_answer(
+            SubmitAnswer::Ack {
+                rp_mr: rp_mr(&sent[1].rp_data)
+            },
+            now
+        ));
+        assert_eq!(
+            o.take_events(),
+            vec![
+                OutboxEvent::PartAccepted {
+                    id: accepted.id,
+                    part: 2,
+                    tp_mr: tp_mr_2,
+                },
+                OutboxEvent::Progress {
+                    id: accepted.id,
+                    parts_sent: 1,
+                },
+            ]
+        );
+
+        // Switched off: the next message asks for nothing, the first still does.
+        o.set_status_reports(false);
+        let plain_id = o.submit("+919000000001", "Hi", now).unwrap().id;
+        let mut more = Vec::new();
+        service(&mut o, now, &mut more, true);
+        assert_eq!(
+            o.take_events(),
+            vec![OutboxEvent::Started { id: plain_id }],
+            "a part asking for no report is not recorded for one"
+        );
+        let plain = more
+            .iter()
+            .find(|s| tpdu(&s.rp_data)[0] & 0x20 == 0)
+            .expect("the new message goes out without TP-SRR");
+        assert!(o.on_rp_answer(
+            SubmitAnswer::Ack {
+                rp_mr: rp_mr(&plain.rp_data)
+            },
+            now
+        ));
+        assert!(
+            !o.take_events()
+                .iter()
+                .any(|e| matches!(e, OutboxEvent::PartAccepted { .. })),
+            "a message sent without the request awaits no report"
+        );
+    }
+
+    #[test]
+    fn a_resent_part_is_recorded_for_its_report_once() {
+        let mut o = outbox();
+        o.set_status_reports(true);
+        let start = Instant::now();
+        let accepted = o.submit("+919000000001", "Hi", start).unwrap();
+        let mut sent = Vec::new();
+        service(&mut o, start, &mut sent, true);
+        let tp_mr = tpdu(&sent[0].rp_data)[1];
+        assert_eq!(
+            o.take_events(),
+            vec![
+                OutboxEvent::Started { id: accepted.id },
+                OutboxEvent::PartSubmitted {
+                    id: accepted.id,
+                    part: 1,
+                    tp_mr,
+                },
+            ]
+        );
+        // No answer: the part times out and goes out again after its backoff.
+        let later = start + SIP_ANSWER_TIMEOUT + RETRY_MAX_BACKOFF;
+        service(&mut o, start + SIP_ANSWER_TIMEOUT, &mut sent, true);
+        service(&mut o, later, &mut sent, true);
+        assert_eq!(sent.len(), 2, "resent once");
+        assert_eq!(tpdu(&sent[1].rp_data)[1], tp_mr, "with the same TP-MR");
+        assert!(o.take_events().is_empty(), "already recorded");
     }
 
     #[test]

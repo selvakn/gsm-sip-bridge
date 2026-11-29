@@ -1097,18 +1097,23 @@ pub(crate) fn serve_inbound(p: InboundParams) -> BridgeResult<()> {
         outbox.set_smsc(session.smsc());
         let (last_used, writer) = sim_sms_counter(&session, reg_cfg, modem_lock.clone());
         outbox.continue_sim_counter(last_used, writer);
+        outbox.set_status_reports(app_config.sms.request_status_reports);
     }
     // Each message is one `sms_outbox` row. Whatever a previous agent of this
     // line was still sending died with it: settle those rows first.
-    let outbox_record = Arc::new(OutboxRecorder::new(
-        app_config,
-        card_id,
-        transport,
-        control_addr,
-        CONTROL_TIMEOUT,
-        obs.store_sender(),
-    ));
+    let outbox_record = Arc::new(
+        OutboxRecorder::new(
+            app_config,
+            card_id,
+            transport,
+            control_addr,
+            CONTROL_TIMEOUT,
+            obs.store_sender(),
+        )
+        .with_line_status(Arc::clone(&status)),
+    );
     outbox_record.fail_interrupted();
+    let report_acks = ReportAcks::default();
     {
         let status_for_listener = status.clone();
         let sms_intake = SmsIntake {
@@ -1151,6 +1156,7 @@ pub(crate) fn serve_inbound(p: InboundParams) -> BridgeResult<()> {
             reassembly: &reassembly,
             outbox: &outbox,
             outbox_record: &outbox_record,
+            report_acks: &report_acks,
             sms_delivery_report,
             sms_report_pcscf_route,
             // Still read from `[vowifi]` on both paths deliberately, unlike
@@ -1520,6 +1526,52 @@ fn decode_pdu_body(req: &SipRequest) -> Option<crate::ims::sms_pdu::DecodedRp> {
     }
 }
 
+/// The line's own number from its registration (`P-Associated-URI`), sent
+/// with a received SMS for its notification's `Phone` field.
+fn line_phone(p: &DispatchParams) -> Option<String> {
+    p.status
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .msisdn
+        .clone()
+        .filter(|n| !n.trim().is_empty())
+}
+
+/// Answers an inbound RP-DATA that is not a message to relay (a delivery
+/// report on an SMS we sent, or a TPDU we do not read): `200 OK` to the
+/// `MESSAGE`, then the RP-ACK the RP layer is owed. The envelope itself was
+/// received — without the RP-ACK the network retains or retries it (PR
+/// review, 2026-08-27).
+fn acknowledge_rp_data(
+    session: &mut crate::ims::RegisteredSession,
+    p: &DispatchParams,
+    reports: &mut ReportsInFlight,
+    req: &SipRequest,
+    sink: &SipSink,
+    rp_mr: u8,
+    what: &str,
+) {
+    respond(
+        sink,
+        &format!("200 OK (MESSAGE, {what})"),
+        &build_200_ok_message(req, &random_hex(4)),
+    );
+    if let Some(ipsmgw) = header_uri(req, "P-Asserted-Identity").or_else(|| header_uri(req, "From"))
+    {
+        reports.record(send_sms_delivery_report(
+            session,
+            &ipsmgw,
+            &crate::ims::sms_pdu::build_rp_ack(rp_mr),
+            inbound_call_id(req),
+            p.sms_report_pcscf_route,
+        ));
+    } else {
+        tracing::warn!(
+            "no P-Asserted-Identity or From URI on an SMS MESSAGE; cannot address an RP-ACK"
+        );
+    }
+}
+
 /// Handles an inbound SIP `MESSAGE` (RFC 3428) — the carrier's VoWiFi/IMS
 /// transport for SMS, the counterpart to `AT+CMTI`/`AT+CMGR` in the
 /// circuit-switched flow — and relays it to Agent B over the control channel
@@ -1676,10 +1728,62 @@ fn handle_message(
             );
             return;
         }
+        // A delivery report on an SMS this line sent with TP-SRR set. The
+        // store matches it to its part, whatever `[sms].request_status_reports`
+        // says now (`store::sms_delivery`). The `200 OK` answers the SIP
+        // transaction at once; the RP-ACK goes only once the store has
+        // recorded the report, when the writer hands it back to the dispatch
+        // loop ([`send_recorded_report_acks`]), so a report the store did not
+        // record is sent again rather than acknowledged. A report on an
+        // SMS-COMMAND is not ours (this line never sends one): it is
+        // acknowledged at once.
+        Some(crate::ims::sms_pdu::DecodedRp::StatusReport { rp_mr, report }) => {
+            tracing::info!(
+                rp_mr,
+                tp_mr = report.tp_mr,
+                recipient = %report.recipient,
+                tp_status = format_args!("0x{:02X}", report.tp_status),
+                for_command = report.for_command,
+                "received a delivery report on a sent SMS"
+            );
+            if report.for_command {
+                acknowledge_rp_data(session, p, reports, req, sink, rp_mr, "status report");
+                return;
+            }
+            respond(
+                sink,
+                "200 OK (MESSAGE, status report)",
+                &build_200_ok_message(req, &random_hex(4)),
+            );
+            let ack = match header_uri(req, "P-Asserted-Identity")
+                .or_else(|| header_uri(req, "From"))
+            {
+                Some(ipsmgw) => Some(crate::store::sms_delivery::ReportAck {
+                    rp_mr,
+                    ipsmgw,
+                    in_reply_to: inbound_call_id(req).map(str::to_string),
+                }),
+                None => {
+                    tracing::warn!(
+                        "no P-Asserted-Identity or From URI on an SMS MESSAGE; cannot address an RP-ACK"
+                    );
+                    None
+                }
+            };
+            p.outbox_record.status_report(
+                report.tp_mr,
+                report.recipient,
+                report.tp_status,
+                crate::ims::sms_pdu::sc_timestamp_unix(&report.scts),
+                ack,
+                &p.report_acks.tx,
+            );
+            return;
+        }
         // specs/045 SMS-02: the RP-DATA was fine, but its TPDU isn't
-        // SMS-DELIVER (an SMS-SUBMIT-REPORT or SMS-STATUS-REPORT) —
-        // recognized, not garbled, and still owed an RP-ACK (the RP-DATA
-        // itself was received), never relayed as text.
+        // SMS-DELIVER (an SMS-SUBMIT-REPORT, or an SMS-STATUS-REPORT too short
+        // to read) — recognized, not garbled, and still owed an RP-ACK (the
+        // RP-DATA itself was received), never relayed as text.
         Some(crate::ims::sms_pdu::DecodedRp::UnsupportedTpdu { rp_mr, kind }) => {
             tracing::info!(
                 sender = %sender,
@@ -1687,31 +1791,7 @@ fn handle_message(
                 kind = ?kind,
                 "received a non-SMS-DELIVER TPDU on the SMS transport; not a deliverable message"
             );
-            respond(
-                sink,
-                "200 OK (MESSAGE, non-deliver TPDU)",
-                &build_200_ok_message(req, &random_hex(4)),
-            );
-            // The RP-DATA envelope itself was still received (just not a
-            // deliverable message) — it still owes the network an RP-ACK,
-            // the same as a genuinely decoded message would (PR review,
-            // 2026-08-27). Without this the network never sees the RP layer
-            // acknowledged and retains or retries the RP-DATA.
-            if let Some(ipsmgw) =
-                header_uri(req, "P-Asserted-Identity").or_else(|| header_uri(req, "From"))
-            {
-                reports.record(send_sms_delivery_report(
-                    session,
-                    &ipsmgw,
-                    &crate::ims::sms_pdu::build_rp_ack(rp_mr),
-                    inbound_call_id(req),
-                    p.sms_report_pcscf_route,
-                ));
-            } else {
-                tracing::warn!(
-                    "no P-Asserted-Identity or From URI on an SMS MESSAGE; cannot address an RP-ACK"
-                );
-            }
+            acknowledge_rp_data(session, p, reports, req, sink, rp_mr, "non-deliver TPDU");
             return;
         }
         // specs/045 SMS-03: the TPDU claimed to be SMS-DELIVER but couldn't
@@ -1923,6 +2003,7 @@ fn handle_message(
         sender: sender.clone(),
         body,
         received_at: jiff::Timestamp::now().to_string(),
+        line_phone: line_phone(p),
     };
     let relayed = match TcpStream::connect_timeout(&p.control_addr, CONTROL_TIMEOUT) {
         Ok(mut control) => match write_msg(&mut control, &msg) {
@@ -2038,6 +2119,7 @@ fn deliver_flushed_part(p: &DispatchParams, part: &crate::volte::sms::QueuedFlus
         sender: sender.to_string(),
         body,
         received_at: jiff::Timestamp::now().to_string(),
+        line_phone: line_phone(p),
     };
     match TcpStream::connect_timeout(&p.control_addr, CONTROL_TIMEOUT) {
         Ok(mut control) => match write_msg(&mut control, &msg) {
@@ -2190,6 +2272,44 @@ fn drive_outbox(session: &mut crate::ims::RegisteredSession, p: &DispatchParams)
     });
 }
 
+/// The RP-ACKs owed for the delivery reports this line received: the store
+/// writer sends each back on `tx` once its report is recorded
+/// (`StoreCommand::RecordStatusReport`), and the dispatch loop sends them
+/// ([`send_recorded_report_acks`]).
+struct ReportAcks {
+    tx: crossbeam_channel::Sender<crate::store::sms_delivery::ReportAck>,
+    rx: crossbeam_channel::Receiver<crate::store::sms_delivery::ReportAck>,
+}
+
+impl Default for ReportAcks {
+    fn default() -> Self {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        Self { tx, rx }
+    }
+}
+
+/// Sends the RP-ACKs the store writer has handed back, each for a delivery
+/// report it has recorded ([`ReportAcks`]), built from `session` as it is now
+/// like every other request. Every pass, so a report waits for its RP-ACK the
+/// store write and at most one pass; while the loop is parked in a blocking
+/// handler it waits longer, and a service centre that gives up sends the
+/// report again, which matches nothing new and is acknowledged.
+fn send_recorded_report_acks(
+    session: &mut crate::ims::RegisteredSession,
+    p: &DispatchParams,
+    reports: &mut ReportsInFlight,
+) {
+    for ack in p.report_acks.rx.try_iter() {
+        reports.record(send_sms_delivery_report(
+            session,
+            &ack.ipsmgw,
+            &crate::ims::sms_pdu::build_rp_ack(ack.rp_mr),
+            ack.in_reply_to.as_deref(),
+            p.sms_report_pcscf_route,
+        ));
+    }
+}
+
 /// Runs `f` on the outbox, then — with the lock released — records what it
 /// reported: confirmed parts and finished messages (`sms_outbox_record`).
 fn with_outbox<T>(p: &DispatchParams, f: impl FnOnce(&mut Outbox) -> T) -> T {
@@ -2300,6 +2420,9 @@ struct DispatchParams<'a> {
     /// Records what `outbox` reports in `sms_outbox` and hands each outcome
     /// to Agent B ([`with_outbox`]).
     outbox_record: &'a OutboxRecorder,
+    /// RP-ACKs for delivery reports the store has recorded, sent every pass
+    /// ([`send_recorded_report_acks`]).
+    report_acks: &'a ReportAcks,
     /// See `config::VowifiConfig::sms_delivery_report`; consumed by
     /// [`acknowledge`].
     sms_delivery_report: bool,
@@ -3111,6 +3234,7 @@ fn dispatch_loop(
         if st.held.is_empty() {
             drive_outbox(session, p);
         }
+        send_recorded_report_acks(session, p, &mut st.reports);
 
         // Poll fast enough to notice a PBX-side hangup promptly while a call is
         // up — or a caller hangup / veth leg while an origination is in flight

@@ -75,6 +75,9 @@ SELECT * FROM recent_sms;
 -- Sent SMS with their outcome and part counts
 SELECT * FROM sms_outbox ORDER BY id DESC LIMIT 20;
 
+-- Parts of sent SMS still awaiting a delivery report
+SELECT * FROM sms_outbox_parts ORDER BY outbox_id DESC, part;
+
 -- Calls by module
 SELECT * FROM calls WHERE module_id = 'ec20-A1B2C3' ORDER BY id DESC LIMIT 20;
 

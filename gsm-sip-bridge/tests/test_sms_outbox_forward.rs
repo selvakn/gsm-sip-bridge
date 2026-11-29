@@ -57,6 +57,8 @@ impl Rig {
             retry_interval_sec: 3600,
             retry_max_age_sec: 7 * 86_400,
             outbox_capacity: gsm_sip_bridge::config::DEFAULT_SMS_OUTBOX_CAPACITY,
+            request_status_reports: false,
+            status_report_timeout_sec: 7 * 86_400,
         };
         let client = DiscordClient::new(Secret::new(self.server.uri()), "test".into()).unwrap();
         SmsForwarder::new(client, &cfg, HashMap::new())
@@ -93,6 +95,8 @@ impl Rig {
                 transport: Transport::Vowifi,
                 parts_total: parts,
                 forwarding: ON,
+                status_reports: false,
+                line_phone: None,
             },
         )
         .unwrap();
@@ -178,6 +182,13 @@ async fn a_sent_message_is_posted_once_and_recorded() {
     assert_eq!(bodies.len(), 1);
     let b = &bodies[0];
     assert_eq!(embed(b)["title"], "SMS to +919000000001 sent");
+    assert_eq!(field(b, "Category"), Some("sms_send"));
+    assert_eq!(field(b, "Status"), Some("sent"));
+    assert_eq!(
+        field(b, "SMS ID"),
+        Some(id.to_string().as_str()),
+        "the id the sender was given"
+    );
     assert_eq!(embed(b)["description"], "Привет");
     assert_eq!(field(b, "To"), Some("+919000000001"));
     assert_eq!(field(b, "Phone"), Some("+919000000000"));
@@ -212,6 +223,9 @@ async fn a_failed_post_is_retried_by_the_sweep_as_late() {
     assert_eq!(bodies.len(), 1);
     let b = &bodies[0];
     assert_eq!(embed(b)["title"], "[Late] SMS to +919000000001 not sent");
+    assert_eq!(field(b, "Category"), Some("sms_send"));
+    assert_eq!(field(b, "Status"), Some("failed"));
+    assert_eq!(field(b, "SMS ID"), Some(id.to_string().as_str()));
     assert_eq!(field(b, "Parts sent"), Some("2"));
     assert_eq!(field(b, "Parts total"), Some("3"));
     assert_eq!(field(b, "Error"), Some("part 3/3: refused"));
@@ -259,4 +273,147 @@ async fn without_a_client_the_notification_is_skipped_not_left_pending() {
     rig.forward(&store, None, id).await;
     assert_eq!(rig.forwarding(id).0, "skipped");
     assert!(rig.bodies().await.is_empty());
+}
+
+/// The settled delivery outcome, as the supervisor posts it: title, colour and
+/// `Parts delivered`, and the late form of a retry.
+#[tokio::test]
+async fn a_delivery_outcome_is_posted_with_its_parts_and_late_when_retried() {
+    use gsm_sip_bridge::store::sms_delivery::{DeliveryNotice, DeliveryStatus};
+    let rig = Rig::new().await;
+    rig.respond(204).await;
+    let client = DiscordClient::new(Secret::new(rig.server.uri()), "test".into()).unwrap();
+    let mut notice = DeliveryNotice {
+        id: 7,
+        module_id: "line-a".into(),
+        destination: "+919000000001".into(),
+        body: "Hello".into(),
+        created_at: "2026-11-22T10:00:00Z".into(),
+        settled_at: "2026-11-22T10:05:00Z".into(),
+        status: DeliveryStatus::PartiallyDelivered,
+        parts_delivered: 2,
+        parts_total: 3,
+        attempts: 0,
+        line_phone: None,
+    };
+    client
+        .forward_sms_delivery(&notice, Some("+919000000000"), false)
+        .await
+        .unwrap();
+    notice.status = DeliveryStatus::Unknown;
+    notice.parts_delivered = 0;
+    client
+        .forward_sms_delivery(&notice, None, true)
+        .await
+        .unwrap();
+
+    let bodies = rig.bodies().await;
+    assert_eq!(bodies.len(), 2);
+    let first = &bodies[0];
+    assert_eq!(
+        embed(first)["title"],
+        "SMS to +919000000001 partially delivered (2/3)"
+    );
+    assert_eq!(field(first, "Category"), Some("sms_delivery"));
+    assert_eq!(field(first, "Status"), Some("partially_delivered"));
+    assert_eq!(field(first, "SMS ID"), Some("7"));
+    assert_eq!(field(first, "Parts delivered"), Some("2"));
+    assert_eq!(field(first, "Parts total"), Some("3"));
+    assert_eq!(field(first, "Phone"), Some("+919000000000"));
+    assert_eq!(embed(first)["timestamp"], "2026-11-22T10:05:00Z");
+    assert_eq!(field(first, "Originally settled"), None);
+    let late = &bodies[1];
+    assert_eq!(
+        embed(late)["title"],
+        "[Late] SMS to +919000000001 delivery unknown"
+    );
+    assert_eq!(field(late, "Status"), Some("unknown"));
+    assert_eq!(field(late, "SMS ID"), Some("7"));
+    assert_eq!(
+        field(late, "Originally settled"),
+        Some("2026-11-22T10:05:00Z")
+    );
+}
+
+/// Agent B posts a delivery outcome the line's agent claimed and handed it,
+/// and records the attempt, releasing the claim.
+#[tokio::test]
+async fn agent_b_posts_a_handed_delivery_outcome_and_releases_its_claim() {
+    use gsm_sip_bridge::sms::forward_delivery_notice;
+    use gsm_sip_bridge::store::sms_delivery::{self, StatusReport};
+    let rig = Rig::new().await;
+    let store = StoreHandle::open(&rig.db).unwrap();
+    rig.respond(204).await;
+    let conn = rig.conn();
+    let id = sms_outbox::insert(
+        &conn,
+        &NewOutboxSms {
+            module_id: "line-a".into(),
+            destination: "+919000000001".into(),
+            body: "Hello".into(),
+            created_at: "2027-01-15T08:00:00Z".into(), // 1_800_000_000
+            transport: Transport::Vowifi,
+            parts_total: 1,
+            forwarding: ON,
+            status_reports: true,
+            line_phone: Some("+919000000000".into()),
+        },
+    )
+    .unwrap();
+    sms_delivery::record_accepted_part(&conn, id, 1, 42, 1_800_000_001).unwrap();
+    sms_outbox::finish(
+        &conn,
+        &Completion {
+            id,
+            status: SendStatus::Sent,
+            parts_sent: 1,
+            error: None,
+            completed_at: "2026-11-16T10:00:05Z".into(),
+            forwarding: ON,
+        },
+        1_800_000_005,
+    )
+    .unwrap();
+    sms_delivery::record_report(
+        &conn,
+        &StatusReport {
+            module_id: "line-a".into(),
+            transport: Transport::Vowifi,
+            tp_mr: 42,
+            recipient: "+919000000001".into(),
+            tp_status: 0,
+            sc_timestamp: None,
+        },
+        1_800_000_010,
+        sms_delivery::Notice::Claim,
+    )
+    .unwrap();
+    let notice = sms_delivery::notice(&conn, id).unwrap().unwrap();
+
+    forward_delivery_notice(
+        &tokio::runtime::Handle::current(),
+        store.sender(),
+        Some(rig.forwarder()),
+        notice,
+        Some("+919000000000".into()),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let state = |c: &Connection| -> (String, Option<i64>) {
+        c.query_row(
+            "SELECT delivery_notice_status, delivery_notice_claimed_until FROM sms_outbox WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    while state(&conn).0 == "pending" && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(state(&conn), ("sent".to_string(), None));
+    let bodies = rig.bodies().await;
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(embed(&bodies[0])["title"], "SMS to +919000000001 delivered");
+    assert_eq!(field(&bodies[0], "Status"), Some("delivered"));
+    assert_eq!(field(&bodies[0], "Phone"), Some("+919000000000"));
+    assert_eq!(field(&bodies[0], "SMS ID"), Some(id.to_string().as_str()));
 }

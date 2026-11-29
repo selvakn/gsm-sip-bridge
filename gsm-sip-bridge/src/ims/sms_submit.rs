@@ -155,21 +155,27 @@ fn ucs2_chunks(text: &str) -> Vec<Vec<u16>> {
 ///   the SC already took an earlier copy (only our acknowledgement was lost),
 ///   it refuses this one with TP-FCS `0xC5` instead of delivering the text
 ///   twice, and the caller reads that as confirmation.
+/// - `status_report` — TP-SRR (§9.2.3.5): ask the SC for an
+///   SMS-STATUS-REPORT on this part once it is delivered or given up on
+///   (`[sms].request_status_reports`).
 ///
-/// No validity period (TP-VPF 00: the SC's default), no status report
-/// requested, no reply path.
+/// No validity period (TP-VPF 00: the SC's default), no reply path.
 pub(crate) fn encode_sms_submit(
     part: &SubmitPart,
     destination: &PhoneNumber,
     tp_mr: u8,
     reject_duplicates: bool,
+    status_report: bool,
 ) -> Vec<u8> {
     let udh = part.concat.map(encode_concatenation_udh);
-    // First octet: TP-MTI 01 (SMS-SUBMIT), TP-RD bit 2, TP-VPF 00, TP-SRR 0,
-    // TP-UDHI bit 6, TP-RP 0.
+    // First octet: TP-MTI 01 (SMS-SUBMIT), TP-RD bit 2, TP-VPF 00, TP-SRR
+    // bit 5, TP-UDHI bit 6, TP-RP 0.
     let mut first = 0x01;
     if reject_duplicates {
         first |= 0x04;
+    }
+    if status_report {
+        first |= 0x20;
     }
     if udh.is_some() {
         first |= 0x40;
@@ -260,7 +266,7 @@ mod tests {
         let parts = split_text(text, 0x42).unwrap();
         let joined = parts
             .iter()
-            .map(|p| read_back(&encode_sms_submit(p, &dest(), 7, false)).1)
+            .map(|p| read_back(&encode_sms_submit(p, &dest(), 7, false, false)).1)
             .collect();
         (parts, joined)
     }
@@ -270,7 +276,7 @@ mod tests {
         let parts = split_text("Hello", 1).unwrap();
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0].concat, None);
-        let tpdu = encode_sms_submit(&parts[0], &dest(), 0x10, false);
+        let tpdu = encode_sms_submit(&parts[0], &dest(), 0x10, false, false);
         // SMS-SUBMIT, TP-MR, TP-DA (12 digits, international), PID, DCS, UDL.
         assert_eq!(&tpdu[..4], &[0x01, 0x10, 12, 0x91]);
         assert_eq!(&tpdu[10..13], &[0x00, DCS_GSM7, 5]);
@@ -302,7 +308,7 @@ mod tests {
         };
         assert_eq!(first.len(), GSM7_CONCAT_SEPTETS);
         // The full TP-UD of a full part is exactly 140 octets.
-        let tpdu = encode_sms_submit(&parts[0], &dest(), 1, false);
+        let tpdu = encode_sms_submit(&parts[0], &dest(), 1, false, false);
         assert_eq!(tpdu[12], 160);
         assert_eq!(tpdu.len() - 13, 140);
     }
@@ -339,7 +345,7 @@ mod tests {
             panic!("UCS-2 text must stay UCS-2");
         };
         assert_eq!(first.len(), UCS2_CONCAT_UNITS);
-        let tpdu = encode_sms_submit(&parts[0], &dest(), 1, false);
+        let tpdu = encode_sms_submit(&parts[0], &dest(), 1, false, false);
         assert_eq!(tpdu.len() - 13, 140);
     }
 
@@ -358,12 +364,22 @@ mod tests {
     #[test]
     fn a_retransmission_sets_reject_duplicates_and_keeps_its_reference() {
         let parts = split_text("Hi", 0).unwrap();
-        let first = encode_sms_submit(&parts[0], &dest(), 9, false);
-        let again = encode_sms_submit(&parts[0], &dest(), 9, true);
+        let first = encode_sms_submit(&parts[0], &dest(), 9, false, false);
+        let again = encode_sms_submit(&parts[0], &dest(), 9, true, false);
         assert_eq!(first[0] & 0x04, 0);
         assert_eq!(again[0] & 0x04, 0x04);
         assert_eq!(first[1], again[1]);
         assert_eq!(&first[2..], &again[2..]);
+    }
+
+    #[test]
+    fn a_status_report_is_requested_by_tp_srr_alone() {
+        let parts = split_text("Hi", 0).unwrap();
+        let plain = encode_sms_submit(&parts[0], &dest(), 9, false, false);
+        let asked = encode_sms_submit(&parts[0], &dest(), 9, false, true);
+        assert_eq!(plain[0] & 0x20, 0);
+        assert_eq!(asked[0], plain[0] | 0x20);
+        assert_eq!(&plain[1..], &asked[1..]);
     }
 
     #[test]

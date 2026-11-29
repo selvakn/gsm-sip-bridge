@@ -364,6 +364,12 @@ fn build_sms(raw: RawSms) -> BridgeResult<SmsConfig> {
             "sms.outbox_capacity",
             SMS_OUTBOX_CAPACITY_RANGE,
         )?,
+        request_status_reports: raw.request_status_reports,
+        status_report_timeout_sec: in_range(
+            raw.status_report_timeout_sec,
+            "sms.status_report_timeout_sec",
+            3_600..=2_592_000,
+        )?,
     })
 }
 

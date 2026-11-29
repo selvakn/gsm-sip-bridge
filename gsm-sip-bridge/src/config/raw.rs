@@ -150,6 +150,8 @@ section! {
         pub retry_interval_sec: u64,
         pub retry_max_age_sec: u64,
         pub outbox_capacity: usize,
+        pub request_status_reports: bool,
+        pub status_report_timeout_sec: u64,
     }
 }
 
@@ -163,6 +165,8 @@ impl Default for RawSms {
             retry_interval_sec: 3600,
             retry_max_age_sec: 604_800,
             outbox_capacity: super::DEFAULT_SMS_OUTBOX_CAPACITY,
+            request_status_reports: true,
+            status_report_timeout_sec: super::DEFAULT_STATUS_REPORT_TIMEOUT_SEC,
         }
     }
 }

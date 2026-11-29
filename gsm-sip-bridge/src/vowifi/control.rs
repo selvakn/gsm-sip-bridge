@@ -193,6 +193,12 @@ pub enum ControlMessage {
         sender: String,
         body: String,
         received_at: String,
+        /// The receiving line's own number from its registration
+        /// (`P-Associated-URI`), when Agent A knows it: the notification's
+        /// `Phone` when the line has no configured `msisdn`. Absent from the
+        /// modem-storage route, and from an older Agent A.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line_phone: Option<String>,
     },
     /// Agent B → Agent A (specs/025-outbound-calling). Sent once Agent B has
     /// accepted an outbound-triggering INVITE (a PBX call or a registered
@@ -294,6 +300,14 @@ pub enum ControlMessage {
     SmsSendReport {
         report: Box<crate::store::sms_outbox::OutboxReport>,
     },
+    /// Agent A → Agent B, like `SmsSendReport`: the delivery reports on an SMS
+    /// this line sent have settled (`store::sms_delivery`), and the line's
+    /// agent claimed its notification. Agent B posts it to Discord and records
+    /// the attempt; the supervisor posts it if this never arrives.
+    /// Fire-and-forget: no reply.
+    SmsDeliveryReport {
+        notice: Box<crate::store::sms_delivery::DeliveryNotice>,
+    },
 }
 
 impl ControlMessage {
@@ -324,7 +338,8 @@ impl ControlMessage {
             | ControlMessage::SmsSubmitAccepted { .. }
             | ControlMessage::SmsSubmitRejected { .. }
             | ControlMessage::SmsSubmitWrongLine { .. }
-            | ControlMessage::SmsSendReport { .. } => None,
+            | ControlMessage::SmsSendReport { .. }
+            | ControlMessage::SmsDeliveryReport { .. } => None,
         }
     }
 }
@@ -463,6 +478,22 @@ mod tests {
                     parts_sent: 1,
                     parts_total: 2,
                     error: Some("part 2/2: refused".to_string()),
+                    line_phone: Some("+919000000000".to_string()),
+                }),
+            },
+            ControlMessage::SmsDeliveryReport {
+                notice: Box::new(crate::store::sms_delivery::DeliveryNotice {
+                    id: 12,
+                    module_id: "line-a".to_string(),
+                    destination: "+919000000001".to_string(),
+                    body: "Привет".to_string(),
+                    created_at: "2026-11-16T10:00:00Z".to_string(),
+                    settled_at: "2026-11-16T10:03:00Z".to_string(),
+                    status: crate::store::sms_delivery::DeliveryStatus::PartiallyDelivered,
+                    parts_delivered: 1,
+                    parts_total: 2,
+                    attempts: 0,
+                    line_phone: Some("+919000000000".to_string()),
                 }),
             },
         ] {
@@ -850,8 +881,31 @@ mod tests {
             sender: "+919000000000".to_string(),
             body: "hello over VoWiFi".to_string(),
             received_at: "2026-07-13T00:00:00Z".to_string(),
+            line_phone: Some("+919000000001".to_string()),
         };
         assert_eq!(roundtrip(&msg), msg);
+    }
+
+    /// An `SmsReceived` from an Agent A that predates `line_phone` still
+    /// reads, as one without a number.
+    #[test]
+    fn sms_received_without_a_line_phone_still_reads() {
+        let mut old = serde_json::to_value(ControlMessage::SmsReceived {
+            sender: "+919000000000".to_string(),
+            body: "hi".to_string(),
+            received_at: "2026-07-13T00:00:00Z".to_string(),
+            line_phone: Some("+919000000001".to_string()),
+        })
+        .unwrap();
+        old.as_object_mut().unwrap().remove("line_phone").unwrap();
+        let msg: ControlMessage = serde_json::from_value(old).unwrap();
+        assert!(matches!(
+            msg,
+            ControlMessage::SmsReceived {
+                line_phone: None,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -861,6 +915,7 @@ mod tests {
                 sender: "+919000000000".to_string(),
                 body: "hi".to_string(),
                 received_at: "2026-07-13T00:00:00Z".to_string(),
+                line_phone: None,
             }
             .call_id(),
             None

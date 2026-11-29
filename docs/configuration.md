@@ -48,8 +48,10 @@ The bridge reads a single TOML configuration file specified via `--config`.
 | `db_path` | string | `/var/lib/gsm-sip-bridge/store.db` | Store path |
 | `retry_enabled` | boolean | true | Retry Discord notifications that failed to deliver. `false` records the failure and never retries |
 | `retry_interval_sec` | integer | 3600 | Interval of the background retry sweep, per process that owns an SMS Discord client (range 60-86400) |
-| `retry_max_age_sec` | integer | 604800 | A notification still undelivered this long is marked `abandoned` and never posted: a received text counted from when it was received, a sent SMS's outcome from when its sending ended. With `retry_enabled = false` nothing is abandoned: a failed post stays `failed` (range 3600-2592000) |
+| `retry_max_age_sec` | integer | 604800 | A notification still undelivered this long is marked `abandoned` and never posted: a received text counted from when it was received, a sent SMS's outcome from when its sending ended, its delivery outcome from when it settled. With `retry_enabled = false` nothing is abandoned: a failed post stays `failed` (range 3600-2592000) |
 | `outbox_capacity` | integer | 32 | How many SMS each VoWiFi or VoLTE line holds at once while sending them, queued or being sent. One more is refused, not queued: `POST /api/lines/{id}/sms` answers `422` with `<N> messages are already waiting to be confirmed on this line; try again later`. Each line's IMS agent has its own, so it is a limit per line, not for the whole bridge; however many messages wait, a line sends at most 4 parts at once (range 1-1024) |
+| `request_status_reports` | boolean | true | Ask the service centre for a delivery report (SMS-STATUS-REPORT, TS 23.040) on every part of an SMS the bridge sends, show the outcome in the SMS Outbox, and post it to `discord_webhook_url`. Not the same as `[vowifi]`/`[volte]` `sms_delivery_report`, which acknowledges an SMS the line *receives* |
+| `status_report_timeout_sec` | integer | 604800 | How long each part of a sent SMS waits for its final delivery report, restarted by every interim report on it; once every part still without one has waited this long, the message settles with what arrived (range 3600-2592000) |
 
 **Retry behaviour.** A text whose Discord post fails stays in the store as
 `failed` with the reason in `last_error`. Undelivered texts are re-posted
@@ -66,6 +68,85 @@ every part, `SMS to … not sent` when it was given up, with `Parts sent` and
 failed. The same keys govern it and the same retry applies (`[Late] SMS to …`,
 with an `Originally finished` field). Nothing is posted while the message is
 still queued or being sent.
+
+For a program reading the webhook instead of Discord, every notification has
+a `Category` field that says what it is, and the notifications of a sent SMS
+carry its id and outcome too. These values do not change with the wording of
+the title:
+
+| Field | Value |
+|---|---|
+| `Category` | `sms_received` for a received text, `sms_send` for a sent SMS's send outcome, `sms_delivery` for its delivery outcome below. A critical alert (`[alerts]`) has the same field with its own category, such as `registration_loss` |
+| `SMS ID` | `sms_send` and `sms_delivery`: the message's id, as the web UI's answer to the send gives it (`sms_outbox.id`), such as `7` |
+| `Status` | `sms_send`: `sent` or `failed`. `sms_delivery`: `delivered`, `partially_delivered`, `undelivered` or `unknown` |
+
+A retried post also has `Originally finished` (send) or `Originally settled`
+(delivery). The `Phone` field of every SMS notification, received or sent, is
+the line's configured `msisdn` or, without one, the number the carrier gave
+the line at registration (`P-Associated-URI`). For a sent SMS that number is
+recorded with the message when it is queued. A text received through the
+modem's own storage, where no number is known, gets the one the line last
+gave.
+
+**Delivery reports.** "Sent" means the service centre took every part, not
+that the recipient got them. With `request_status_reports` on (the default),
+every part of a message asks the service centre for a report once it is delivered or
+given up on. Each part of a long message is a short message of its own to the
+network and gets its own report. A report is acknowledged to the service
+centre (its RP-ACK) only once it is recorded; one the store cannot record is
+not acknowledged, so the service centre sends it again. The store keeps the send status and the
+delivery status apart, and the SMS Outbox shows one status per message, chosen
+when it is read: `Queued` until its first part goes out, `Sending` while any
+part is still being sent, even if reports on the first parts of a long message
+have already arrived; then `Sent` (or `Not sent`) until a report arrives; then
+`In delivery`. Once the message is no longer being sent and every part the
+service centre took has its final report, it shows:
+
+- `Delivered`: every part delivered;
+- `Undelivered`: no part delivered;
+- `Partially delivered n/N`: `n` of the `N` parts delivered.
+
+Each part waits `status_report_timeout_sec` (7 days by default) for its final
+report, counted from when the service centre took it. An interim report (the
+service centre still trying) changes no outcome but starts that part's wait
+again. Once every part still without a final report has waited that long, the
+message shows `Unknown` if no final report arrived and `Partially delivered
+n/N` if some did. A part the service centre never took counts as not
+delivered. A message the service centre took no part of (given up, or
+interrupted by a restart, before any part was accepted) has no delivery
+outcome: it keeps showing `Not sent`, and no delivery notification is posted
+for it.
+
+The request is made per message when it is sent. Setting
+`request_status_reports = false` stops new messages asking for reports;
+messages already sent with it keep getting theirs. Not every operator sends reports
+over IMS, for every destination: no report means `Unknown`, not
+`Undelivered`.
+
+Each final outcome is posted to `discord_webhook_url` (`SMS to … delivered`,
+`partially delivered (n/N)`, `undelivered` or `delivery unknown`, with the
+same `SMS ID` as the send notification, and `Parts delivered` and `Parts total`
+as whole numbers on every message) whenever `enabled` is on and a webhook is
+set, like the other SMS notifications. That includes messages sent with
+`request_status_reports` on that settle after it was switched off.
+`In delivery` is not posted.
+
+An outcome settled by a report is posted by the line's agent straight away, as
+the send notification is. The bridge's supervisor checks every minute for
+messages whose wait is over and posts their outcome, and also posts what the
+line could not: an outcome it was handed but did not post within two minutes,
+and one settled while the bridge restarted. A failed post is retried by the
+supervisor every `retry_interval_sec` while `retry_enabled`, titled
+`[Late] SMS to …` with an `Originally settled` field, and given up
+(`abandoned`) `retry_max_age_sec` after the outcome. With `retry_enabled =
+false` a failed post is not retried and stays `failed`, as for the other SMS
+notifications.
+
+The SMS Outbox shows how the post of the delivery outcome went, beside the
+badge of the send notification, once the message has settled: `Forwarding
+report`, `Report forwarded`, `Report forward failed`, `Report forward
+abandoned`, or `Report not forwarded` when SMS or the webhook is off (not
+shown when the send notification was not forwarded either).
 
 ### `[alerts]`
 
