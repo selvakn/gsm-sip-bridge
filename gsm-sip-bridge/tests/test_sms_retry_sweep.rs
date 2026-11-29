@@ -130,8 +130,23 @@ fn title(b: &serde_json::Value) -> &str {
     b["embeds"][0]["title"].as_str().unwrap()
 }
 
+/// Polls `cond` until it holds, failing the test with `what` after 10 s. Work
+/// that runs in the background (the writer thread, the trailing sweep) is
+/// waited on with this, never with a fixed sleep: a loaded machine can take
+/// far longer than any sleep that keeps the suite fast (#244).
+async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !cond() {
+        assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 /// Feeds one fresh text through the production entry point and waits until its
-/// first attempt (and the follow-up sweep) has finished.
+/// first attempt has finished. The trailing sweep runs in the background; the
+/// short settle afterwards is only a window for tests that check nothing *else*
+/// was posted. A test that needs the sweep's result must wait for it itself
+/// with [`wait_until`].
 async fn receive(rig: &Rig, store: &StoreHandle, fwd: Option<SmsForwarder>, body: &str) {
     let handle = tokio::runtime::Handle::current();
     record_and_forward(
@@ -156,7 +171,8 @@ async fn receive(rig: &Rig, store: &StoreHandle, fwd: Option<SmsForwarder>, body
             )
             .ok();
         if matches!(st.as_deref(), Some(s) if s != "pending") {
-            // Let the trailing sweep drain too.
+            // A window for a wrongly-triggered post to show up; not a
+            // guarantee that the trailing sweep has finished.
             tokio::time::sleep(Duration::from_millis(300)).await;
             return;
         }
@@ -226,6 +242,11 @@ async fn a_new_text_triggers_delivery_of_an_older_failed_one() {
     rig.respond(204).await;
 
     receive(&rig, &store, Some(rig.forwarder()), "newer").await;
+    // The older text is delivered by the trailing sweep, in the background.
+    wait_until("the trailing sweep settles the older text", || {
+        rig.status_of(old) != "failed"
+    })
+    .await;
 
     assert_eq!(rig.status_of(old), "sent");
     let posts = rig.bodies().await;
@@ -284,7 +305,14 @@ async fn texts_received_without_a_webhook_are_skipped_forever() {
         None,
         None,
     );
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The insert goes through the store's writer thread, in the background.
+    wait_until("the writer thread inserts the text", || {
+        rig.conn()
+            .query_row("SELECT COUNT(*) FROM sms", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+            == 1
+    })
+    .await;
     rig.respond(204).await;
 
     // A webhook is configured later: the old text must not be replayed.
