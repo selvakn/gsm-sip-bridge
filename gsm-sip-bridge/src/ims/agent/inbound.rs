@@ -1053,10 +1053,11 @@ fn handle_offerless_invite(
     drop(held);
     // Outer `Some`: the ACK arrived. Inner: the SDP answer it carried, if
     // its body had a usable one (`ack_answer`).
-    let (ack, caller_bye) = match waited {
-        AckWait::Ack(answer) => (Some(answer), false),
-        AckWait::CallerBye => (None, true),
-        AckWait::TimedOut => (None, false),
+    let (ack, caller_bye, stopped) = match waited {
+        AckWait::Ack(answer) => (Some(answer), false, None),
+        AckWait::CallerBye => (None, true, None),
+        AckWait::TimedOut => (None, false, None),
+        AckWait::Stopped(reason) => (None, false, Some(reason)),
     };
     if caller_bye {
         // The far end already ended this dialog — echoing our own `BYE`
@@ -1090,6 +1091,17 @@ fn handle_offerless_invite(
         );
         tracing::info!(call_id = %call_id, reason, "offerless call answered but not completed; tore it down");
     };
+
+    if let Some(reason) = stopped {
+        teardown(reason, &mut control);
+        obs.report_call_not_answered(
+            CallStatus::Failed,
+            observability::map_bridge_failure_reason(reason),
+            caller,
+            started_at,
+        );
+        return Ok(None);
+    }
 
     let Some(ack_sdp) = ack else {
         // research.md Decision 4: no automatic 2xx retransmission exists in
@@ -1410,6 +1422,12 @@ pub(super) trait RingService {
             tracing::debug!(method = %req.method, "ignoring inbound request received while ringing");
         }
     }
+    /// Whether the call being set up must stop now, and why: something the
+    /// loop served meanwhile ended the line's calls (the network rejected
+    /// our registration). Taken once. The default never stops it.
+    fn stop_ringing(&mut self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// Hands a request that reaches a wait parking the dispatch loop, while
@@ -1527,6 +1545,9 @@ enum AckWait {
     CallerBye,
     /// Neither arrived in time.
     TimedOut,
+    /// The loop ended the line's calls meanwhile (the network rejected our
+    /// registration), for this reason; the dialog is ended with a `BYE`.
+    Stopped(&'static str),
 }
 
 /// After answering an offerless INVITE (`invite`) with our own offer, waits
@@ -1603,6 +1624,10 @@ fn await_offerless_ack(
         // The loop's timers and the other call's per-pass work (specs/166).
         if let Some(service) = service.as_deref_mut() {
             service.tick(session);
+            if let Some(reason) = service.stop_ringing() {
+                tracing::warn!(call_id = %call_id, reason, "the line's calls were ended while this one awaited its ACK");
+                return AckWait::Stopped(reason);
+            }
         }
         std::thread::sleep(RING_POLL_INTERVAL);
     }
@@ -1705,6 +1730,13 @@ fn await_pbx_answer(
         // so an answer that arrived in time is not timed out ahead of itself.
         if let Some(w) = work.as_mut() {
             w.service.tick(w.session);
+            // The loop ended the line's calls while serving a request
+            // (specs/166): this one, not yet among them, ends too.
+            if let Some(reason) = w.service.stop_ringing() {
+                tracing::warn!(call_id = %call_id, reason, "the line's calls were ended while this one rang; declining it");
+                decline(480, "Temporarily Unavailable");
+                return Ok(RingOutcome::Abandoned { reason });
+            }
         }
 
         // 2. Did Agent B report an answer, or give up on the PBX?
@@ -2017,6 +2049,77 @@ mod tests {
             SipMessage::Response(r) => assert_eq!(r.header("CSeq"), Some("7 REGISTER")),
             _ => panic!("expected the response"),
         }
+    }
+
+    /// specs/166: when the loop, serving a request during the ring, ended
+    /// the line's calls (the network rejected our registration), the ringing
+    /// call is declined `480` and abandoned, even with Agent B's answer
+    /// already queued: it never becomes a call on a rejected line.
+    #[test]
+    fn a_ring_the_loop_stops_is_declined_480_before_any_answer() {
+        struct Stopping(Option<&'static str>);
+        impl RingService for Stopping {
+            fn answer(
+                &mut self,
+                _session: &mut crate::ims::RegisteredSession,
+                _response: &crate::ims::sip_client::SipResponse,
+            ) -> bool {
+                false
+            }
+            fn tick(&mut self, _session: &mut crate::ims::RegisteredSession) {}
+            fn decline_busy(&mut self, _invite: &SipRequest, _sink: &SipSink) {}
+            fn stop_ringing(&mut self) -> Option<&'static str> {
+                self.0.take()
+            }
+        }
+        let carrier = UdpSocket::bind("127.0.0.1:0").unwrap();
+        carrier
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let sink =
+            crate::ims::sip_client::SipTransport::connect(carrier.local_addr().unwrap(), false)
+                .unwrap()
+                .sink()
+                .unwrap();
+        let (sip_tx, sip_rx) = mpsc::channel::<(SipMessage, SipSink)>();
+        let (ctrl_tx, ctrl_rx) = mpsc::channel::<ControlMessage>();
+        ctrl_tx
+            .send(ControlMessage::CallAnswered {
+                call_id: "c1".into(),
+            })
+            .unwrap();
+        let req = invite_with_headers("From: <sip:+919000000000@ims.example>;tag=abc\r\n");
+        let mut session =
+            crate::ims::test_session_with_sa(None, carrier.local_addr().unwrap(), None);
+        let mut service = Stopping(Some(reason::REGISTRATION_REJECTED));
+        let mut held = HeldMessages::new(&sip_tx, false);
+        let outcome = await_pbx_answer(
+            "c1",
+            &ctrl_rx,
+            &sip_rx,
+            &req,
+            "tag",
+            "<sip:me@10.0.0.9>",
+            true,
+            &sink,
+            None,
+            &mut held,
+            Some(RingWork {
+                service: &mut service,
+                session: &mut session,
+            }),
+        )
+        .unwrap();
+        drop(held);
+        assert!(matches!(
+            outcome,
+            RingOutcome::Abandoned { reason } if reason == reason::REGISTRATION_REJECTED
+        ));
+        let mut buf = [0u8; 4096];
+        let n = carrier.recv(&mut buf).expect("a final response");
+        let resp = String::from_utf8_lossy(&buf[..n]);
+        assert!(resp.starts_with("SIP/2.0 480 "), "{resp}");
+        assert!(resp.contains(";tag=tag"), "on the 180's tag: {resp}");
     }
 
     /// An INVITE like `invite_with_headers`'s, for another call.

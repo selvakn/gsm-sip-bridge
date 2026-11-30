@@ -2132,11 +2132,14 @@ fn handle_connection(
                 // here, to the forwarder's gate toward the carrier.
                 if let Some(direction) = hold_report.poll(&pbx_call, &call_id, &mut writer) {
                     if let Some(f) = forwarded.as_mut() {
-                        f.set_phone_sends(matches!(
-                            direction,
-                            pjsua_safe::RemoteDirection::SendRecv
-                                | pjsua_safe::RemoteDirection::SendOnly
-                        ));
+                        use pjsua_safe::RemoteDirection;
+                        f.set_phone_direction(
+                            matches!(
+                                direction,
+                                RemoteDirection::SendRecv | RemoteDirection::SendOnly
+                            ),
+                            direction == RemoteDirection::SendRecv,
+                        );
                     }
                 }
                 if let Some(f) = forwarded.as_mut() {
@@ -3310,7 +3313,6 @@ mod tests {
              10.0.1.10 until 2026-10-14T17:47:40Z"
         );
     }
-    use std::io::Write;
 
     fn ended(status: Option<u16>, q850: Option<u16>) -> Disconnect {
         Disconnect {
@@ -3958,6 +3960,7 @@ mod tests {
     #[cfg(not(feature = "pjsip-linked"))]
     #[test]
     fn a_message_split_across_a_read_timeout_is_not_lost() {
+        use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("local_addr");
         let mut sender = TcpStream::connect(addr).expect("connect");

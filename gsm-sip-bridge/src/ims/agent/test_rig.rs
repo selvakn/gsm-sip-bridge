@@ -39,6 +39,8 @@ pub(super) struct Rig {
     pub(super) control_addr: std::net::SocketAddr,
     /// The veth SIP port a new call's listener binds.
     pub(super) veth_sip_port: u16,
+    /// The modem attachment probe (`None`: the line has none).
+    pub(super) attachment_check: Option<Box<super::call::AttachmentHook>>,
 }
 
 impl Rig {
@@ -86,6 +88,7 @@ impl Rig {
                 let probe = UdpSocket::bind("127.0.0.1:0").unwrap();
                 probe.local_addr().unwrap().port()
             },
+            attachment_check: None,
         }
     }
 
@@ -104,7 +107,7 @@ impl Rig {
             answer_preference: sdp::AnswerPreference::legacy(),
             veth_sip_port: self.veth_sip_port,
             pre_renewal: None,
-            attachment_check: None,
+            attachment_check: self.attachment_check.as_deref(),
             modem_lock: None,
             dedupe: &self.dedupe,
             reassembly: &self.reassembly,

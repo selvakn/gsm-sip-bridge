@@ -205,6 +205,72 @@ fn a_reg_event_rejection_ends_both_calls() {
     assert!(rig.st.calls.is_empty());
 }
 
+/// A rejection while a waiting call rings ends the connected calls and
+/// tells the ring wait to stop the ringing one, which is not among them;
+/// the signal is taken once and does not outlive the ring.
+#[test]
+fn a_reg_event_rejection_while_a_call_rings_stops_the_ring() {
+    use crate::ims::session::{DeregEvent, DeregScope, Deregistration};
+    let mut rig = Rig::new();
+    rig.st.ringing = true;
+    rig.with(|st, session, p| {
+        let _ = st.apply_reg_notify(
+            session,
+            p,
+            Some(Deregistration {
+                event: DeregEvent::Rejected,
+                retry_after: None,
+                scope: DeregScope::BindingRemoved,
+            }),
+        );
+    });
+    rig.st.ringing = false;
+    assert!(rig.st.calls.is_empty(), "the connected call ended");
+    assert_eq!(
+        rig.st.ring_stop,
+        Some(crate::vowifi::control::reason::REGISTRATION_REJECTED)
+    );
+    while_ringing(&mut rig, |ring, _| {
+        assert_eq!(
+            ring.stop_ringing(),
+            Some(crate::vowifi::control::reason::REGISTRATION_REJECTED)
+        );
+        assert_eq!(ring.stop_ringing(), None, "taken once");
+    });
+    // With no call ringing, a rejection leaves no signal behind.
+    let mut rig = Rig::new();
+    rig.with(|st, session, p| {
+        let _ = st.apply_reg_notify(
+            session,
+            p,
+            Some(Deregistration {
+                event: DeregEvent::Rejected,
+                retry_after: None,
+                scope: DeregScope::BindingRemoved,
+            }),
+        );
+    });
+    assert_eq!(rig.st.ring_stop, None);
+}
+
+/// The attachment lost while a waiting call rings: the connected call ends,
+/// and the ring wait is told to stop the ringing one, on the same attachment.
+#[test]
+fn an_attachment_loss_while_a_call_rings_stops_the_ring() {
+    let mut rig = Rig::new();
+    rig.attachment_check = Some(Box::new(|| false));
+    rig.st.calls.get_mut("c1").unwrap().watch = super::call::AttachmentWatch::one_probe_from_loss();
+    rig.st.ringing = true;
+    let ended = rig.with(|st, session, p| st.handle_attachment_loss(session, p));
+    rig.st.ringing = false;
+    assert!(ended, "the loss was confirmed");
+    assert!(rig.st.calls.is_empty());
+    assert_eq!(
+        rig.st.ring_stop,
+        Some(crate::vowifi::control::reason::ATTACHMENT_LOST)
+    );
+}
+
 // ---- T021: the first call is served while the second rings ---------------
 
 /// Runs `f` with the loop parked on a ringing call, as the dispatch loop

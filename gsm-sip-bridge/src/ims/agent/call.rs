@@ -438,20 +438,31 @@ impl DialogInfo {
     /// This side's hold or resume re-INVITE offering `sdp` (specs/166), on
     /// the dialog's next `CSeq`, which it then moves on, as
     /// [`Self::build_update_for`] does: a later `build_bye_for` always picks a
-    /// strictly higher `CSeq`. Returns the request and the `CSeq` it carries.
+    /// strictly higher `CSeq`. Returns the request, the `CSeq` it carries and
+    /// its Via branch, which the `ACK` of a non-2xx answer reuses.
     pub(super) fn build_reinvite_for(
         &mut self,
         call_id: &str,
         contact: &str,
         sdp: &str,
         session_expires: Option<&str>,
-    ) -> (String, u32) {
+    ) -> (String, u32, String) {
         let branch = format!("z9hG4bK{}", random_hex(6));
         let req = self.in_dialog(call_id, &branch);
         let cseq = req.cseq;
         let request = build_reinvite(&req, contact, sdp, session_expires);
         self.cseq += 1;
-        (request, cseq)
+        (request, cseq, branch)
+    }
+
+    /// The `ACK` of a non-2xx final answer to this side's re-INVITE with
+    /// `CSeq` number `cseq`: part of the INVITE's own client transaction, so
+    /// on its `branch` (RFC 3261 §17.1.1.3). Without it the carrier keeps
+    /// resending the answer until its Timer H.
+    pub(super) fn build_non2xx_ack_for(&self, call_id: &str, cseq: u32, branch: &str) -> String {
+        let mut req = self.in_dialog(call_id, branch);
+        req.cseq = cseq;
+        build_in_dialog_ack(&req)
     }
 
     /// The `ACK` of the `2xx` to this side's re-INVITE with `CSeq` number
@@ -635,6 +646,19 @@ pub(super) struct AttachmentWatch {
 }
 
 impl AttachmentWatch {
+    /// A watch whose next silent tick with a failing probe confirms the
+    /// loss: stalled long enough, one probe already failed.
+    #[cfg(test)]
+    pub(super) fn one_probe_from_loss() -> Self {
+        Self {
+            carrier_rx_mark: u64::MAX,
+            media_stalled_since: Instant::now()
+                .checked_sub(MEDIA_STALL_BEFORE_ATTACHMENT_CHECK * 2),
+            last_probe: None,
+            down_count: ATTACHMENT_LOSS_CONFIRMATIONS - 1,
+        }
+    }
+
     /// Feeds the current downlink packet count and, once the carrier leg has
     /// been silent long enough, probes `check`. Returns `true` only when the
     /// attachment is confirmed lost.
@@ -899,7 +923,7 @@ mod tests {
         assert_eq!(update, first_bye, "nothing was sent before the UPDATE");
         let after_update = cseq_of(&d.build_bye_for("c1"));
         assert_eq!(after_update, update + 1);
-        let (reinvite, cseq) = d.build_reinvite_for("c1", "<sip:me@x>", "v=0\r\n", None);
+        let (reinvite, cseq, _branch) = d.build_reinvite_for("c1", "<sip:me@x>", "v=0\r\n", None);
         assert_eq!(cseq_of(&reinvite), cseq);
         assert_eq!(cseq, after_update);
         let after_hold = cseq_of(&d.build_bye_for("c1"));

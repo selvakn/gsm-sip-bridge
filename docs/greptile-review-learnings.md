@@ -104,6 +104,16 @@ Greptile has *actually* found here, at least once, and usually more.
       "last used" after `build_update_for` pre-incremented it, so a BYE after
       a session-timer UPDATE reused its number (specs/166). Every builder now
       takes the number and then moves it on.
+- [ ] Every final response to an INVITE this side sent is ACKed: a `2xx`
+      on a new branch, anything else on the INVITE's own branch
+      (RFC 3261 §17.1.1.3), and a retransmission gets the same ACK again.
+      A transaction this side gave up on (Timer B) still ACKs the answer
+      that arrives late. specs/166's hold re-INVITE ACKed only `2xx` (#248).
+- [ ] When a wait parks the loop and hands requests to the loop's own
+      functions, anything those functions end "for every call" must also
+      reach the call being set up inside the wait, which is not among them
+      yet. A reg-event rejection during a waiting call's ring ended the
+      connected call but left the ringing one to be answered (#248).
 
 - [ ] Every configured maximum is checked against the **real** runtime capacity,
       not an arbitrary ceiling (`max_lines` accepted 64; the image builds 8 vpcd slots).

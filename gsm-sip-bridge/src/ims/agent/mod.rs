@@ -2256,6 +2256,12 @@ struct LoopState {
     /// line is occupied from then on, so failures met meanwhile are deferred
     /// like those of a connected call. Set by [`registration_refresh::RingLoop`].
     ringing: bool,
+    /// The ringing call must stop, and why: set while [`Self::ringing`] when
+    /// the network rejects our registration or the attachment is lost, which
+    /// ends every call the loop holds but cannot reach the call still being
+    /// set up inside the ring wait. The wait takes it ([`inbound::RingService::stop_ringing`]),
+    /// declines the carrier and ends the phone leg.
+    ring_stop: Option<&'static str>,
     /// Call-ID of the last INVITE whose caller identity was unreadable and
     /// already logged, so a retransmission of it (our final response lost)
     /// does not repeat the warning — see [`Self::unreadable_caller_to_log`].
@@ -2300,6 +2306,7 @@ impl LoopState {
             held: std::collections::VecDeque::new(),
             after_blocking_handler: false,
             ringing: false,
+            ring_stop: None,
             gm_conn: crate::ims::GmConnectionState::Up,
             consecutive_renewal_failures: 0,
             last_registered: Instant::now(),
@@ -3177,6 +3184,10 @@ impl LoopState {
             call.stop.store(true, Ordering::Relaxed);
             report_answered_call_ended(p.obs, &call);
             call::end_call_best_effort(session, call, reason::ATTACHMENT_LOST);
+        }
+        if self.ringing {
+            // The call ringing in the parked wait is on the same attachment.
+            self.ring_stop = Some(reason::ATTACHMENT_LOST);
         }
         self.publish_calls(p.obs);
         self.release_if_idle();
@@ -4124,6 +4135,10 @@ impl LoopState {
     ) -> BridgeResult<()> {
         if deregistration.is_some_and(|d| d.event == DeregEvent::Rejected) {
             self.end_calls_on_rejection(session, &|call| report_answered_call_ended(p.obs, call));
+            if self.ringing {
+                // The call ringing in the parked wait is not in `calls` yet.
+                self.ring_stop = Some(reason::REGISTRATION_REJECTED);
+            }
             self.publish_calls(p.obs);
         }
         let busy = self.busy();

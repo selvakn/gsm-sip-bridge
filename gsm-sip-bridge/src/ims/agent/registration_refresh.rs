@@ -648,6 +648,7 @@ impl<'a, 'p> RingLoop<'a, 'p> {
 impl Drop for RingLoop<'_, '_> {
     fn drop(&mut self) {
         self.state.ringing = false;
+        self.state.ring_stop = None;
     }
 }
 
@@ -710,6 +711,10 @@ impl super::inbound::RingService for RingLoop<'_, '_> {
 
     fn decline_busy(&mut self, invite: &SipRequest, sink: &SipSink) {
         self.state.decline_busy(self.ctx.obs, invite, sink);
+    }
+
+    fn stop_ringing(&mut self) -> Option<&'static str> {
+        self.state.ring_stop.take()
     }
 }
 

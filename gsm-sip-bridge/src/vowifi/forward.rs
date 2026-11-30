@@ -163,6 +163,11 @@ pub(crate) struct ForwardedCall {
     /// music passes. The carrier's Agent A sends no re-INVITE for a
     /// forwarded call, so this is where its phone hold is applied.
     phone_sends: bool,
+    /// Whether the phone/PBX's digits may reach the carrier: only while it
+    /// does not hold the call at all. A `sendonly` hold keeps
+    /// [`Self::phone_sends`] for its hold music, but no digit passes, as on
+    /// a transcoded call (`CarrierLegState::may_send_dtmf`).
+    phone_dtmf: bool,
     /// Holds the RTCP half of the client's port pair so the port stays ours.
     _client_rtcp: UdpSocket,
     pub(crate) client_rtp_port: u16,
@@ -181,16 +186,19 @@ impl ForwardedCall {
         self.sync(leg, self.phone_sends);
     }
 
-    /// The phone/PBX leg's direction changed (specs/166): it sends, or it
-    /// holds the call without sending. Applied at the next [`Self::follow`].
-    pub(crate) fn set_phone_sends(&mut self, sends: bool) {
-        if self.phone_sends != sends {
+    /// The phone/PBX leg's direction changed (specs/166): `sends` while it
+    /// sends (not held, or held `sendonly`), `dtmf` only while it does not
+    /// hold the call. Applied at the next [`Self::follow`].
+    pub(crate) fn set_phone_direction(&mut self, sends: bool, dtmf: bool) {
+        if (self.phone_sends, self.phone_dtmf) != (sends, dtmf) {
             tracing::info!(
                 phone_sends = sends,
+                phone_dtmf = dtmf,
                 "forwarded call: phone hold applied to the media toward the carrier"
             );
         }
         self.phone_sends = sends;
+        self.phone_dtmf = dtmf;
     }
 
     fn sync(&mut self, leg: &dyn ClientLeg, towards_carrier: bool) {
@@ -237,6 +245,7 @@ impl ForwardedCall {
         }
         self.session
             .set_direction(towards_carrier, media.send_to_client);
+        self.session.set_dtmf_towards_a(self.phone_dtmf);
     }
 
     /// See `[vowifi].amr_client_rtp_latch`.
@@ -439,6 +448,7 @@ pub(crate) fn decide<W: Write>(inputs: Inputs<'_, W>, leg: &dyn ClientLeg) -> De
         ),
         stalled: false,
         phone_sends: true,
+        phone_dtmf: true,
         _client_rtcp: client_rtcp,
         client_rtp_port: client_port,
     };
