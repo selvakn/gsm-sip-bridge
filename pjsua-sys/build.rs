@@ -127,7 +127,8 @@ fn find_pjsua_header(lib: &pkg_config::Library) -> Option<PathBuf> {
 /// (`pjlib/include/pj/config_site.h` at pjproject build time) to enable
 /// `PJMEDIA_CODEC_L16_HAS_16KHZ_MONO` (the VoWiFi bridge's wideband codec —
 /// `specs/011-vowifi-sip-bridge/`) and `PJ_GETHOSTIP_DISABLE_LOCAL_RESOLUTION`
-/// (the blocking-hostname-lookup fix). The Docker image always has both; a
+/// (the blocking-hostname-lookup fix), and `PJSUA_MAX_CALLS` (room for call
+/// waiting, specs/166). The Docker image always has all three; a
 /// locally `apt install libpjproject-dev`'d or otherwise separately built
 /// libpjproject may not — `docs/development.md`'s documented local-dev setup
 /// uses the stock package, which doesn't set either. Neither macro affects
@@ -148,6 +149,9 @@ fn warn_if_config_site_incomplete(pjsua_header: &Path) {
     let missing: Vec<&str> = [
         "PJMEDIA_CODEC_L16_HAS_16KHZ_MONO",
         "PJ_GETHOSTIP_DISABLE_LOCAL_RESOLUTION",
+        // specs/166: without it PJSUA holds 4 calls, and Agent B refuses to
+        // start any line with call waiting on.
+        "PJSUA_MAX_CALLS",
     ]
     .into_iter()
     .filter(|define| !contents.contains(define))

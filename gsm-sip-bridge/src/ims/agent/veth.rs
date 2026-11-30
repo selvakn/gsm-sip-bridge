@@ -10,11 +10,12 @@
 use crate::error::{BridgeError, BridgeResult};
 use crate::ims::carrier_leg::{CarrierEnd, CarrierLeg, Relabel};
 use crate::ims::sdp;
-use crate::ims::sip_client::{build_200_ok_invite, random_hex, SipRequest};
+use crate::ims::sip_client::{build_200_ok_invite, build_uas_response, random_hex, SipRequest};
+use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long Agent A waits for Agent B's veth-side `INVITE` to arrive after
 /// signaling `IncomingCall` — Agent B places its veth call as part of
@@ -37,10 +38,13 @@ pub(super) struct VethUasResult {
 }
 
 /// Starts a background thread listening for Agent B's veth-side `INVITE`
-/// (a single UDP datagram is expected — PJSIP's default offer is well under
-/// any MTU), answers it, and delivers the resulting RTP socket (already
-/// `connect()`-ed to Agent B's advertised RTP address) over the returned
-/// channel. Started *before* signaling Agent B over the control channel so
+/// (one UDP datagram — PJSIP's default offer is well under any MTU), answers
+/// it, and delivers the resulting RTP socket (already `connect()`-ed to Agent
+/// B's advertised RTP address) over the returned channel. Only an initial
+/// INVITE is taken: with call waiting (specs/166 D12) another call's PJSIP
+/// veth leg can send an in-dialog request (its `BYE` at hangup) to this same
+/// port while it listens, and that is answered `481` instead of failing this
+/// call's setup. Started *before* signaling Agent B over the control channel so
 /// the listener is guaranteed to be up by the time Agent B's `Call::make`
 /// actually reaches it.
 pub(super) fn spawn_veth_uas_listener(
@@ -50,9 +54,7 @@ pub(super) fn spawn_veth_uas_listener(
 ) -> BridgeResult<mpsc::Receiver<BridgeResult<VethUasResult>>> {
     let sip_socket = UdpSocket::bind((veth_local_ip, veth_sip_port))
         .map_err(|e| BridgeError::Ims(format!("veth SIP socket bind failed: {e}")))?;
-    sip_socket
-        .set_read_timeout(Some(VETH_INVITE_TIMEOUT))
-        .map_err(|e| BridgeError::Ims(format!("veth SIP socket set_read_timeout failed: {e}")))?;
+    let deadline = Instant::now() + VETH_INVITE_TIMEOUT;
 
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -61,9 +63,79 @@ pub(super) fn spawn_veth_uas_listener(
             veth_local_ip,
             veth_sip_port,
             wideband,
+            deadline,
         ));
     });
     Ok(rx)
+}
+
+/// Waits for an initial INVITE on `sip_socket` until `deadline`, answering
+/// any other request `481` and dropping anything unreadable. The deadline is
+/// measured on the clock, not as a count of read timeouts, so a stream of
+/// stray datagrams cannot stretch it (learnings, #236).
+fn receive_initial_invite(
+    sip_socket: &UdpSocket,
+    deadline: Instant,
+) -> BridgeResult<(SipRequest, SocketAddr)> {
+    let mut buf = [0u8; 4096];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(BridgeError::Ims(
+                "veth INVITE recv failed: no INVITE before the deadline".into(),
+            ));
+        }
+        sip_socket.set_read_timeout(Some(remaining)).map_err(|e| {
+            BridgeError::Ims(format!("veth SIP socket set_read_timeout failed: {e}"))
+        })?;
+        let (n, peer) = match sip_socket.recv_from(&mut buf) {
+            Ok(received) => received,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
+            Err(e) => return Err(BridgeError::Ims(format!("veth INVITE recv failed: {e}"))),
+        };
+        let req = match SipRequest::try_parse(&buf[..n]) {
+            Ok(Some((req, _))) => req,
+            // A response, or a datagram that is not a whole request: nothing
+            // to answer, and not ours.
+            Ok(None) | Err(_) => {
+                tracing::debug!(%peer, "ignoring a non-request datagram on the veth SIP link");
+                continue;
+            }
+        };
+        let initial = req.method == "INVITE"
+            && req
+                .header("To")
+                .is_none_or(|to| header_tag_of(to).is_none());
+        if initial {
+            return Ok((req, peer));
+        }
+        if req.method != "ACK" {
+            // RFC 3261 §12.2.2: a request for a dialog this listener does not
+            // have. Another call's veth leg is served on its own dialog.
+            tracing::info!(
+                method = %req.method,
+                call_id = ?req.header("Call-ID"),
+                "veth SIP link: answering a request that is not this call's INVITE 481"
+            );
+            let response = build_uas_response(
+                481,
+                "Call/Transaction Does Not Exist",
+                &req,
+                Some(&random_hex(4)),
+                None,
+                None,
+            );
+            let _ = sip_socket.send_to(response.as_bytes(), peer);
+        }
+    }
+}
+
+/// The `tag=` parameter of a `To`/`From` header value, if it has one.
+fn header_tag_of(value: &str) -> Option<&str> {
+    value.split(';').skip(1).find_map(|p| {
+        let (name, val) = p.trim_start().split_once('=')?;
+        name.eq_ignore_ascii_case("tag").then_some(val)
+    })
 }
 
 fn accept_veth_invite(
@@ -71,19 +143,9 @@ fn accept_veth_invite(
     veth_local_ip: IpAddr,
     veth_sip_port: u16,
     wideband: bool,
+    deadline: Instant,
 ) -> BridgeResult<VethUasResult> {
-    let mut buf = [0u8; 4096];
-    let (n, peer) = sip_socket
-        .recv_from(&mut buf)
-        .map_err(|e| BridgeError::Ims(format!("veth INVITE recv failed: {e}")))?;
-    let (req, _consumed) = SipRequest::try_parse(&buf[..n])?
-        .ok_or_else(|| BridgeError::Ims("incomplete veth INVITE datagram".into()))?;
-    if req.method != "INVITE" {
-        return Err(BridgeError::Ims(format!(
-            "expected INVITE on the veth SIP link, got {}",
-            req.method
-        )));
-    }
+    let (req, peer) = receive_initial_invite(sip_socket, deadline)?;
 
     let offer = sdp::parse_offer(&req.body)?;
     let rtp_socket = UdpSocket::bind((veth_local_ip, 0))
@@ -306,6 +368,11 @@ fn forward(
                         (src_dtmf, dst_dtmf)
                     {
                         if payload_type == src_pt {
+                            if !carrier.may_send_dtmf(&leg) {
+                                // The phone holds the call: no digit goes
+                                // toward the carrier (specs/166 FR-008).
+                                continue;
+                            }
                             if dst_pt != src_pt {
                                 relabel_dtmf_payload_type(&mut buf[..n], dst_pt);
                             }
@@ -337,8 +404,192 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
+    fn veth_request(method: &str, call_id: &str, to_tag: Option<&str>, body: &str) -> String {
+        let to = match to_tag {
+            Some(tag) => format!("<sip:agent-a@127.0.0.1>;tag={tag}"),
+            None => "<sip:agent-a@127.0.0.1>".to_string(),
+        };
+        let content_type = if body.is_empty() {
+            String::new()
+        } else {
+            "Content-Type: application/sdp\r\n".to_string()
+        };
+        format!(
+            "{method} sip:agent-a@127.0.0.1 SIP/2.0\r\n\
+             Via: SIP/2.0/UDP 127.0.0.1:5090;branch=z9hG4bK{call_id}{method}\r\n\
+             From: <sip:agent-b@127.0.0.1>;tag=b1\r\n\
+             To: {to}\r\n\
+             Call-ID: {call_id}\r\n\
+             CSeq: 1 {method}\r\n\
+             {content_type}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    const VETH_OFFER: &str = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n";
+
+    /// specs/166 D12: while one call is up, its veth leg's BYE can reach the
+    /// listener set up for the next call. It is answered 481, and the next
+    /// call's INVITE is still taken.
+    #[test]
+    fn a_stray_bye_before_the_invite_is_answered_481_and_the_invite_still_lands() {
+        let listener = loopback_socket();
+        let port = listener.local_addr().unwrap().port();
+        let agent_b = loopback_socket();
+        agent_b
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        agent_b
+            .send_to(
+                veth_request("BYE", "first-call", Some("a1"), "").as_bytes(),
+                listener.local_addr().unwrap(),
+            )
+            .unwrap();
+        agent_b
+            .send_to(
+                veth_request("INVITE", "second-call", None, VETH_OFFER).as_bytes(),
+                listener.local_addr().unwrap(),
+            )
+            .unwrap();
+
+        let result = accept_veth_invite(
+            &listener,
+            IpAddr::from(Ipv4Addr::LOCALHOST),
+            port,
+            false,
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert!(result.is_ok(), "the INVITE still lands: {:?}", result.err());
+
+        let mut buf = [0u8; 4096];
+        let (n, _) = agent_b.recv_from(&mut buf).unwrap();
+        let first = String::from_utf8_lossy(&buf[..n]).to_string();
+        assert!(first.starts_with("SIP/2.0 481 "), "{first}");
+        assert!(first.contains("Call-ID: first-call"), "{first}");
+        let (n, _) = agent_b.recv_from(&mut buf).unwrap();
+        let second = String::from_utf8_lossy(&buf[..n]).to_string();
+        assert!(second.starts_with("SIP/2.0 200 OK"), "{second}");
+        assert!(second.contains("Call-ID: second-call"), "{second}");
+    }
+
+    /// Stray datagrams that each arrive before a read timeout must not
+    /// stretch the wait past its deadline (learnings, #236).
+    #[test]
+    fn the_listener_gives_up_at_its_deadline_not_after_n_timeouts() {
+        let listener = loopback_socket();
+        let port = listener.local_addr().unwrap().port();
+        let target = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let spammer = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let agent_b = loopback_socket();
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = agent_b.send_to(
+                        veth_request("BYE", "first-call", Some("a1"), "").as_bytes(),
+                        target,
+                    );
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            })
+        };
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(400);
+        let result = accept_veth_invite(
+            &listener,
+            IpAddr::from(Ipv4Addr::LOCALHOST),
+            port,
+            false,
+            deadline,
+        );
+        let waited = start.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        spammer.join().unwrap();
+        assert!(result.is_err(), "no INVITE ever came");
+        assert!(
+            waited < Duration::from_millis(1200),
+            "gave up after {waited:?}, well past the 400 ms deadline"
+        );
+    }
+
     fn loopback_socket() -> UdpSocket {
         UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()
+    }
+
+    /// specs/166 FR-007: two calls on one line each run their own relay, and
+    /// a packet — audio or a DTMF event — reaches only its own call's other
+    /// leg, never the other call's.
+    #[test]
+    fn two_calls_relays_keep_each_calls_media_and_digits_to_itself() {
+        struct Call {
+            carrier_peer: UdpSocket,
+            veth_peer: UdpSocket,
+            stop: Arc<AtomicBool>,
+            handle: std::thread::JoinHandle<()>,
+        }
+        let start = |dtmf: Option<u8>| {
+            let pair = || {
+                let side = loopback_socket();
+                let peer = loopback_socket();
+                side.connect(peer.local_addr().unwrap()).unwrap();
+                peer.connect(side.local_addr().unwrap()).unwrap();
+                peer.set_read_timeout(Some(Duration::from_millis(400)))
+                    .unwrap();
+                (side, peer)
+            };
+            let (carrier, carrier_peer) = pair();
+            let (veth, veth_peer) = pair();
+            let stop = Arc::new(AtomicBool::new(false));
+            let meter = crate::ims::media_stats::MediaMeter::new();
+            let (crx, prx) = (meter.carrier_rx_counter(), meter.pbx_rx_counter());
+            let leg = pcmu_leg(dtmf.map(|pt| (pt, 8000)));
+            let s = stop.clone();
+            let handle = std::thread::spawn(move || {
+                relay_rtp(
+                    carrier,
+                    veth,
+                    s,
+                    crx,
+                    prx,
+                    leg,
+                    dtmf.map(|pt| (pt, 8000)),
+                    None,
+                )
+            });
+            Call {
+                carrier_peer,
+                veth_peer,
+                stop,
+                handle,
+            }
+        };
+        let one = start(Some(101));
+        let two = start(Some(101));
+        let rtp = |pt: u8, tag: u8| {
+            crate::ims::rtp::build_packet(1, 160, 0x1111_0000 + u32::from(tag), pt, &[tag; 4])
+        };
+        let mut buf = [0u8; 256];
+
+        for (from, to, other_to, tag) in [
+            (&one.carrier_peer, &one.veth_peer, &two.veth_peer, 1u8),
+            (&two.carrier_peer, &two.veth_peer, &one.veth_peer, 2),
+            (&one.veth_peer, &one.carrier_peer, &two.carrier_peer, 3),
+            (&two.veth_peer, &two.carrier_peer, &one.carrier_peer, 4),
+        ] {
+            for pt in [0u8, 101] {
+                from.send(&rtp(pt, tag)).unwrap();
+                let n = to.recv(&mut buf).expect("reaches its own call's other leg");
+                assert_eq!(&buf[n - 4..n], &[tag; 4], "payload type {pt}");
+                assert!(
+                    other_to.recv(&mut buf).is_err(),
+                    "never the other call's (payload type {pt})"
+                );
+            }
+        }
+        for call in [one, two] {
+            call.stop.store(true, Ordering::Relaxed);
+            call.handle.join().unwrap();
+        }
     }
 
     #[test]
@@ -667,6 +918,7 @@ mod tests {
             },
             sending: true,
             previous_audio: None,
+            phone_direction: crate::ims::sdp::MediaDirection::SendRecv,
         };
         assert!(relay.leg.set(relabelled));
 

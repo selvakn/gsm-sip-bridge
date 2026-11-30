@@ -17,7 +17,7 @@
 //! it once the `200 OK` is sent, and each direction of the relay reads it for
 //! every packet.
 
-use super::sdp::{ChosenCodec, NegotiatedCodec};
+use super::sdp::{ChosenCodec, MediaDirection, NegotiatedCodec};
 use std::sync::{Arc, Mutex};
 
 /// How the carrier leg's RTP is labelled for the codec the call runs: its
@@ -78,6 +78,13 @@ pub struct CarrierLegState {
     /// Only the direction from the carrier reads it
     /// ([`CarrierEnd::previous_audio`]).
     pub previous_audio: Option<(u8, bool)>,
+    /// The phone/PBX leg's own direction (specs/166 FR-008): `SendRecv`
+    /// until the phone holds the call. Kept apart from `sending`, which is the
+    /// carrier's side of a hold (#222), so each side's hold is its own
+    /// (FR-012). Set when Agent B reports the hold, not when the carrier
+    /// answers this side's re-INVITE, so the phone's hold applies even when
+    /// the carrier refuses it (FR-010).
+    pub phone_direction: MediaDirection,
 }
 
 /// Which label changes a relay can follow while it runs.
@@ -112,6 +119,7 @@ impl CarrierLeg {
                 labels: CarrierLabels::of(chosen),
                 sending: true,
                 previous_audio: None,
+                phone_direction: MediaDirection::SendRecv,
             }),
         })
     }
@@ -136,6 +144,15 @@ impl CarrierLeg {
                     && labels.octet_aligned == current.octet_aligned
             }
         }
+    }
+
+    /// The phone/PBX leg's direction changed (specs/166): only
+    /// `phone_direction` changes, whatever the carrier side is doing.
+    pub fn set_phone_direction(&self, direction: MediaDirection) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .phone_direction = direction;
     }
 
     /// Switches the relay to `state`. `false`, with nothing changed, when its
@@ -165,12 +182,27 @@ impl CarrierEnd {
         }
     }
 
-    /// Whether this direction may send now: always toward the telephone
-    /// leg, and toward the carrier only while the leg is sending.
+    /// Whether this direction may send audio now: always toward the
+    /// telephone leg, and toward the carrier only while both the carrier's
+    /// side and the phone's allow it (FR-012). A phone `sendonly` hold still
+    /// sends, which is how the PBX's hold music reaches the far party
+    /// (specs/166 D9); an `inactive` one does not.
     pub fn may_send(&self, state: &CarrierLegState) -> bool {
         match self {
             Self::Source(_) => true,
-            Self::Destination(_) => state.sending,
+            Self::Destination(_) => state.sending && state.phone_direction.sends(),
+        }
+    }
+
+    /// Whether this direction may send DTMF now: as [`Self::may_send`], but
+    /// never toward a carrier leg the phone holds in either direction — a
+    /// digit belongs to a live conversation, never to hold music (FR-008).
+    pub fn may_send_dtmf(&self, state: &CarrierLegState) -> bool {
+        match self {
+            Self::Source(_) => true,
+            Self::Destination(_) => {
+                self.may_send(state) && state.phone_direction == MediaDirection::SendRecv
+            }
         }
     }
 
@@ -216,6 +248,7 @@ mod tests {
                 },
                 sending: true,
                 previous_audio: None,
+                phone_direction: MediaDirection::SendRecv,
             }
         );
         assert_eq!(leg.codec(), NegotiatedCodec::AmrWb);
@@ -228,6 +261,7 @@ mod tests {
             labels: CarrierLabels::of(&amr_wb(102, false, Some(103))),
             sending: false,
             previous_audio: None,
+            phone_direction: MediaDirection::SendRecv,
         };
         assert!(leg.set(held));
         assert_eq!(leg.state(), held);
@@ -252,6 +286,7 @@ mod tests {
             },
             sending: true,
             previous_audio: None,
+            phone_direction: MediaDirection::SendRecv,
         };
         assert!(!leg.set(moved_audio));
         assert_eq!(leg.state(), start, "refused, nothing changed");
@@ -264,6 +299,7 @@ mod tests {
             },
             sending: false,
             previous_audio: None,
+            phone_direction: MediaDirection::SendRecv,
         };
         assert!(leg.set(held_new_dtmf));
         assert_eq!(leg.state(), held_new_dtmf);
@@ -278,6 +314,7 @@ mod tests {
             labels: CarrierLabels::of(&amr_wb(102, false, None)),
             sending: true,
             previous_audio: Some((96, true)),
+            phone_direction: MediaDirection::SendRecv,
         };
         assert!(leg.set(relabelled));
         let state = leg.state();
@@ -286,6 +323,79 @@ mod tests {
             Some((96, true))
         );
         assert_eq!(CarrierEnd::Destination(leg).previous_audio(&state), None);
+    }
+
+    /// specs/166 FR-008: a phone `inactive` hold passes nothing toward the
+    /// carrier; the carrier's audio still reaches the telephone leg.
+    #[test]
+    fn an_inactive_phone_hold_stops_audio_toward_the_carrier() {
+        let leg = CarrierLeg::new(&amr_wb(96, true, Some(105)), Relabel::Any);
+        leg.set_phone_direction(MediaDirection::Inactive);
+        let state = leg.state();
+        assert!(!CarrierEnd::Destination(leg.clone()).may_send(&state));
+        assert!(!CarrierEnd::Destination(leg.clone()).may_send_dtmf(&state));
+        assert!(CarrierEnd::Source(leg.clone()).may_send(&state));
+        leg.set_phone_direction(MediaDirection::SendRecv);
+        let state = leg.state();
+        assert!(CarrierEnd::Destination(leg.clone()).may_send(&state));
+        assert!(CarrierEnd::Destination(leg).may_send_dtmf(&state));
+    }
+
+    /// specs/166 D9: a `sendonly` hold still sends — the PBX's hold music
+    /// reaches the far party — but never a digit.
+    #[test]
+    fn a_sendonly_phone_hold_keeps_audio_but_stops_dtmf() {
+        let leg = CarrierLeg::new(&amr_wb(96, true, Some(105)), Relabel::Any);
+        leg.set_phone_direction(MediaDirection::SendOnly);
+        let state = leg.state();
+        let toward_carrier = CarrierEnd::Destination(leg);
+        assert!(toward_carrier.may_send(&state));
+        assert!(!toward_carrier.may_send_dtmf(&state));
+    }
+
+    /// FR-012: the carrier's hold and the phone's are kept apart, and audio
+    /// flows toward the carrier only while neither stops it. Setting one never
+    /// changes the other.
+    #[test]
+    fn carrier_and_phone_holds_combine() {
+        let leg = CarrierLeg::new(&amr_wb(96, true, None), Relabel::Any);
+        let toward =
+            |leg: &Arc<CarrierLeg>| CarrierEnd::Destination(leg.clone()).may_send(&leg.state());
+        for (carrier_sending, phone, sends) in [
+            (true, MediaDirection::SendRecv, true),
+            (true, MediaDirection::SendOnly, true),
+            (true, MediaDirection::Inactive, false),
+            (false, MediaDirection::SendRecv, false),
+            (false, MediaDirection::SendOnly, false),
+            (false, MediaDirection::Inactive, false),
+        ] {
+            leg.set_phone_direction(phone);
+            // The carrier's re-INVITE sets its state from what it read,
+            // which keeps the phone's direction.
+            assert!(leg.set(CarrierLegState {
+                sending: carrier_sending,
+                ..leg.state()
+            }));
+            assert_eq!(
+                leg.state().phone_direction,
+                phone,
+                "the carrier's set kept the phone's hold"
+            );
+            assert_eq!(
+                toward(&leg),
+                sends,
+                "carrier {carrier_sending}, phone {phone:?}"
+            );
+        }
+        leg.set(CarrierLegState {
+            sending: false,
+            ..leg.state()
+        });
+        leg.set_phone_direction(MediaDirection::SendRecv);
+        assert!(
+            !leg.state().sending,
+            "the phone's resume kept the carrier's hold"
+        );
     }
 
     #[test]

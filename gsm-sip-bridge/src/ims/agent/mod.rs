@@ -31,6 +31,7 @@
 //! | The `probe-inbound` diagnostic | [`probe`] |
 
 mod call;
+mod hold;
 mod inbound;
 mod origination;
 pub(crate) mod pcscf_pool;
@@ -42,14 +43,18 @@ mod registration_refresh;
 mod registration_tests;
 mod reinvite;
 mod session_refresh;
+#[cfg(test)]
+mod test_rig;
 mod veth;
+#[cfg(test)]
+mod waiting_tests;
 pub(crate) mod watchdog;
 
 use crate::config::VowifiConfig;
 use crate::control::protocol::{AgentKind, BridgeFailureReason, CallStatus, RegistrationStatus};
 use crate::error::{BridgeError, BridgeResult};
 use crate::ims::lifecycle::{
-    Admission, EndedBy, Maintenance, MaintenanceDecision, MaintenancePolicy,
+    Admission, EndedBy, LineOccupancy, Maintenance, MaintenanceDecision, MaintenancePolicy,
 };
 use crate::ims::observability;
 // Extracted to `ims::session` so the host-side cellular service uses the same
@@ -87,7 +92,7 @@ use std::time::{Duration, Instant, SystemTime};
 use call::test_active_call;
 use call::{
     classify_in_dialog_invite, handle_bye, hangup_carrier, report_answered_call_ended, ActiveCall,
-    AttachmentWatch, InDialogInvite,
+    InDialogInvite,
 };
 use origination::{
     begin_origination, tick_pending_origination, OriginationStatus, PendingOrigination,
@@ -430,6 +435,9 @@ fn run_inner(
         // Already this line's value: discovery applied any `[[vowifi.line]]`
         // override to the per-line config.
         reg_rejected_cooldown: Duration::from_secs(config.reg_rejected_cooldown_sec),
+        // Already this line's values, for the same reason.
+        call_waiting: config.call_waiting,
+        propagate_hold: config.propagate_hold,
         // The Wi-Fi path keeps its long-standing answer ordering (FR-020) and
         // has no attachment of its own to refresh.
         answer_preference: sdp::AnswerPreference::legacy(),
@@ -546,16 +554,18 @@ fn options_response(req: &SipRequest, to_tag: &str) -> String {
 /// matters is answered inside `inbound::handle_invite`'s ring loop, so a
 /// `CANCEL` reaching here names a transaction that is already over or was
 /// never ours — the method is served, the transaction is gone (§9.2).
-/// Whether `req` names the one call we have up, by Call-ID alone. Good
-/// enough for diagnostics that take no action either way (`log_ack`) and
-/// for `CANCEL` (which, per RFC 3261 §9.1, mirrors the original INVITE's
+/// Whether `req` names one of the calls this line has up (`live_call_ids`,
+/// at most two with call waiting, specs/166), by Call-ID alone. Good enough
+/// for diagnostics that take no action either way (`log_ack`) and for
+/// `CANCEL` (which, per RFC 3261 §9.1, mirrors the original INVITE's
 /// still-untagged `To` and so never carries a tag to check) — but NOT for
 /// anything that acts on the match, where a colliding or malformed Call-ID
-/// could satisfy it without the request actually belonging to this dialog.
+/// could satisfy it without the request actually belonging to that dialog.
 /// See `matches_caller_tag`/`names_active_dialog` for those (PR review,
 /// 2026-08-26).
-fn names_active_call(req: &SipRequest, active_call_id: Option<&str>) -> bool {
-    active_call_id.is_some_and(|id| req.header("Call-ID") == Some(id))
+fn names_active_call(req: &SipRequest, live_call_ids: &[&str]) -> bool {
+    req.header("Call-ID")
+        .is_some_and(|id| live_call_ids.contains(&id))
 }
 
 /// How long a declined INVITE is remembered for its ACK: Timer H, 64·T1
@@ -642,11 +652,11 @@ enum AckDisposition {
 
 fn ack_disposition(
     req: &SipRequest,
-    active_call_id: Option<&str>,
+    live_call_ids: &[&str],
     declines: &RecentDeclines,
     now: Instant,
 ) -> AckDisposition {
-    if names_active_call(req, active_call_id) {
+    if names_active_call(req, live_call_ids) {
         AckDisposition::ActiveCall
     } else if req
         .header("Call-ID")
@@ -718,30 +728,42 @@ fn names_active_dialog(
         && matches_caller_tag(req, caller_from)
 }
 
-/// A `CANCEL` naming the one call we have up gets `200 OK` on that call's
-/// own `To` tag (RFC 3261 §9.2); anything else falls to
-/// `unserved_method_response`'s general "no such transaction" `481`.
-fn cancel_response(
-    req: &SipRequest,
-    active: Option<(&str, &str)>,
-    fallback_to_tag: &str,
-) -> String {
-    match active {
-        Some((call_id, to_tag)) if Some(call_id) == req.header("Call-ID") => {
-            build_uas_response(200, "OK", req, Some(to_tag), None, None)
-        }
-        _ => unserved_method_response(req, fallback_to_tag),
+/// A `CANCEL` naming one of the calls this line has up (`live`, each as
+/// `(Call-ID, our To tag)`) gets `200 OK` on that call's own `To` tag (RFC
+/// 3261 §9.2); anything else falls to `unserved_method_response`'s general
+/// "no such transaction" `481`.
+fn cancel_response(req: &SipRequest, live: &[(&str, &str)], fallback_to_tag: &str) -> String {
+    match live
+        .iter()
+        .find(|(call_id, _)| Some(*call_id) == req.header("Call-ID"))
+    {
+        Some((_, to_tag)) => build_uas_response(200, "OK", req, Some(to_tag), None, None),
+        None => unserved_method_response(req, fallback_to_tag),
     }
 }
 
-/// `None` when `req` names the one call we have up (the caller goes on to
-/// actually end it); `Some` with the `481` to send when it does not — a
-/// request naming a dialog we don't recognise (or arriving with no active
-/// call at all) is refused, not silently treated as ending whatever call
-/// happens to be active (RFC 3261 §12.2.2; specs/042-dialog-transaction-identity, MT-08).
-fn bye_response_if_unmatched(req: &SipRequest, active_call: Option<&ActiveCall>) -> Option<String> {
-    let matched = active_call
-        .is_some_and(|call| names_active_dialog(req, &call.call_id, &call.to_tag, &call.dialog.to));
+/// The call among `calls` whose exact dialog `req` names (Call-ID and both
+/// tags, `names_active_dialog`), if any.
+fn call_in_dialog<'a>(
+    req: &SipRequest,
+    calls: impl IntoIterator<Item = &'a ActiveCall>,
+) -> Option<&'a ActiveCall> {
+    calls
+        .into_iter()
+        .find(|call| names_active_dialog(req, &call.call_id, &call.to_tag, &call.dialog.to))
+}
+
+/// `None` when `req` names the dialog of one of the calls this line has up
+/// (the caller goes on to actually end that call); `Some` with the `481` to
+/// send when it does not — a request naming a dialog we don't recognise (or
+/// arriving with no call up at all) is refused, not silently treated as
+/// ending whatever call happens to be up (RFC 3261 §12.2.2;
+/// specs/042-dialog-transaction-identity, MT-08).
+fn bye_response_if_unmatched<'a>(
+    req: &SipRequest,
+    calls: impl IntoIterator<Item = &'a ActiveCall>,
+) -> Option<String> {
+    let matched = call_in_dialog(req, calls).is_some();
     if matched {
         None
     } else {
@@ -826,6 +848,11 @@ pub(crate) struct InboundParams<'a> {
     /// This line's resolved `reg_rejected_cooldown_sec` (specs/089) — each
     /// caller resolves its own section and per-line override.
     pub reg_rejected_cooldown: Duration,
+    /// This line's resolved `call_waiting` (specs/166) — each caller resolves
+    /// its own section and per-line override, as for `reg_rejected_cooldown`.
+    pub call_waiting: bool,
+    /// This line's resolved `propagate_hold` (specs/166), resolved the same way.
+    pub propagate_hold: bool,
     pub answer_preference: sdp::AnswerPreference,
     /// Port the telephone-side half dials for its leg. The two halves must
     /// agree; see `inbound::handle_invite`.
@@ -905,6 +932,8 @@ pub(crate) fn serve_inbound(p: InboundParams) -> BridgeResult<()> {
         gm_options_keepalive,
         amr_mode_set,
         reg_rejected_cooldown,
+        call_waiting,
+        propagate_hold,
         answer_preference,
         veth_sip_port,
         pre_renewal,
@@ -1116,6 +1145,8 @@ pub(crate) fn serve_inbound(p: InboundParams) -> BridgeResult<()> {
             obs: &obs,
             progress: &progress,
             reg_rejected_cooldown,
+            call_waiting,
+            propagate_hold,
             pcscf_source: pcscf_source.as_deref(),
         },
         pcscf_pool,
@@ -1134,6 +1165,8 @@ pub(crate) struct PendingPlaceCall {
     control: TcpStream,
     call_id: String,
     destination: String,
+    /// See `ControlMessage::PlaceCall::allow_waiting` (specs/166).
+    allow_waiting: bool,
 }
 
 /// Answers `vowifi-status`/`volte-status` queries (`ControlMessage::StatusQuery`
@@ -1173,12 +1206,14 @@ fn run_status_listener(
             Ok(ControlMessage::PlaceCall {
                 call_id,
                 destination,
+                allow_waiting,
             }) => {
                 if place_call_tx
                     .send(PendingPlaceCall {
                         control: stream,
                         call_id,
                         destination,
+                        allow_waiting,
                     })
                     .is_err()
                 {
@@ -2061,6 +2096,12 @@ struct DispatchParams<'a> {
     /// `config::VowifiConfig::reg_rejected_cooldown_sec`; consumed by
     /// [`LoopState::on_network_deregistration`].
     reg_rejected_cooldown: Duration,
+    /// See `config::VowifiConfig::call_waiting`, this line's resolved value;
+    /// consumed by the admission rule (`Admission::for_line`).
+    call_waiting: bool,
+    /// See `config::VowifiConfig::propagate_hold`, this line's resolved
+    /// value; consumed by `hold`.
+    propagate_hold: bool,
     /// See `InboundParams::pcscf_source`.
     pcscf_source: Option<&'a str>,
 }
@@ -2076,6 +2117,7 @@ impl DispatchParams<'_> {
 
     fn invite_ctx(&self) -> inbound::InviteContext<'_> {
         inbound::InviteContext {
+            waiting: false,
             control_addr: self.control_addr,
             veth_local_ip: self.veth_local_ip,
             wideband: self.wideband,
@@ -2112,7 +2154,9 @@ struct RejectionCooldown {
 
 /// The state the dispatch loop carries across iterations.
 struct LoopState {
-    active_call: Option<ActiveCall>,
+    /// The calls this line has connected: one, or two with call waiting on
+    /// (specs/166). Each is addressed by its Call-ID.
+    calls: call::LineCalls,
     /// An outbound call being placed but not yet bridged (specs/029). Held
     /// here, not blocked on inside a helper, so the loop keeps answering
     /// everything else — inbound INVITEs, a caller hangup, the Gm keepalive —
@@ -2135,8 +2179,6 @@ struct LoopState {
     /// re-attachment the renewal hook performs inherits the same deferral —
     /// see `PreRenewalHook`).
     maintenance: MaintenancePolicy,
-    /// FR-011 mid-call attachment watch, reset per call.
-    watch: AttachmentWatch,
     /// specs/028-gm-tcp-reconnect: Gm signaling-connection liveness. `ping`
     /// drives the idle OPTIONS keepalive; `reconnect_attempts` counts
     /// consecutive repair failures for the current episode (reset on a
@@ -2212,8 +2254,14 @@ struct LoopState {
     after_blocking_handler: bool,
     /// An incoming call is ringing and the loop is parked in its wait. The
     /// line is occupied from then on, so failures met meanwhile are deferred
-    /// like those of a connected call. Set by [`registration_refresh::RingRefresh`].
+    /// like those of a connected call. Set by [`registration_refresh::RingLoop`].
     ringing: bool,
+    /// The ringing call must stop, and why: set while [`Self::ringing`] when
+    /// the network rejects our registration or the attachment is lost, which
+    /// ends every call the loop holds but cannot reach the call still being
+    /// set up inside the ring wait. The wait takes it ([`inbound::RingService::stop_ringing`]),
+    /// declines the carrier and ends the phone leg.
+    ring_stop: Option<&'static str>,
     /// Call-ID of the last INVITE whose caller identity was unreadable and
     /// already logged, so a retransmission of it (our final response lost)
     /// does not repeat the warning — see [`Self::unreadable_caller_to_log`].
@@ -2238,12 +2286,11 @@ struct LoopState {
 impl LoopState {
     fn new() -> Self {
         Self {
-            active_call: None,
+            calls: call::LineCalls::default(),
             origination: None,
             backoff: RETRY_INITIAL_BACKOFF,
             next_renewal_attempt: None,
             maintenance: MaintenancePolicy::new(),
-            watch: AttachmentWatch::default(),
             ping: PingState::default(),
             reconnect_attempts: 0,
             force_renewal: false,
@@ -2259,6 +2306,7 @@ impl LoopState {
             held: std::collections::VecDeque::new(),
             after_blocking_handler: false,
             ringing: false,
+            ring_stop: None,
             gm_conn: crate::ims::GmConnectionState::Up,
             consecutive_renewal_failures: 0,
             last_registered: Instant::now(),
@@ -2297,8 +2345,43 @@ impl LoopState {
     /// Is this line occupied — by a bridged call or an attempt still being
     /// placed? An in-flight origination counts: its INVITE transaction is live
     /// on this transport (specs/029).
+    /// This line as the admission rule reads it (`Admission::for_line`): its
+    /// connected calls, and whether a call is being set up — an outbound one
+    /// being placed, or an inbound one ringing while the loop is parked in its
+    /// wait.
+    fn occupancy(&self) -> LineOccupancy {
+        LineOccupancy {
+            connected: self.calls.len(),
+            setup_in_progress: self.origination.is_some() || self.ringing,
+        }
+    }
+
+    /// Whether the line has any call or any setup in progress. Work deferred
+    /// "while a call is up" waits for every call to end (specs/166 FR-015).
     fn busy(&self) -> bool {
-        self.active_call.is_some() || self.origination.is_some() || self.ringing
+        !self.calls.is_empty() || self.origination.is_some() || self.ringing
+    }
+
+    /// The line's one call, in tests that hold at most one.
+    #[cfg(test)]
+    fn the_call(&self) -> Option<&ActiveCall> {
+        assert!(self.calls.len() <= 1, "this test expects at most one call");
+        self.calls.iter().next()
+    }
+
+    /// Publishes how many calls the line has connected (the `active_calls`
+    /// gauge and the tunnel supervisor's calls file), at every point the
+    /// number changes (specs/166 D13).
+    fn publish_calls(&self, obs: &observability::AgentObservability) {
+        obs.set_active_calls(u32::try_from(self.calls.len()).unwrap_or(u32::MAX));
+    }
+
+    /// Lets maintenance held for a call run, once no call or setup is left on
+    /// the line (FR-015). With a second call still up it stays held.
+    fn release_if_idle(&mut self) {
+        if !self.busy() {
+            self.maintenance.release();
+        }
     }
 
     /// Records one failed renewal attempt: puts the next one on the backoff
@@ -2800,6 +2883,13 @@ fn dispatch_loop(
     st.pool = pool;
     st.ping.periodic = p.gm_options_keepalive;
     st.publish_initial_gm_state(p.obs);
+    // This line's resolved specs/166 settings, once, so a log shows which
+    // behaviour a call on it gets.
+    tracing::info!(
+        call_waiting = p.call_waiting,
+        propagate_hold = p.propagate_hold,
+        "line call handling"
+    );
     let respond_on_client = p.respond_on_client;
     if respond_on_client {
         tracing::warn!(
@@ -2815,16 +2905,7 @@ fn dispatch_loop(
         // per pass, rather than at each of the places an attempt can end.
         p.obs.set_outbound_setup(st.origination.is_some());
 
-        if st.handle_pbx_hangup(session, inbound, p) {
-            continue;
-        }
-        if st.handle_attachment_loss(session, p) {
-            continue;
-        }
-        if st.handle_session_refresh(session, inbound, p) {
-            continue;
-        }
-        if st.handle_refresh_ack_timeout(session, inbound, p) {
+        if st.service_calls(session, inbound, p) {
             continue;
         }
         st.advance_origination(session, p);
@@ -2878,49 +2959,8 @@ fn dispatch_loop(
             other => other,
         };
         match received {
-            Ok((SipMessage::Request(req), sink)) if req.method == "INVITE" => {
-                let _phase = p.progress.phase_guard(watchdog::Phase::InboundCall);
-                st.handle_inbound_invite(session, inbound, p, &req, &sink);
-                // The call may have rung for up to a minute with the loop
-                // parked; whatever arrived meanwhile is handled before timers.
-                st.after_blocking_handler = true;
-            }
-            Ok((SipMessage::Request(req), sink)) if req.method == "BYE" => {
-                st.handle_carrier_bye(p, &req, &sink);
-            }
-            Ok((SipMessage::Request(req), sink)) if req.method == "CANCEL" => {
-                st.handle_carrier_cancel(&req, &sink);
-            }
-            Ok((SipMessage::Request(req), _)) if req.method == "ACK" => {
-                st.handle_ack(session, inbound, p, &req);
-            }
-            Ok((SipMessage::Request(req), sink)) if req.method == "NOTIFY" => {
-                st.handle_reg_notify(session, p, &req, &sink)?;
-            }
-            Ok((SipMessage::Request(req), sink)) if req.method == "MESSAGE" => {
-                handle_message(session, p, &mut st.reports, &req, &sink);
-            }
-            Ok((SipMessage::Request(req), sink)) if req.method == "UPDATE" => {
-                st.handle_carrier_update(&req, &sink);
-            }
-            Ok((SipMessage::Request(req), sink)) if req.method == "OPTIONS" => {
-                tracing::debug!("received OPTIONS keepalive; answering 200 OK");
-                respond(
-                    &sink,
-                    "200 OK (OPTIONS)",
-                    &options_response(&req, &random_hex(4)),
-                );
-            }
             Ok((SipMessage::Request(req), sink)) => {
-                tracing::info!(
-                    method = %req.method,
-                    "inbound request this UAS does not serve; refusing it explicitly"
-                );
-                respond(
-                    &sink,
-                    "response to an unserved method",
-                    &unserved_method_response(&req, &random_hex(4)),
-                );
+                st.dispatch_request(session, inbound, p, &req, &sink)?;
             }
             Ok((SipMessage::Response(resp), _)) => {
                 if !st.handle_registration_answer(
@@ -2946,6 +2986,76 @@ fn dispatch_loop(
 }
 
 impl LoopState {
+    /// The per-pass work every connected call needs, whether the loop runs or
+    /// a wait parks it (an inbound call ringing): a hangup from Agent B, a
+    /// lost attachment, the session timer, and an overdue refresh `ACK`.
+    /// `true` when a call ended, so the loop starts its next pass.
+    fn service_calls(
+        &mut self,
+        session: &mut crate::ims::RegisteredSession,
+        inbound: &Inbound,
+        p: &DispatchParams,
+    ) -> bool {
+        let ended = self.handle_pbx_hangup(session, inbound, p)
+            || self.handle_attachment_loss(session, p)
+            || self.handle_session_refresh(session, inbound, p)
+            || self.handle_refresh_ack_timeout(session, inbound, p);
+        // Every pass, after the handlers that can end a call: a hold
+        // re-INVITE is never started for a call just torn down (specs/166).
+        self.drive_holds(session, Instant::now());
+        ended
+    }
+
+    /// Serves one request from the network: the loop's own entry point for
+    /// every method, used by the loop and by any wait that parks it, so a
+    /// request is handled the same way wherever it arrives (learnings: code
+    /// that runs in a second place calls the same functions). `Err` only when
+    /// the renewal budget is spent.
+    fn dispatch_request(
+        &mut self,
+        session: &mut crate::ims::RegisteredSession,
+        inbound: &Inbound,
+        p: &DispatchParams,
+        req: &SipRequest,
+        sink: &SipSink,
+    ) -> BridgeResult<()> {
+        match req.method.as_str() {
+            "INVITE" => {
+                let _phase = p.progress.phase_guard(watchdog::Phase::InboundCall);
+                self.handle_inbound_invite(session, inbound, p, req, sink);
+                // The call may have rung for up to a minute with the loop
+                // parked; whatever arrived meanwhile is handled before timers.
+                self.after_blocking_handler = true;
+            }
+            "BYE" => self.handle_carrier_bye(p, req, sink),
+            "CANCEL" => self.handle_carrier_cancel(req, sink),
+            "ACK" => self.handle_ack(session, inbound, p, req),
+            "NOTIFY" => self.handle_reg_notify(session, p, req, sink)?,
+            "MESSAGE" => handle_message(session, p, &mut self.reports, req, sink),
+            "UPDATE" => self.handle_carrier_update(req, sink),
+            "OPTIONS" => {
+                tracing::debug!("received OPTIONS keepalive; answering 200 OK");
+                respond(
+                    sink,
+                    "200 OK (OPTIONS)",
+                    &options_response(req, &random_hex(4)),
+                );
+            }
+            _ => {
+                tracing::info!(
+                    method = %req.method,
+                    "inbound request this UAS does not serve; refusing it explicitly"
+                );
+                respond(
+                    sink,
+                    "response to an unserved method",
+                    &unserved_method_response(req, &random_hex(4)),
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Keep the shared health inputs the status listener reads current — the
     /// busy flag and any deferred maintenance — so a `volte-status` query is
     /// answered from the same state the loop is acting on. Cheap: one lock
@@ -2987,24 +3097,39 @@ impl LoopState {
         inbound: &Inbound,
         p: &DispatchParams,
     ) -> bool {
-        let Some(call) = &mut self.active_call else {
+        // Each call has its own control connection to Agent B; any of them
+        // can carry the hangup, or a phone hold (specs/166).
+        let mut ended = None;
+        let mut holds = Vec::new();
+        for call in self.calls.iter_mut() {
+            match call.ctrl_rx.try_recv() {
+                Ok(ControlMessage::CallEnded { reason, .. }) => {
+                    ended = Some((call.call_id.clone(), reason));
+                    break;
+                }
+                Ok(ControlMessage::PhoneHold { direction, .. }) => {
+                    holds.push((call.call_id.clone(), direction));
+                }
+                Ok(other) => {
+                    tracing::debug!(call_id = %call.call_id, message = ?other, "ignoring control message during an active call");
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    // Agent B is gone; we can't keep a half-bridged call up.
+                    tracing::warn!(call_id = %call.call_id, "Agent B's control connection dropped mid-call");
+                    ended = Some((call.call_id.clone(), reason::TRANSPORT_ERROR.to_string()));
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        for (call_id, direction) in holds {
+            self.on_phone_hold(p, &call_id, &direction);
+        }
+        let Some((call_id, end_reason)) = ended else {
             return false;
         };
-        let end_reason = match call.ctrl_rx.try_recv() {
-            Ok(ControlMessage::CallEnded { reason, .. }) => reason,
-            Ok(other) => {
-                tracing::debug!(message = ?other, "ignoring control message during an active call");
-                return false;
-            }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                // Agent B is gone; we can't keep a half-bridged call up.
-                tracing::warn!(call_id = %call.call_id, "Agent B's control connection dropped mid-call");
-                reason::TRANSPORT_ERROR.to_string()
-            }
-            Err(mpsc::TryRecvError::Empty) => return false,
-        };
 
-        let mut call = self.active_call.take().expect("just matched Some");
+        let mut call = self.calls.take(&call_id).expect("just found by Call-ID");
         // The telephone side hung up first (or reported its leg failed).
         // Attribute it before reporting; Agent B's own reason string still
         // drives the BYE for the finer detail.
@@ -3018,8 +3143,10 @@ impl LoopState {
         call.stop.store(true, Ordering::Relaxed);
         report_answered_call_ended(p.obs, &call);
         hangup_carrier(session, inbound, call, &end_reason);
-        // The call is over; any maintenance held for it may now run.
-        self.maintenance.release();
+        self.publish_calls(p.obs);
+        // The call is over; any maintenance held for it may now run, unless
+        // another call is still up.
+        self.release_if_idle();
         true
     }
 
@@ -3032,26 +3159,38 @@ impl LoopState {
         session: &mut crate::ims::RegisteredSession,
         p: &DispatchParams,
     ) -> bool {
-        let (Some(call), Some(check)) = (&self.active_call, p.attachment_check) else {
+        let Some(check) = p.attachment_check else {
             return false;
         };
-        if !self.watch.attachment_lost(call.meter.carrier_rx(), check) {
+        // Each call is judged against its own media baseline, but the
+        // attachment is the line's: once it is confirmed lost on any call,
+        // every call on the line is over (specs/166 FR-017).
+        let lost = self
+            .calls
+            .iter_mut()
+            .any(|call| call.watch.attachment_lost(call.meter.carrier_rx(), check));
+        if !lost {
             return false;
         }
-        let mut call = self.active_call.take().expect("just matched Some");
-        tracing::warn!(
-            call_id = %call.call_id,
-            "ending call: the network attachment was lost mid-call \
-             (not a caller hangup) — FR-011"
-        );
-        call.lifecycle.end(EndedBy::AttachmentLost);
-        // See the matching comment in `handle_pbx_hangup` — stop the media/
-        // RTCP threads before reading what they published, not after.
-        call.stop.store(true, Ordering::Relaxed);
-        report_answered_call_ended(p.obs, &call);
-        call::end_call_best_effort(session, call, reason::ATTACHMENT_LOST);
-        self.maintenance.release();
-        self.watch = AttachmentWatch::default();
+        for mut call in self.calls.take_all() {
+            tracing::warn!(
+                call_id = %call.call_id,
+                "ending call: the network attachment was lost mid-call \
+                 (not a caller hangup) — FR-011"
+            );
+            call.lifecycle.end(EndedBy::AttachmentLost);
+            // See the matching comment in `handle_pbx_hangup` — stop the media/
+            // RTCP threads before reading what they published, not after.
+            call.stop.store(true, Ordering::Relaxed);
+            report_answered_call_ended(p.obs, &call);
+            call::end_call_best_effort(session, call, reason::ATTACHMENT_LOST);
+        }
+        if self.ringing {
+            // The call ringing in the parked wait is on the same attachment.
+            self.ring_stop = Some(reason::ATTACHMENT_LOST);
+        }
+        self.publish_calls(p.obs);
+        self.release_if_idle();
         true
     }
 
@@ -3071,30 +3210,38 @@ impl LoopState {
         inbound: &Inbound,
         p: &DispatchParams,
     ) -> bool {
-        let Some(call) = &mut self.active_call else {
-            return false;
-        };
-        let Some(refresh) = &mut call.session_refresh else {
-            return false;
-        };
-        match refresh.verdict(Instant::now()) {
-            RefreshVerdict::Idle => false,
-            RefreshVerdict::SendNow => {
-                let session_expires = refresh.refresh_header_value();
-                let req = call
-                    .dialog
-                    .build_update_for(&call.call_id, &session_expires);
-                match session.transport_mut().and_then(|t| t.send(&req)) {
-                    Ok(()) => refresh.on_sent(call.dialog.cseq, Instant::now()),
-                    Err(e) => {
-                        tracing::warn!(call_id = %call.call_id, error = %e, "outbound: failed to send session-timer refresh");
-                        refresh.on_send_failed();
+        let now = Instant::now();
+        let mut overdue = None;
+        for call in self.calls.iter_mut() {
+            let Some(refresh) = &mut call.session_refresh else {
+                continue;
+            };
+            match refresh.verdict(now) {
+                RefreshVerdict::Idle => {}
+                RefreshVerdict::SendNow => {
+                    let session_expires = refresh.refresh_header_value();
+                    let cseq = call.dialog.cseq;
+                    let req = call
+                        .dialog
+                        .build_update_for(&call.call_id, &session_expires);
+                    match session.transport_mut().and_then(|t| t.send(&req)) {
+                        Ok(()) => refresh.on_sent(cseq, Instant::now()),
+                        Err(e) => {
+                            tracing::warn!(call_id = %call.call_id, error = %e, "outbound: failed to send session-timer refresh");
+                            refresh.on_send_failed();
+                        }
                     }
                 }
-                false
+                RefreshVerdict::Overdue => {
+                    overdue = Some(call.call_id.clone());
+                    break;
+                }
             }
-            RefreshVerdict::Overdue => {
-                let mut call = self.active_call.take().expect("just matched Some");
+        }
+        match overdue {
+            None => false,
+            Some(call_id) => {
+                let mut call = self.calls.take(&call_id).expect("just found by Call-ID");
                 tracing::warn!(
                     call_id = %call.call_id,
                     "ending call: RFC 4028 session-timer refresh failed or was never \
@@ -3104,7 +3251,8 @@ impl LoopState {
                 call.stop.store(true, Ordering::Relaxed);
                 report_answered_call_ended(p.obs, &call);
                 hangup_carrier(session, inbound, call, reason::SESSION_TIMER_EXPIRED);
-                self.maintenance.release();
+                self.publish_calls(p.obs);
+                self.release_if_idle();
                 true
             }
         }
@@ -3126,19 +3274,20 @@ impl LoopState {
         // applies to a `BYE`, so a stale, cross-dialog, or unrelated
         // body-less `UPDATE` sharing this call's Call-ID cannot reset the
         // refresh deadline.
-        let accepts = self.active_call.as_ref().is_some_and(|call| {
-            names_active_dialog(req, &call.call_id, &call.to_tag, &call.dialog.to)
-                && req.body.trim().is_empty()
-                && call
-                    .session_refresh
-                    .as_ref()
-                    .is_some_and(|r| r.refresher() == Refresher::Uas)
-        });
-        if accepts {
+        let accepts = call_in_dialog(req, self.calls.iter())
+            .filter(|call| {
+                req.body.trim().is_empty()
+                    && call
+                        .session_refresh
+                        .as_ref()
+                        .is_some_and(|r| r.refresher() == Refresher::Uas)
+            })
+            .map(|call| call.call_id.clone());
+        if let Some(call_id) = accepts {
             let call = self
-                .active_call
-                .as_mut()
-                .expect("just matched Some in `accepts`");
+                .calls
+                .get_mut(&call_id)
+                .expect("just matched in `accepts`");
             call.session_refresh
                 .as_mut()
                 .expect("just matched Some in `accepts`")
@@ -3187,7 +3336,10 @@ impl LoopState {
         agent: &str,
         access_network_info: &str,
     ) {
-        let Some(call) = self.active_call.as_mut() else {
+        let Some(call) = req
+            .header("Call-ID")
+            .and_then(|call_id| self.calls.get_mut(call_id))
+        else {
             return;
         };
         let decline = |why: &str| {
@@ -3198,6 +3350,22 @@ impl LoopState {
             decline("the request does not carry this call's dialog tags");
             return;
         }
+        // RFC 3261 §14.2: this side's own hold re-INVITE is open on the
+        // dialog, so the carrier's waits and retries (specs/166).
+        if call.phone_hold.in_flight.is_some() {
+            tracing::info!(call_id = %call.call_id, "answering the carrier's re-INVITE 491: this side's hold re-INVITE is still open");
+            let _ = sink.send(&build_uas_response(
+                491,
+                "Request Pending",
+                req,
+                Some(&call.to_tag),
+                None,
+                None,
+            ));
+            return;
+        }
+        // The phone/PBX's own hold narrows any answer (specs/166).
+        let phone = call.phone_hold.desired;
         // A body that cannot be read is not the same as no body. Taken for an
         // offerless refresh, it would be answered with an offer the carrier
         // never asked for, and the carrier's `ACK`, rightly without a body,
@@ -3218,7 +3386,7 @@ impl LoopState {
             return;
         };
         // An offerless refresh's answer is brought by its `ACK`.
-        let (offerless, modification) = match media.classify(offer.as_deref()) {
+        let (offerless, modification) = match media.classify_for(offer.as_deref(), phone) {
             reinvite::ReinviteVerdict::Refresh => (false, None),
             reinvite::ReinviteVerdict::OfferlessRefresh => (true, None),
             reinvite::ReinviteVerdict::Modify(modification) => (false, Some(modification)),
@@ -3260,16 +3428,19 @@ impl LoopState {
                 .iter()
                 .map(|(name, value)| (*name, value.as_str())),
         );
-        let answer = modification
-            .as_ref()
-            .map_or(media.local_sdp(), |modification| modification.answer());
+        // Unchanged SDP is resent as agreed, versioned above any offer of
+        // ours the carrier may have applied unanswered (RFC 3264 §8).
+        let answer = match &modification {
+            Some(modification) => modification.answer().to_string(),
+            None => media.sdp_to_resend().to_string(),
+        };
         let response = build_uas_response_with_headers(
             200,
             "OK",
             req,
             Some(&call.to_tag),
             Some(contact),
-            Some(answer),
+            Some(&answer),
             &headers,
         );
         if let Err(e) = sink.send(&response) {
@@ -3340,33 +3511,42 @@ impl LoopState {
             // The outbound call is now bridged — treat it like any other
             // active call (fresh media baseline so the last call's counts
             // can't read as a stall on this one).
-            p.obs.set_active_calls(1);
             p.obs.begin_live_call(call.live_call());
-            self.watch = AttachmentWatch::default();
-            self.active_call = Some(call);
+            self.calls.push(call);
+            self.publish_calls(p.obs);
         } else if self.origination.is_none() {
             // Resolved as a failure/abandonment (not bridged, not still
-            // pending): a renewal held for it may now run.
-            self.maintenance.release();
+            // pending): a renewal held for it may now run, unless a call is
+            // still up.
+            self.release_if_idle();
         }
     }
 
-    /// Outbound calling (specs/025-outbound-calling) — the same
-    /// one-call-at-a-time rule `Admission::RejectBusy` already applies to a
-    /// *carrier*-originated INVITE, for the other direction. A request arriving
-    /// while the line is occupied gets an immediate `busy` `CallFailed` — never
-    /// left queued in the channel for whenever the current call happens to end,
-    /// which could be a long, silent wait from Agent B's side.
-    /// `contains("busy")` is what `run_outbound_listener` (`vowifi/mod.rs`)
-    /// checks to decide whether to try a different line rather than giving up
-    /// outright.
-    /// Why this line must refuse a `PlaceCall` outright, if it must. Refused
-    /// before `CallAttempting`, Agent B treats the line as unavailable and
-    /// tries the next one. During a reg-event `rejected` cooldown the network
-    /// has released this binding (TS 24.229 §5.4.1.5), so an INVITE on it
-    /// would only fail at the carrier, too late for Agent B to move on.
-    fn outbound_refusal(&self) -> Option<&'static str> {
-        if self.busy() {
+    /// Why this line must refuse a `PlaceCall` outright, if it must.
+    ///
+    /// Outbound calling (specs/025-outbound-calling) is admitted by the same
+    /// rule a *carrier*-originated INVITE is (`Admission::for_line`), for the
+    /// other direction. A line with a call or a setup in progress refuses
+    /// `busy`, unless the rule would take a waiting call there (`call_waiting`
+    /// on, one connected call, specs/166) and Agent B's request said it would
+    /// accept one (`allow_waiting`). A refused request gets an immediate
+    /// `CallFailed` — never left queued in the channel for whenever the
+    /// current call happens to end, which could be a long, silent wait from
+    /// Agent B's side. Refused before `CallAttempting`, Agent B treats the
+    /// line as unavailable and tries the next one; it tells a busy line by the
+    /// reason being exactly `busy` (`run_outbound_listener` in `vowifi/mod.rs`),
+    /// so the string must not change.
+    ///
+    /// During a reg-event `rejected` cooldown the network has released this
+    /// binding (TS 24.229 §5.4.1.5), so an INVITE on it would only fail at the
+    /// carrier, too late for Agent B to move on.
+    fn outbound_refusal(&self, call_waiting: bool, allow_waiting: bool) -> Option<&'static str> {
+        let admitted = match Admission::for_line(&self.occupancy(), call_waiting) {
+            Admission::Accept => true,
+            Admission::AcceptWaiting => allow_waiting,
+            Admission::RejectBusy => false,
+        };
+        if !admitted {
             Some("busy")
         } else if self.rejection.is_some() {
             Some(reason::REGISTRATION_REJECTED)
@@ -3384,7 +3564,7 @@ impl LoopState {
         let Ok(mut pending) = place_call_rx.try_recv() else {
             return false;
         };
-        if let Some(reason) = self.outbound_refusal() {
+        if let Some(reason) = self.outbound_refusal(p.call_waiting, pending.allow_waiting) {
             tracing::debug!(
                 call_id = %pending.call_id,
                 reason,
@@ -3464,10 +3644,11 @@ impl LoopState {
         // `names_active_dialog` check (which requires it) would wrongly
         // reject exactly the retransmission case this exists to catch; the
         // caller's tag is present on every request in the dialog regardless.
-        if let Some(call) = self.active_call.as_ref() {
-            if req.header("Call-ID") == Some(call.call_id.as_str())
-                && matches_caller_tag(req, &call.dialog.to)
-            {
+        let in_dialog = req
+            .header("Call-ID")
+            .and_then(|call_id| self.calls.get(call_id));
+        if let Some(call) = in_dialog {
+            if matches_caller_tag(req, &call.dialog.to) {
                 if let InDialogInvite::RetransmittedOriginal =
                     classify_in_dialog_invite(req, call.answered_invite.as_ref())
                 {
@@ -3514,18 +3695,43 @@ impl LoopState {
             tracing::warn!(headers = %raw, "inbound call has no readable caller identity");
         }
         // An in-flight outbound origination occupies the line too (specs/029,
-        // FR-011): consult whichever lifecycle exists so an inbound INVITE
-        // during an attempt is refused `486` at once, through this same path,
-        // rather than waiting out the attempt.
-        let occupant = self
-            .active_call
-            .as_ref()
-            .map(|c| &c.lifecycle)
-            .or(self.origination.as_ref().map(|o| &o.lifecycle));
-        if Admission::for_current(occupant) == Admission::RejectBusy {
-            tracing::info!("declining inbound call: another VoWiFi call is already active");
+        // FR-011): it is a setup in progress, so an inbound INVITE during an
+        // attempt is refused `486` at once, through this same rule, rather
+        // than waiting out the attempt.
+        let occupancy = self.occupancy();
+        let admission = Admission::for_line(&occupancy, p.call_waiting);
+        if admission == Admission::RejectBusy {
+            let call_id = req.header("Call-ID").unwrap_or_default();
+            if occupancy.connected >= crate::ims::lifecycle::MAX_CALLS_PER_LINE {
+                tracing::info!(
+                    call_id,
+                    calls = occupancy.connected,
+                    "declining inbound call: the line already has two calls"
+                );
+            } else if occupancy.setup_in_progress {
+                tracing::info!(
+                    call_id,
+                    "declining inbound call: another call is still being set up on this line"
+                );
+            } else {
+                tracing::info!(
+                    call_id,
+                    call_waiting = p.call_waiting,
+                    "declining inbound call: another VoWiFi call is already active"
+                );
+            }
             self.decline_busy(p.obs, req, sink);
             return;
+        }
+        let waiting_behind = (admission == Admission::AcceptWaiting)
+            .then(|| self.calls.call_ids().next().map(str::to_string))
+            .flatten();
+        if let Some(behind) = &waiting_behind {
+            tracing::info!(
+                call_id = req.header("Call-ID").unwrap_or_default(),
+                waiting_behind = %behind,
+                "offering a waiting call"
+            );
         }
         // If the telephone-side half has no PBX registration, the outbound leg
         // cannot be placed — decline immediately with `480` rather than
@@ -3566,31 +3772,26 @@ impl LoopState {
         // only once the call connects (specs/093).
         p.obs.set_inbound_setup(true);
         let handled = {
-            let mut ring = registration_refresh::RingRefresh::new(self, p.refresh_ctx(), inbound);
-            inbound::handle_invite(
-                session,
-                req,
-                sink,
-                inbound,
-                &p.invite_ctx(),
-                &to_tag,
-                Some(&mut ring),
-            )
+            let ctx = inbound::InviteContext {
+                waiting: waiting_behind.is_some(),
+                ..p.invite_ctx()
+            };
+            let mut ring = registration_refresh::RingLoop::with_params(self, p, inbound);
+            inbound::handle_invite(session, req, sink, inbound, &ctx, &to_tag, Some(&mut ring))
         };
         match handled {
             Ok(call) => {
                 if call.is_none() {
                     self.recent_declines.record(req, Instant::now());
                 }
-                if let Some(answered) = &call {
-                    p.obs.set_active_calls(1);
+                if let Some(answered) = call {
                     p.obs.begin_live_call(answered.live_call());
-                    // Fresh call, fresh media baseline (the meter starts at
-                    // zero) — so a previous call's counts cannot read as a
-                    // stall on this one.
-                    self.watch = AttachmentWatch::default();
+                    // Each call carries its own media baseline (the meter
+                    // starts at zero), so another call's counts cannot read
+                    // as a stall on this one.
+                    self.calls.push(answered);
+                    self.publish_calls(p.obs);
                 }
-                self.active_call = call;
             }
             Err(e) => {
                 tracing::warn!(error = %e, "failed to handle inbound INVITE");
@@ -3621,7 +3822,7 @@ impl LoopState {
             }
         }
         // Setup is over either way. A connected call already counts through
-        // `set_active_calls(1)` above, so the line never reads free between.
+        // `set_active_calls` above, so the line never reads free between.
         p.obs.set_inbound_setup(false);
     }
 
@@ -3648,14 +3849,17 @@ impl LoopState {
     }
 
     fn handle_carrier_bye(&mut self, p: &DispatchParams, req: &SipRequest, sink: &SipSink) {
-        if let Some(response) = bye_response_if_unmatched(req, self.active_call.as_ref()) {
+        let Some(call_id) = call_in_dialog(req, self.calls.iter()).map(|c| c.call_id.clone())
+        else {
+            let response = bye_response_if_unmatched(req, self.calls.iter())
+                .expect("no call's dialog matched, so this is the refusal");
             let _ = sink.send(&response);
             return;
-        }
+        };
         let mut call = self
-            .active_call
-            .take()
-            .expect("bye_response_if_unmatched returned None above, so it matched");
+            .calls
+            .take(&call_id)
+            .expect("call_in_dialog just found it");
         // The carrier's BYE is the caller hanging up — but its own account of
         // why (RFC 3326 `Reason`) is kept with the call and logged in its
         // `call media verdict`: a network-side teardown, such as T2's
@@ -3669,21 +3873,23 @@ impl LoopState {
         call.stop.store(true, Ordering::Relaxed);
         report_answered_call_ended(p.obs, &call);
         handle_bye(sink, req, call);
-        self.maintenance.release();
+        self.publish_calls(p.obs);
+        self.release_if_idle();
     }
 
-    /// A `CANCEL` naming the call already active gets `200 OK` on that
+    /// A `CANCEL` naming a call already up gets `200 OK` on that
     /// call's own `To` tag (RFC 3261 §9.2 — the CANCEL's own transaction
     /// still needs an explicit final response, even though it can no longer
     /// affect an already-answered INVITE). Anything else falls to
     /// `unserved_method_response`'s general "no such transaction" `481`,
     /// unchanged (specs/042-dialog-transaction-identity, MT-01).
     fn handle_carrier_cancel(&self, req: &SipRequest, sink: &SipSink) {
-        let active = self
-            .active_call
-            .as_ref()
-            .map(|c| (c.call_id.as_str(), c.to_tag.as_str()));
-        let _ = sink.send(&cancel_response(req, active, &random_hex(4)));
+        let live: Vec<(&str, &str)> = self
+            .calls
+            .iter()
+            .map(|c| (c.call_id.as_str(), c.to_tag.as_str()))
+            .collect();
+        let _ = sink.send(&cancel_response(req, &live, &random_hex(4)));
     }
 
     /// An inbound `ACK`: logged, and — when it is the one owed for a
@@ -3707,15 +3913,16 @@ impl LoopState {
         let Some(Err(why)) = self.take_refresh_answer(req) else {
             return;
         };
-        if let Some(call) = &self.active_call {
-            tracing::warn!(
-                call_id = %call.call_id,
-                why,
-                "ending call: the carrier's answer to an offerless session refresh \
-                 changes media this bridge cannot follow"
-            );
-        }
-        self.end_call_on_failed_peer_refresh(session, inbound, p);
+        // `take_refresh_answer` answers only for an ACK naming a call's own
+        // dialog, so its Call-ID is that call's.
+        let call_id = req.header("Call-ID").unwrap_or_default().to_string();
+        tracing::warn!(
+            call_id = %call_id,
+            why,
+            "ending call: the carrier's answer to an offerless session refresh \
+             changes media this bridge cannot follow"
+        );
+        self.end_call_on_failed_peer_refresh(session, inbound, p, &call_id);
     }
 
     /// Ends the active call because a session refresh the carrier started
@@ -3727,15 +3934,17 @@ impl LoopState {
         session: &mut crate::ims::RegisteredSession,
         inbound: &Inbound,
         p: &DispatchParams,
+        call_id: &str,
     ) {
-        let Some(mut call) = self.active_call.take() else {
+        let Some(mut call) = self.calls.take(call_id) else {
             return;
         };
         call.lifecycle.end(EndedBy::SessionTimerExpired);
         call.stop.store(true, Ordering::Relaxed);
         report_answered_call_ended(p.obs, &call);
         hangup_carrier(session, inbound, call, reason::SESSION_TIMER_EXPIRED);
-        self.maintenance.release();
+        self.publish_calls(p.obs);
+        self.release_if_idle();
     }
 
     /// Ends the active call when the `ACK` of a refresh re-INVITE this bridge
@@ -3755,32 +3964,41 @@ impl LoopState {
         inbound: &Inbound,
         p: &DispatchParams,
     ) -> bool {
-        if !self.refresh_ack_overdue(Instant::now()) {
+        let Some(call_id) = self.overdue_refresh_ack(Instant::now()) else {
             return false;
-        }
-        if let Some(call) = &self.active_call {
-            tracing::warn!(
-                call_id = %call.call_id,
-                waited_secs = reinvite::REFRESH_ACK_TIMEOUT.as_secs(),
-                "ending call: the carrier never acknowledged the 200 OK to its re-INVITE"
-            );
-        }
-        self.end_call_on_failed_peer_refresh(session, inbound, p);
+        };
+        tracing::warn!(
+            call_id = %call_id,
+            waited_secs = reinvite::REFRESH_ACK_TIMEOUT.as_secs(),
+            "ending call: the carrier never acknowledged the 200 OK to its re-INVITE"
+        );
+        self.end_call_on_failed_peer_refresh(session, inbound, p, &call_id);
         true
     }
 
-    /// Whether the active call is owed an `ACK` for a refresh re-INVITE that
-    /// is past its deadline at `now`.
+    /// The call, if any, owed an `ACK` for a refresh re-INVITE that is past
+    /// its deadline at `now`.
+    fn overdue_refresh_ack(&self, now: Instant) -> Option<String> {
+        self.calls
+            .iter()
+            .find(|call| {
+                call.established_media
+                    .as_ref()
+                    .is_some_and(|media| media.ack_overdue(now))
+            })
+            .map(|call| call.call_id.clone())
+    }
+
+    /// Whether any call is owed an `ACK` for a refresh re-INVITE that is past
+    /// its deadline at `now`.
+    #[cfg(test)]
     fn refresh_ack_overdue(&self, now: Instant) -> bool {
-        self.active_call
-            .as_ref()
-            .and_then(|call| call.established_media.as_ref())
-            .is_some_and(|media| media.ack_overdue(now))
+        self.overdue_refresh_ack(now).is_some()
     }
 
     /// The outcome of the session refresh `req` (an `ACK`) completes, if it
-    /// completes one: `None` when it does not (no active call, another dialog
-    /// or transaction, or no refresh re-INVITE awaiting its `ACK`).
+    /// completes one: `None` when it does not (no call's dialog, another
+    /// transaction, or no refresh re-INVITE awaiting its `ACK`).
     ///
     /// `Err` only for an answer that was read and changes media this bridge
     /// cannot follow. The `ACK` of a refresh that had an offer brings no
@@ -3791,10 +4009,8 @@ impl LoopState {
     /// so the call carries on with the media in use rather than being ended
     /// on a guess. The carrier's `o=` baseline is then left as it was.
     fn take_refresh_answer(&mut self, req: &SipRequest) -> Option<Result<(), &'static str>> {
-        let call = self.active_call.as_mut()?;
-        if !names_active_dialog(req, &call.call_id, &call.to_tag, &call.dialog.to) {
-            return None;
-        }
+        let call_id = call_in_dialog(req, self.calls.iter())?.call_id.clone();
+        let call = self.calls.get_mut(&call_id)?;
         let media = call.established_media.as_mut()?;
         if !media.take_ack(reinvite::cseq_number(req))? {
             tracing::debug!(call_id = %call.call_id, "re-INVITE acknowledged");
@@ -3819,14 +4035,14 @@ impl LoopState {
         Some(Ok(()))
     }
 
-    /// An `ACK` naming the active call confirms its dialog; one naming
-    /// anything else (or arriving with no call active) is not — logged, not
-    /// silently accepted as confirming whichever call happens to be active
+    /// An `ACK` naming a call this line has up confirms its dialog; one
+    /// naming anything else (or arriving with no call up) is not — logged,
+    /// not silently accepted as confirming whichever call happens to be up
     /// (specs/042-dialog-transaction-identity, MT-01). No SIP response is
     /// ever sent for an ACK either way.
     fn log_ack(&self, req: &SipRequest) {
-        let active_call_id = self.active_call.as_ref().map(|c| c.call_id.as_str());
-        match ack_disposition(req, active_call_id, &self.recent_declines, Instant::now()) {
+        let live: Vec<&str> = self.calls.call_ids().collect();
+        match ack_disposition(req, &live, &self.recent_declines, Instant::now()) {
             AckDisposition::ActiveCall => {
                 tracing::debug!(call_id = ?req.header("Call-ID"), "received ACK, dialog confirmed");
             }
@@ -3836,8 +4052,8 @@ impl LoopState {
             AckDisposition::Unmatched => {
                 tracing::warn!(
                     call_id = ?req.header("Call-ID"),
-                    active_call_id = ?active_call_id,
-                    "received ACK for a Call-ID that does not match the active call (or no call is active)"
+                    live_call_ids = ?live,
+                    "received ACK for a Call-ID that does not match any call up (or no call is up)"
                 );
             }
         }
@@ -3922,6 +4138,11 @@ impl LoopState {
     ) -> BridgeResult<()> {
         if deregistration.is_some_and(|d| d.event == DeregEvent::Rejected) {
             self.end_calls_on_rejection(session, &|call| report_answered_call_ended(p.obs, call));
+            if self.ringing {
+                // The call ringing in the parked wait is not in `calls` yet.
+                self.ring_stop = Some(reason::REGISTRATION_REJECTED);
+            }
+            self.publish_calls(p.obs);
         }
         let busy = self.busy();
         if !self.on_reg_notify(
@@ -4141,15 +4362,16 @@ impl LoopState {
         Ok(true)
     }
 
-    /// FR-009: end the bridged call and fail any origination in progress,
-    /// stating why. `report` records the ended call (the observability report
-    /// in production).
+    /// FR-009: end every bridged call (specs/166 FR-017: the line's calls
+    /// share its registration) and fail any origination in progress, stating
+    /// why. `report` records each ended call (the observability report in
+    /// production).
     fn end_calls_on_rejection(
         &mut self,
         session: &mut crate::ims::RegisteredSession,
         report: &dyn Fn(&ActiveCall),
     ) {
-        if let Some(mut call) = self.active_call.take() {
+        for mut call in self.calls.take_all() {
             tracing::warn!(
                 call_id = %call.call_id,
                 "ending call: the network rejected our registration"
@@ -4160,8 +4382,6 @@ impl LoopState {
             call.stop.store(true, Ordering::Relaxed);
             report(&call);
             call::end_call_best_effort(session, call, reason::REGISTRATION_REJECTED);
-            self.maintenance.release();
-            self.watch = AttachmentWatch::default();
         }
         if let Some(mut o) = self.origination.take() {
             origination::fail_origination(&mut o, session, reason::REGISTRATION_REJECTED);
@@ -4169,10 +4389,9 @@ impl LoopState {
             // ACKed and BYEd; otherwise it is over.
             if o.awaiting_cancel() {
                 self.origination = Some(o);
-            } else {
-                self.maintenance.release();
             }
         }
+        self.release_if_idle();
     }
 
     fn handle_carrier_response(
@@ -4209,6 +4428,12 @@ impl LoopState {
                 return;
             }
         }
+        // The answer to one of this side's hold re-INVITEs (specs/166),
+        // matched by Call-ID and CSeq before the origination, which matches
+        // by Call-ID alone and is never a connected call's.
+        if self.on_hold_response(session, p, resp) {
+            return;
+        }
         // Is this a response to an outbound INVITE we are placing (specs/029)?
         // These arrive here, on `inbound.rx`, instead of being read from the
         // carrier socket directly inside a blocking helper — matched by
@@ -4240,12 +4465,12 @@ impl LoopState {
         // ignore. `cseq` can name *any* outstanding attempt, not just the
         // latest resend (second greptile PR #74 review pass) —
         // `is_awaiting_response` covers the whole range.
-        if let Some(call) = &mut self.active_call {
-            let matches_dialog = resp.header("Call-ID") == Some(call.call_id.as_str());
+        let call = resp
+            .header("Call-ID")
+            .and_then(|call_id| self.calls.get_mut(call_id));
+        if let Some(call) = call {
             let resp_cseq = resp.header("CSeq").and_then(parse_cseq_number);
-            if let (true, Some(refresh), Some(cseq)) =
-                (matches_dialog, &mut call.session_refresh, resp_cseq)
-            {
+            if let (Some(refresh), Some(cseq)) = (&mut call.session_refresh, resp_cseq) {
                 if refresh.is_awaiting_response(cseq) {
                     refresh.on_response(cseq, resp.status, Instant::now());
                     return;
@@ -4811,7 +5036,7 @@ mod tests {
         assert_eq!(
             ack_disposition(
                 &ack_for("declined-1"),
-                None,
+                &[],
                 &declines,
                 t0 + Duration::from_millis(45)
             ),
@@ -4820,18 +5045,18 @@ mod tests {
         assert_eq!(
             ack_disposition(
                 &ack_for("declined-1"),
-                None,
+                &[],
                 &declines,
                 t0 + DECLINE_ACK_WINDOW
             ),
             AckDisposition::Unmatched
         );
         assert_eq!(
-            ack_disposition(&ack_for("other"), None, &declines, t0),
+            ack_disposition(&ack_for("other"), &[], &declines, t0),
             AckDisposition::Unmatched
         );
         assert_eq!(
-            ack_disposition(&ack_for("live"), Some("live"), &declines, t0),
+            ack_disposition(&ack_for("live"), &["live"], &declines, t0),
             AckDisposition::ActiveCall
         );
     }
@@ -5784,7 +6009,7 @@ mod tests {
         assert_eq!(
             served,
             vec!["INVITE", "ACK", "CANCEL", "BYE", "OPTIONS", "MESSAGE", "NOTIFY"],
-            "changing this means changing `dispatch_loop`'s arms to match"
+            "changing this means changing `LoopState::dispatch_request`'s arms to match"
         );
     }
 
@@ -5869,20 +6094,14 @@ mod tests {
     #[test]
     fn handle_carrier_update_accepts_a_matching_body_less_refresh_when_carrier_is_the_refresher() {
         let mut st = LoopState::new();
-        st.active_call = Some(active_call_with_refresh("uas"));
+        st.calls.push(active_call_with_refresh("uas"));
         let (sink, peer) = udp_sink_pair();
 
         st.handle_carrier_update(&in_dialog_request("UPDATE", "our-to-tag"), &sink);
 
         let resp = recv_response(&peer);
         assert!(resp.starts_with("SIP/2.0 200 OK\r\n"), "{resp}");
-        let refresh = st
-            .active_call
-            .as_ref()
-            .unwrap()
-            .session_refresh
-            .as_ref()
-            .unwrap();
+        let refresh = st.the_call().unwrap().session_refresh.as_ref().unwrap();
         // Re-armed for another full cycle, not left overdue.
         assert_eq!(refresh.verdict(Instant::now()), RefreshVerdict::Idle);
     }
@@ -5892,7 +6111,7 @@ mod tests {
         // FR-007: an UPDATE attempting real SDP renegotiation must not be
         // accepted just because it names the active dialog.
         let mut st = LoopState::new();
-        st.active_call = Some(active_call_with_refresh("uas"));
+        st.calls.push(active_call_with_refresh("uas"));
         let (sink, peer) = udp_sink_pair();
         let body = "v=0\r\nc=IN IP4 127.0.0.1\r\nm=audio 40000 RTP/AVP 0\r\n";
         let raw = format!(
@@ -5917,7 +6136,7 @@ mod tests {
     #[test]
     fn handle_carrier_update_declines_a_different_call_id() {
         let mut st = LoopState::new();
-        st.active_call = Some(active_call_with_refresh("uas"));
+        st.calls.push(active_call_with_refresh("uas"));
         let (sink, peer) = udp_sink_pair();
         let mut req = in_dialog_request("UPDATE", "our-to-tag");
         req.headers.retain(|(k, _)| k != "Call-ID");
@@ -5940,10 +6159,9 @@ mod tests {
         // Call-ID but naming different dialog tags must not reset the
         // refresh deadline.
         let mut st = LoopState::new();
-        st.active_call = Some(active_call_with_refresh("uas"));
+        st.calls.push(active_call_with_refresh("uas"));
         let original_deadline = st
-            .active_call
-            .as_ref()
+            .the_call()
             .unwrap()
             .session_refresh
             .as_ref()
@@ -5960,8 +6178,7 @@ mod tests {
             "{resp}"
         );
         assert_eq!(
-            st.active_call
-                .as_ref()
+            st.the_call()
                 .unwrap()
                 .session_refresh
                 .as_ref()
@@ -5978,7 +6195,7 @@ mod tests {
         // The carrier isn't on refresh duty in this case (refresher == Uac)
         // — its own UPDATE here isn't a refresh this bridge is waiting on.
         let mut st = LoopState::new();
-        st.active_call = Some(active_call_with_refresh("uac"));
+        st.calls.push(active_call_with_refresh("uac"));
         let (sink, peer) = udp_sink_pair();
 
         st.handle_carrier_update(&in_dialog_request("UPDATE", "our-to-tag"), &sink);
@@ -6054,7 +6271,7 @@ mod tests {
     #[test]
     fn a_session_refresh_re_invite_is_answered_with_the_sdp_already_sent() {
         let mut st = LoopState::new();
-        st.active_call = Some(call_with_established_media());
+        st.calls.push(call_with_established_media());
         let before = Instant::now();
 
         let resp = answer(
@@ -6080,8 +6297,7 @@ mod tests {
             "the body must be the SDP already sent, same o= version: {resp}"
         );
         let refresh = st
-            .active_call
-            .as_ref()
+            .the_call()
             .unwrap()
             .session_refresh
             .as_ref()
@@ -6095,7 +6311,7 @@ mod tests {
         );
         // A target refresh: the next BYE goes to the re-INVITE's Contact.
         assert_eq!(
-            st.active_call.as_ref().unwrap().dialog.remote_target,
+            st.the_call().unwrap().dialog.remote_target,
             "sip:10.1.1.1:9900;Dsp=ecaa-200"
         );
     }
@@ -6105,10 +6321,9 @@ mod tests {
     #[test]
     fn a_re_invite_that_changes_the_session_is_declined_when_the_relay_cannot_follow_it() {
         let mut st = LoopState::new();
-        st.active_call = Some(call_with_established_media());
+        st.calls.push(call_with_established_media());
         let deadline_before = st
-            .active_call
-            .as_ref()
+            .the_call()
             .unwrap()
             .session_refresh
             .as_ref()
@@ -6124,7 +6339,7 @@ mod tests {
             "{resp}"
         );
         // A declined re-INVITE refreshes nothing: not the timer, not the target.
-        let call = st.active_call.as_ref().unwrap();
+        let call = st.the_call().unwrap();
         assert_eq!(
             call.session_refresh.as_ref().unwrap().peer_deadline(),
             deadline_before
@@ -6135,7 +6350,7 @@ mod tests {
     #[test]
     fn a_re_invite_on_another_dialog_is_declined_even_with_an_unchanged_offer() {
         let mut st = LoopState::new();
-        st.active_call = Some(call_with_established_media());
+        st.calls.push(call_with_established_media());
 
         let resp = answer(
             &mut st,
@@ -6151,7 +6366,7 @@ mod tests {
     #[test]
     fn a_re_invite_on_a_call_with_no_recorded_media_is_declined_as_before() {
         let mut st = LoopState::new();
-        st.active_call = Some(active_call_with_refresh("uas"));
+        st.calls.push(active_call_with_refresh("uas"));
 
         let resp = answer(
             &mut st,
@@ -6171,7 +6386,7 @@ mod tests {
         let mut st = LoopState::new();
         let mut call = test_active_call("c1", "our-to-tag", REQUEST_HELPER_CALLER_FROM);
         call.established_media = Some(reinvite::tests::established());
-        st.active_call = Some(call);
+        st.calls.push(call);
 
         let resp = answer(
             &mut st,
@@ -6179,7 +6394,7 @@ mod tests {
         );
 
         assert!(resp.starts_with("SIP/2.0 200 OK\r\n"), "{resp}");
-        let call = st.active_call.as_ref().unwrap();
+        let call = st.the_call().unwrap();
         assert_eq!(
             call.session_refresh.as_ref().map(|r| r.refresher()),
             Some(Refresher::Uas)
@@ -6223,7 +6438,7 @@ mod tests {
         let mut call = active_call_with_refresh("uas");
         let (media, leg) = reinvite::tests::live_established(crate::ims::carrier_leg::Relabel::Any);
         call.established_media = Some(media);
-        st.active_call = Some(call);
+        st.calls.push(call);
 
         let hold = in_dialog_with_body("INVITE", 8, Some(reinvite::tests::LIVE_HOLD_OFFER));
         let resp = answer(&mut st, &hold);
@@ -6244,7 +6459,7 @@ mod tests {
             (held.labels.payload_type, held.labels.octet_aligned),
             (102, false)
         );
-        let call = st.active_call.as_ref().unwrap();
+        let call = st.the_call().unwrap();
         assert_eq!(
             call.session_refresh.as_ref().unwrap().refresher(),
             Refresher::Uas
@@ -6272,7 +6487,7 @@ mod tests {
     #[test]
     fn an_offerless_refresh_offers_the_sdp_already_sent_and_its_ack_completes_it() {
         let mut st = LoopState::new();
-        st.active_call = Some(call_with_established_media());
+        st.calls.push(call_with_established_media());
 
         let resp = answer(&mut st, &in_dialog_with_body("INVITE", 7, None));
 
@@ -6294,7 +6509,7 @@ mod tests {
     #[test]
     fn an_offerless_refresh_whose_ack_changes_the_media_fails() {
         let mut st = LoopState::new();
-        st.active_call = Some(call_with_established_media());
+        st.calls.push(call_with_established_media());
         let resp = answer(&mut st, &in_dialog_with_body("INVITE", 7, None));
         assert!(resp.starts_with("SIP/2.0 200 OK\r\n"), "{resp}");
 
@@ -6331,10 +6546,9 @@ mod tests {
     fn a_re_invite_whose_body_cannot_be_read_is_refused_and_the_call_is_unchanged() {
         for (content_type, body, status) in UNREADABLE_BODIES {
             let mut st = LoopState::new();
-            st.active_call = Some(call_with_established_media());
+            st.calls.push(call_with_established_media());
             let deadline_before = st
-                .active_call
-                .as_ref()
+                .the_call()
                 .unwrap()
                 .session_refresh
                 .as_ref()
@@ -6356,7 +6570,7 @@ mod tests {
             // complete, and cannot end the call.
             let ack = in_dialog_with_body("ACK", 7, None);
             assert_eq!(st.take_refresh_answer(&ack), None, "{content_type}");
-            let call = st.active_call.as_ref().expect("the call is still up");
+            let call = st.the_call().expect("the call is still up");
             assert_eq!(
                 call.session_refresh.as_ref().unwrap().peer_deadline(),
                 deadline_before
@@ -6370,7 +6584,7 @@ mod tests {
     #[test]
     fn an_unreadable_re_invite_leaves_a_pending_offerless_refresh_due() {
         let mut st = LoopState::new();
-        st.active_call = Some(call_with_established_media());
+        st.calls.push(call_with_established_media());
         answer(&mut st, &in_dialog_with_body("INVITE", 7, None));
 
         let resp = answer(
@@ -6392,7 +6606,7 @@ mod tests {
             UNREADABLE_BODIES.map(|(content_type, body, _)| Some((content_type, body)));
         for typed_body in unreadable.into_iter().chain([None]) {
             let mut st = LoopState::new();
-            st.active_call = Some(call_with_established_media());
+            st.calls.push(call_with_established_media());
             answer(&mut st, &in_dialog_with_body("INVITE", 7, None));
 
             let ack = in_dialog_with("ACK", 7, typed_body);
@@ -6400,7 +6614,7 @@ mod tests {
             assert_eq!(st.take_refresh_answer(&ack), Some(Ok(())), "{typed_body:?}");
             // Settled: a retransmitted ACK is not judged again.
             assert_eq!(st.take_refresh_answer(&ack), None);
-            assert!(st.active_call.is_some(), "the call is still up");
+            assert!(st.the_call().is_some(), "the call is still up");
             // The carrier's `o=` baseline is untouched: its next refresh with
             // the same session description is still a refresh.
             let resp = answer(
@@ -6429,14 +6643,14 @@ mod tests {
                     .retain(|(name, _)| !name.eq_ignore_ascii_case("Session-Expires"));
             }
             let mut st = LoopState::new();
-            st.active_call = Some(call_with_established_media());
+            st.calls.push(call_with_established_media());
             let start = Instant::now();
             assert!(!st.refresh_ack_overdue(start + reinvite::REFRESH_ACK_TIMEOUT * 2));
 
             let resp = answer(&mut st, &req);
 
             assert!(resp.starts_with("SIP/2.0 200 OK\r\n"), "{resp}");
-            let call = st.active_call.as_ref().unwrap();
+            let call = st.the_call().unwrap();
             assert_eq!(call.session_refresh.is_some(), session_expires);
             assert!(!st.refresh_ack_overdue(start));
             assert!(st.refresh_ack_overdue(Instant::now() + reinvite::REFRESH_ACK_TIMEOUT));
@@ -6450,7 +6664,7 @@ mod tests {
         // Acknowledged, with an offer and without.
         for sdp in [None, Some(reinvite::tests::REFRESH_OFFER)] {
             let mut st = LoopState::new();
-            st.active_call = Some(call_with_established_media());
+            st.calls.push(call_with_established_media());
             answer(&mut st, &in_dialog_with_body("INVITE", 7, sdp));
             // An ACK for another transaction settles nothing.
             let stray = in_dialog_with_body("ACK", 6, None);
@@ -6463,7 +6677,7 @@ mod tests {
         }
         // Declined: no `200 OK` went out, so no ACK is awaited.
         let mut st = LoopState::new();
-        st.active_call = Some(call_with_established_media());
+        st.calls.push(call_with_established_media());
         answer(
             &mut st,
             &in_dialog_with("INVITE", 7, Some(("text/plain", "hello"))),
@@ -6482,10 +6696,9 @@ mod tests {
         for sdp in [None, Some(reinvite::tests::REFRESH_OFFER)] {
             for session_expires in ["30;refresher=uas", "30;refresher=uac", "89"] {
                 let mut st = LoopState::new();
-                st.active_call = Some(call_with_established_media());
+                st.calls.push(call_with_established_media());
                 let deadline_before = st
-                    .active_call
-                    .as_ref()
+                    .the_call()
                     .unwrap()
                     .session_refresh
                     .as_ref()
@@ -6508,7 +6721,7 @@ mod tests {
                 assert!(!resp.contains("Session-Expires"), "{resp}");
                 assert!(resp.contains(";tag=our-to-tag\r\n"), "{resp}");
                 assert!(resp.ends_with("Content-Length: 0\r\n\r\n"), "{resp}");
-                let call = st.active_call.as_ref().expect("the call is still up");
+                let call = st.the_call().expect("the call is still up");
                 assert_eq!(
                     call.session_refresh.as_ref().unwrap().peer_deadline(),
                     deadline_before
@@ -6525,7 +6738,7 @@ mod tests {
     #[test]
     fn a_refresh_at_the_minimum_session_interval_is_accepted_and_timed_as_promised() {
         let mut st = LoopState::new();
-        st.active_call = Some(call_with_established_media());
+        st.calls.push(call_with_established_media());
         let mut req = in_dialog_with_body("INVITE", 7, Some(reinvite::tests::REFRESH_OFFER));
         for (name, value) in &mut req.headers {
             if name.eq_ignore_ascii_case("Session-Expires") {
@@ -6542,8 +6755,7 @@ mod tests {
             "{resp}"
         );
         let deadline = st
-            .active_call
-            .as_ref()
+            .the_call()
             .unwrap()
             .session_refresh
             .as_ref()
@@ -6560,7 +6772,7 @@ mod tests {
     #[test]
     fn an_offerless_refresh_whose_ack_keeps_the_payload_type_but_changes_framing_fails() {
         let mut st = LoopState::new();
-        st.active_call = Some(call_with_established_media());
+        st.calls.push(call_with_established_media());
         answer(&mut st, &in_dialog_with_body("INVITE", 7, None));
 
         let reframed = reinvite::tests::SETUP_ANSWER.replace("a=fmtp:96 octet-align=1\r\n", "");
@@ -6577,7 +6789,7 @@ mod tests {
     #[test]
     fn a_refresh_with_an_offer_supersedes_an_offerless_one_still_due() {
         let mut st = LoopState::new();
-        st.active_call = Some(call_with_established_media());
+        st.calls.push(call_with_established_media());
         answer(&mut st, &in_dialog_with_body("INVITE", 7, None));
 
         let resp = answer(
@@ -6606,20 +6818,17 @@ mod tests {
 
     #[test]
     fn names_active_call_matches_the_same_call_id() {
-        assert!(names_active_call(&request("BYE"), Some("c1")));
+        assert!(names_active_call(&request("BYE"), &["c1"]));
     }
 
     #[test]
     fn names_active_call_rejects_a_different_call_id() {
-        assert!(!names_active_call(
-            &request("BYE"),
-            Some("some-other-call-id")
-        ));
+        assert!(!names_active_call(&request("BYE"), &["some-other-call-id"]));
     }
 
     #[test]
     fn names_active_call_is_false_with_no_active_call() {
-        assert!(!names_active_call(&request("BYE"), None));
+        assert!(!names_active_call(&request("BYE"), &[]));
     }
 
     /// `request`'s hardcoded `From: <sip:caller@example.net>;tag=abc`, as a
@@ -6700,8 +6909,7 @@ mod tests {
     fn bye_response_if_unmatched_is_none_for_the_active_calls_own_dialog() {
         let call = test_active_call("c1", "our-to-tag", REQUEST_HELPER_CALLER_FROM);
         assert!(
-            bye_response_if_unmatched(&in_dialog_request("BYE", "our-to-tag"), Some(&call))
-                .is_none()
+            bye_response_if_unmatched(&in_dialog_request("BYE", "our-to-tag"), [&call]).is_none()
         );
     }
 
@@ -6712,7 +6920,7 @@ mod tests {
             "our-to-tag",
             REQUEST_HELPER_CALLER_FROM,
         );
-        let resp = bye_response_if_unmatched(&in_dialog_request("BYE", "our-to-tag"), Some(&call))
+        let resp = bye_response_if_unmatched(&in_dialog_request("BYE", "our-to-tag"), [&call])
             .expect("a mismatched Call-ID must be refused");
         assert!(
             resp.starts_with("SIP/2.0 481 Call/Transaction Does Not Exist\r\n"),
@@ -6726,9 +6934,8 @@ mod tests {
     #[test]
     fn bye_response_if_unmatched_refuses_481_for_a_matching_call_id_but_different_tags() {
         let call = test_active_call("c1", "our-to-tag", REQUEST_HELPER_CALLER_FROM);
-        let resp =
-            bye_response_if_unmatched(&in_dialog_request("BYE", "not-our-to-tag"), Some(&call))
-                .expect("a Call-ID match with mismatched tags must still be refused");
+        let resp = bye_response_if_unmatched(&in_dialog_request("BYE", "not-our-to-tag"), [&call])
+            .expect("a Call-ID match with mismatched tags must still be refused");
         assert!(
             resp.starts_with("SIP/2.0 481 Call/Transaction Does Not Exist\r\n"),
             "{resp}"
@@ -6737,7 +6944,7 @@ mod tests {
 
     #[test]
     fn cancel_response_answers_200_ok_on_the_calls_own_to_tag_when_it_names_the_active_call() {
-        let resp = cancel_response(&request("CANCEL"), Some(("c1", "our-to-tag")), "totag1");
+        let resp = cancel_response(&request("CANCEL"), &[("c1", "our-to-tag")], "totag1");
         assert!(resp.starts_with("SIP/2.0 200 OK\r\n"), "{resp}");
         assert!(resp.contains(";tag=our-to-tag"), "{resp}");
     }
@@ -6746,7 +6953,7 @@ mod tests {
     fn cancel_response_falls_back_to_481_for_an_unrelated_call_id() {
         let resp = cancel_response(
             &request("CANCEL"),
-            Some(("some-other-call-id", "our-to-tag")),
+            &[("some-other-call-id", "our-to-tag")],
             "totag1",
         );
         assert!(
@@ -6757,7 +6964,7 @@ mod tests {
 
     #[test]
     fn cancel_response_falls_back_to_481_with_no_active_call() {
-        let resp = cancel_response(&request("CANCEL"), None, "totag1");
+        let resp = cancel_response(&request("CANCEL"), &[], "totag1");
         assert!(
             resp.starts_with("SIP/2.0 481 Call/Transaction Does Not Exist\r\n"),
             "{resp}"
@@ -6766,7 +6973,7 @@ mod tests {
 
     #[test]
     fn bye_response_if_unmatched_refuses_481_with_no_active_call() {
-        let resp = bye_response_if_unmatched(&request("BYE"), None)
+        let resp = bye_response_if_unmatched(&request("BYE"), std::iter::empty())
             .expect("a BYE with no call active must be refused, not answered as if one existed");
         assert!(
             resp.starts_with("SIP/2.0 481 Call/Transaction Does Not Exist\r\n"),
@@ -7288,7 +7495,7 @@ mod tests {
     #[test]
     fn rejected_ends_the_call_in_progress() {
         let mut st = LoopState::new();
-        st.active_call = Some(test_active_call(
+        st.calls.push(test_active_call(
             "call-1",
             "totag",
             "<sip:+919000000001@ims.example>;tag=a",
@@ -7297,7 +7504,7 @@ mod tests {
             crate::ims::test_session_with_sa(None, "127.0.0.1:5060".parse().unwrap(), None);
         let reported = std::cell::Cell::new(0);
         st.end_calls_on_rejection(&mut session, &|_| reported.set(reported.get() + 1));
-        assert!(st.active_call.is_none());
+        assert!(st.calls.is_empty());
         assert_eq!(reported.get(), 1);
 
         let busy = st.busy();
@@ -7344,7 +7551,7 @@ mod tests {
     #[test]
     fn outbound_calls_are_refused_during_a_rejection_cooldown() {
         let mut st = LoopState::new();
-        assert_eq!(st.outbound_refusal(), None);
+        assert_eq!(st.outbound_refusal(false, false), None);
         st.on_network_deregistration(
             st.last_registered + Duration::from_secs(1),
             false,
@@ -7352,11 +7559,14 @@ mod tests {
             COOLDOWN,
         )
         .expect("never an exit");
-        assert_eq!(st.outbound_refusal(), Some(reason::REGISTRATION_REJECTED));
+        assert_eq!(
+            st.outbound_refusal(false, false),
+            Some(reason::REGISTRATION_REJECTED)
+        );
 
         // The cooldown's own attempt starts (`on_idle_tick` takes it).
         st.rejection.take();
-        assert_eq!(st.outbound_refusal(), None);
+        assert_eq!(st.outbound_refusal(false, false), None);
     }
 
     /// A notice that extends the wait during a rejection cooldown moves the
@@ -8019,7 +8229,7 @@ mod tests {
     #[test]
     fn a_qualifying_endpoint_failure_mid_call_keeps_the_call_and_defers_renewal() {
         let mut st = LoopState::new();
-        st.active_call = Some(test_active_call(
+        st.calls.push(test_active_call(
             "c1",
             "our-to-tag",
             REQUEST_HELPER_CALLER_FROM,
@@ -8030,7 +8240,7 @@ mod tests {
             None,
             &status
         ));
-        assert!(st.active_call.is_some());
+        assert!(st.the_call().is_some());
         assert_eq!(
             status.lock().unwrap().state,
             crate::ims::RegistrationState::Failed
@@ -8067,7 +8277,7 @@ mod tests {
         let peer = peer();
         let mut session = session_to(&peer);
         let mut st = LoopState::new();
-        st.active_call = Some(test_active_call(
+        st.calls.push(test_active_call(
             "c1",
             "our-to-tag",
             REQUEST_HELPER_CALLER_FROM,

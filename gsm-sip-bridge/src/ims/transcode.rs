@@ -812,6 +812,7 @@ fn relay_direction(
         }
 
         let may_send = carrier.may_send(&leg);
+        let may_send_dtmf = carrier.may_send_dtmf(&leg);
         for packet in ready {
             if stop.load(Ordering::Relaxed) {
                 return;
@@ -828,8 +829,9 @@ fn relay_direction(
             super::media_stats::bump(&counter);
 
             if Some(pkt.payload_type) == src_codec.dtmf_payload_type {
-                if !may_send {
-                    // Held: this side agreed not to send toward the carrier.
+                if !may_send_dtmf {
+                    // Held: this side agreed not to send toward the carrier,
+                    // or the phone holds the call (specs/166 FR-008).
                     continue;
                 }
                 let new_keypress = dtmf_event_source_ts != Some(pkt.timestamp);
@@ -1865,6 +1867,7 @@ mod tests {
             },
             sending: true,
             previous_audio: Some((0, false)),
+            phone_direction: crate::ims::sdp::MediaDirection::SendRecv,
         };
         assert!(leg.set(relabelled));
 

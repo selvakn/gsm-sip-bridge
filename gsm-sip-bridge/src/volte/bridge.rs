@@ -109,6 +109,10 @@ pub struct BridgeLine {
     /// This line's `[[volte.line]].reg_rejected_cooldown_sec` override;
     /// `None` uses `[volte]`'s value.
     pub reg_rejected_cooldown_sec: Option<u64>,
+    /// This line's `[[volte.line]].call_waiting` / `.propagate_hold`
+    /// overrides (specs/166); `None` uses `[volte]`'s value.
+    pub call_waiting: Option<bool>,
+    pub propagate_hold: Option<bool>,
     /// This line's carrier↔telephony leg port, control port, and status port —
     /// derived per line by [`super::discovery`] so several lines share one
     /// namespace without racing for a bind.
@@ -203,8 +207,10 @@ fn run_inner(service: ServiceConfig, app_config: &AppConfig) -> BridgeResult<()>
     // `veth_carrier_addr`/`veth_telephony_addr` (the diagnostic single-`--modem`
     // path — research.md R7) falls back to `LOOPBACK`, exactly as before this
     // feature.
-    let telephony_lines: Vec<crate::vowifi::RuntimeLine> =
-        lines.iter().map(BridgeLine::to_runtime_line).collect();
+    let telephony_lines: Vec<crate::vowifi::RuntimeLine> = lines
+        .iter()
+        .map(|l| l.to_runtime_line(app_config.volte.call_waiting))
+        .collect();
 
     // Whether the telephone-side half has the PBX registration the outbound
     // bridge leg needs. All halves are threads here, so they share it directly:
@@ -418,7 +424,9 @@ impl BridgeLine {
     /// there's no `..Default::default()` to quietly drop one (this is exactly
     /// how `status_port` went missing before it existed on `RuntimeLine`: the
     /// literal just didn't set it, and nothing caught that at compile time).
-    fn to_runtime_line(&self) -> crate::vowifi::RuntimeLine {
+    /// `volte_call_waiting` is `[volte].call_waiting`, which a line without its
+    /// own override follows.
+    fn to_runtime_line(&self, volte_call_waiting: bool) -> crate::vowifi::RuntimeLine {
         crate::vowifi::RuntimeLine {
             index: self.settings_index(),
             card_id: self.card_id.clone(),
@@ -430,6 +438,7 @@ impl BridgeLine {
             // specs/034-alert-identity: the VoLTE line's configured MSISDN,
             // shown when forwarding this line's SMS to Discord.
             msisdn: self.msisdn.clone().filter(|m| !m.is_empty()),
+            call_waiting: self.call_waiting.unwrap_or(volte_call_waiting),
         }
     }
 }
@@ -464,6 +473,8 @@ fn write_manifest(lines: &[BridgeLine]) {
                 pcscf: l.settings.pcscf.map(|a| a.to_string()).unwrap_or_default(),
                 msisdn: l.msisdn.clone().unwrap_or_default(),
                 reg_rejected_cooldown_sec: l.reg_rejected_cooldown_sec,
+                call_waiting: l.call_waiting,
+                propagate_hold: l.propagate_hold,
             })
             .collect(),
     };
@@ -723,6 +734,8 @@ mod tests {
             settings: super::super::VolteSettings::default(),
             msisdn: None,
             reg_rejected_cooldown_sec: None,
+            call_waiting: None,
+            propagate_hold: None,
             sip_leg_port: LOOPBACK_SIP_PORT,
             control_port: LOOPBACK_CONTROL_PORT,
             status_port: LOOPBACK_STATUS_PORT + super::super::discovery::LINE_PORT_STRIDE,
@@ -730,7 +743,7 @@ mod tests {
             veth_carrier_addr: String::new(),
             veth_telephony_addr: String::new(),
         };
-        let runtime = line.to_runtime_line();
+        let runtime = line.to_runtime_line(false);
         assert_eq!(runtime.status_port, line.status_port);
         assert_ne!(
             runtime.status_port,

@@ -919,14 +919,25 @@ mod tests {
         assert!(s.desynced);
     }
 
+    /// The port timeout for the resync tests, which is also the resync's
+    /// bound (as in the worker). The scripted modem answers one command at a
+    /// time, so the sync's queries are answered only after the late reply.
+    /// That reply lands mid-way between the command's timeout (at 1×) and the
+    /// sync's deadline (about 2×), so neither side depends on scheduler
+    /// jitter. With 200 ms and 400 ms the reply and the deadline coincided,
+    /// and the test was flaky on CI (#249).
+    const RESYNC_TIMEOUT: Duration = Duration::from_millis(500);
+    /// When the scripted modem answers the command that timed out.
+    const RESYNC_LATE_REPLY: Duration = Duration::from_millis(750);
+
     #[test]
     fn resync_succeeds_when_the_modem_answers_again() {
         // The cheap remedy: the worker was merely slow, so one sync rescues
         // the channel with no restart and no lost line.
-        let (mut s, modem) = port(Duration::from_millis(200));
+        let (mut s, modem) = port(RESYNC_TIMEOUT);
         let script = test_modem::Script::default().reply(
             "AT+CIMI",
-            Duration::from_millis(400),
+            RESYNC_LATE_REPLY,
             "\r\n001010000000001\r\n\r\nOK\r\n",
         );
         let _events = test_modem::spawn(modem, script);
@@ -949,11 +960,11 @@ mod tests {
     fn a_command_after_a_successful_resync_reads_its_own_answer() {
         // The late IMSI reply lands during the sync and is discarded there;
         // the next command reads its own answer.
-        let (mut s, modem) = port(Duration::from_millis(200));
+        let (mut s, modem) = port(RESYNC_TIMEOUT);
         let script = test_modem::Script::default()
             .reply(
                 "AT+CIMI",
-                Duration::from_millis(400),
+                RESYNC_LATE_REPLY,
                 "\r\n001010000000001\r\n\r\nOK\r\n",
             )
             .reply("AT+CSQ", Duration::ZERO, "\r\n+CSQ: 30,99\r\n\r\nOK\r\n");
@@ -1405,9 +1416,49 @@ pub(crate) mod test_log {
         }
     }
 
+    /// A global subscriber that wants every event and does nothing with it.
+    ///
+    /// `tracing` caches, per log statement, whether any subscriber wants it.
+    /// With only per-thread subscribers, a statement first reached on a
+    /// thread with none (another test running in parallel) can be cached as
+    /// wanted by no one while a capturing thread's subscriber is being
+    /// registered, and that thread then never sees it. This one makes every
+    /// statement "always" wanted, so the cache can never drop one; events
+    /// still go to the current thread's subscriber when it has one.
+    struct WantsEverything;
+
+    impl tracing::Subscriber for WantsEverything {
+        fn register_callsite(
+            &self,
+            _: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::always()
+        }
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+            Some(tracing::level_filters::LevelFilter::TRACE)
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, _: &tracing::Event<'_>) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
     /// Run `f` with every event on this thread, down to `TRACE`, written to
     /// a buffer, and return its result with the text logged.
     pub(crate) fn capture<T>(f: impl FnOnce() -> T) -> (T, String) {
+        static GLOBAL: std::sync::Once = std::sync::Once::new();
+        GLOBAL.call_once(|| {
+            // Only `main` sets a global subscriber, never a test, so this
+            // succeeds; if it ever did not, a subscriber is already there.
+            let _ = tracing::subscriber::set_global_default(WantsEverything);
+        });
         let buffer = Buffer::default();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(buffer.clone())

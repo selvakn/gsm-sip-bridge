@@ -70,6 +70,10 @@ pub struct ResolvedVolteLine {
     /// `[[volte.line]].reg_rejected_cooldown_sec`, if this line's override
     /// set one; `None` falls back to `[volte]`'s value at runtime.
     pub reg_rejected_cooldown_sec: Option<u64>,
+    /// `[[volte.line]].call_waiting` / `.propagate_hold`, if this line's
+    /// override set them (specs/166); `None` falls back to `[volte]`'s.
+    pub call_waiting: Option<bool>,
+    pub propagate_hold: Option<bool>,
     pub sip_leg_port: u16,
     pub control_port: u16,
     pub status_port: u16,
@@ -170,6 +174,8 @@ fn resolve_one_volte_line(
         .unwrap_or_default();
     let msisdn = over.and_then(|o| o.msisdn.clone());
     let reg_rejected_cooldown_sec = over.and_then(|o| o.reg_rejected_cooldown_sec);
+    let call_waiting = over.and_then(|o| o.call_waiting);
+    let propagate_hold = over.and_then(|o| o.propagate_hold);
 
     // Namespace/veth derivation (specs/020-volte-line-netns research.md R4).
     // Isolation is unconditional (FR-004b): there is no "no netns" branch for
@@ -203,6 +209,8 @@ fn resolve_one_volte_line(
         iface,
         msisdn,
         reg_rejected_cooldown_sec,
+        call_waiting,
+        propagate_hold,
         sip_leg_port: sip_leg_port(index),
         control_port: control_port(index),
         status_port: status_port(index),
@@ -278,6 +286,13 @@ pub struct VolteLineManifestEntry {
     /// so a manifest from an older build still reads (as no override).
     #[serde(default)]
     pub reg_rejected_cooldown_sec: Option<u64>,
+    /// This line's `[[volte.line]].call_waiting` / `.propagate_hold`
+    /// overrides (specs/166), round-tripped for the same reason as
+    /// `reg_rejected_cooldown_sec`.
+    #[serde(default)]
+    pub call_waiting: Option<bool>,
+    #[serde(default)]
+    pub propagate_hold: Option<bool>,
 }
 
 /// Default path for the running bridge's line manifest.
@@ -304,7 +319,18 @@ pub fn write_manifest(
     lines: &[ResolvedVolteLine],
     restore_cid_base: Option<&Path>,
 ) -> Result<(), String> {
-    let manifest = VolteLineManifest {
+    let manifest = manifest_from(lines, restore_cid_base);
+    let json = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+    std::fs::write(manifest_path(), json).map_err(|e| e.to_string())
+}
+
+/// The manifest [`write_manifest`] writes for `lines`. Every field a reader
+/// reconstructs a line from must be carried here.
+fn manifest_from(
+    lines: &[ResolvedVolteLine],
+    restore_cid_base: Option<&Path>,
+) -> VolteLineManifest {
+    VolteLineManifest {
         lines: lines
             .iter()
             .map(|l| VolteLineManifestEntry {
@@ -326,11 +352,11 @@ pub fn write_manifest(
                 pcscf: l.pcscf.clone().unwrap_or_default(),
                 msisdn: l.msisdn.clone().unwrap_or_default(),
                 reg_rejected_cooldown_sec: l.reg_rejected_cooldown_sec,
+                call_waiting: l.call_waiting,
+                propagate_hold: l.propagate_hold,
             })
             .collect(),
-    };
-    let json = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
-    std::fs::write(manifest_path(), json).map_err(|e| e.to_string())
+    }
 }
 
 /// Reads a [`VolteLineManifest`] back from disk (used by `volte-status`).
@@ -518,6 +544,53 @@ mod tests {
         assert_eq!(l.msisdn.as_deref(), Some("919000000001"));
     }
 
+    /// specs/166 FR-021: a `[[volte.line]]`'s call-waiting and hold overrides
+    /// reach the resolved line and survive the manifest the split carrier
+    /// agent reads its line back from (learnings: every manifest serializer
+    /// round-trips every field its consumers read).
+    #[test]
+    fn the_volte_manifest_round_trips_call_waiting_and_propagate_hold() {
+        let mut b = base();
+        b.line_overrides = vec![
+            VolteLineOverride {
+                modem_serial: Some("ec20-AAAAAA".to_string()),
+                call_waiting: Some(true),
+                propagate_hold: Some(false),
+                ..Default::default()
+            },
+            VolteLineOverride {
+                modem_serial: Some("ec20-BBBBBB".to_string()),
+                ..Default::default()
+            },
+        ];
+        let modems = vec![
+            ready("ec20-AAAAAA", "/dev/ttyUSB0"),
+            ready("ec20-BBBBBB", "/dev/ttyUSB4"),
+        ];
+        let result = resolve_volte_lines(&modems, &b);
+        let json = serde_json::to_string(&manifest_from(&result.lines, None)).unwrap();
+        let parsed: VolteLineManifest = serde_json::from_str(&json).unwrap();
+        let entry = |card: &str| {
+            parsed
+                .lines
+                .iter()
+                .find(|l| l.card_id == card)
+                .map(|l| (l.call_waiting, l.propagate_hold))
+                .expect("the line is in the manifest")
+        };
+        assert_eq!(entry("ec20-AAAAAA"), (Some(true), Some(false)));
+        assert_eq!(entry("ec20-BBBBBB"), (None, None));
+
+        // A manifest written before these keys existed reads as no override.
+        let old = json.replace(",\"call_waiting\":true,\"propagate_hold\":false", "");
+        assert_ne!(old, json, "the test must actually strip the keys");
+        let parsed: VolteLineManifest = serde_json::from_str(&old).unwrap();
+        assert!(parsed
+            .lines
+            .iter()
+            .all(|l| l.call_waiting.is_none() && l.propagate_hold.is_none()));
+    }
+
     #[test]
     fn iface_auto_detected_from_the_modem_when_not_overridden() {
         let mut m = ready("ec20-AAAAAA", "/dev/ttyUSB0");
@@ -672,6 +745,8 @@ mod tests {
                 pcscf: String::new(),
                 msisdn: String::new(),
                 reg_rejected_cooldown_sec: Some(600),
+                call_waiting: Some(true),
+                propagate_hold: Some(false),
             }],
         };
         let json = serde_json::to_string(&manifest).unwrap();
@@ -720,6 +795,8 @@ mod tests {
             iface: "wwan0".to_string(),
             msisdn: Some("919000000001".to_string()),
             reg_rejected_cooldown_sec: Some(300),
+            call_waiting: None,
+            propagate_hold: None,
             sip_leg_port: LOOPBACK_SIP_PORT,
             control_port: LOOPBACK_CONTROL_PORT,
             status_port: LOOPBACK_STATUS_PORT,

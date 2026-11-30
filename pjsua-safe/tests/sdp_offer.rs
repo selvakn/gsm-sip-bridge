@@ -37,6 +37,7 @@ fn the_sdp_offer_carries_l16_and_exactly_one_audio_stream() {
         snd_rec_latency_ms: 150,
         snd_play_latency_ms: 150,
         public_addr: None,
+        required_calls: 0,
     })
     .expect("endpoint create");
     ep.set_null_sound_device().expect("null sound device");
@@ -112,6 +113,7 @@ fn public_addr_is_advertised_in_sip_and_sdp_and_survives_set_identity() {
         snd_rec_latency_ms: 150,
         snd_play_latency_ms: 150,
         public_addr: Some(configured),
+        required_calls: 0,
     })
     .expect("endpoint create");
     ep.set_null_sound_device().expect("null sound device");

@@ -593,21 +593,48 @@ impl GmLink for &Inbound {
     }
 }
 
-/// Keeps the refresh running while an inbound call rings and the dispatch
-/// loop is parked: answers and timers are serviced from inside the ring wait,
-/// by the same code the loop runs. The line counts as busy for as long as this
-/// exists, so a failure that would end the agent is deferred until the line is
-/// idle, as it is during a connected call.
-pub(super) struct RingRefresh<'a> {
+/// The dispatch loop's service while an inbound call rings and the loop is
+/// parked: the registration refresh's answers and timers, and — given the
+/// loop's parameters — every request and per-pass duty of the calls already
+/// up on the line (specs/166 D2), by the same functions the loop runs
+/// (`LoopState::dispatch_request`, `LoopState::service_calls`). The line
+/// counts as busy, with a setup in progress, for as long as this exists, so
+/// a failure that would end the agent is deferred until the line is idle,
+/// and a new call is refused by the admission rule rather than nested.
+pub(super) struct RingLoop<'a, 'p> {
     state: &'a mut LoopState,
     ctx: RefreshCtx<'a>,
     link: &'a Inbound,
+    /// `None` only in tests that drive the refresh alone.
+    params: Option<&'a super::DispatchParams<'p>>,
 }
 
-impl<'a> RingRefresh<'a> {
+impl<'a, 'p> RingLoop<'a, 'p> {
+    /// The refresh alone, for tests that build no dispatch parameters.
+    #[cfg(test)]
     pub(super) fn new(state: &'a mut LoopState, ctx: RefreshCtx<'a>, link: &'a Inbound) -> Self {
         state.ringing = true;
-        Self { state, ctx, link }
+        Self {
+            state,
+            ctx,
+            link,
+            params: None,
+        }
+    }
+
+    /// The whole loop, as the dispatch loop parks itself on a ringing call.
+    pub(super) fn with_params(
+        state: &'a mut LoopState,
+        p: &'a super::DispatchParams<'p>,
+        link: &'a Inbound,
+    ) -> Self {
+        state.ringing = true;
+        Self {
+            state,
+            ctx: p.refresh_ctx(),
+            link,
+            params: Some(p),
+        }
     }
 
     /// An error the refresh cannot recover from. Never ends the call: the exit
@@ -618,20 +645,31 @@ impl<'a> RingRefresh<'a> {
     }
 }
 
-impl Drop for RingRefresh<'_> {
+impl Drop for RingLoop<'_, '_> {
     fn drop(&mut self) {
         self.state.ringing = false;
+        self.state.ring_stop = None;
     }
 }
 
-impl super::inbound::RingService for RingRefresh<'_> {
+impl super::inbound::RingService for RingLoop<'_, '_> {
     fn answer(&mut self, session: &mut RegisteredSession, response: &SipResponse) -> bool {
         let mut link = self.link;
         match self
             .state
             .handle_registration_answer(session, &self.ctx, &mut link, response)
         {
-            Ok(consumed) => consumed,
+            Ok(true) => true,
+            // Everything else the loop answers responses for: the other
+            // call's hold re-INVITE and session-timer UPDATE, the reg-event
+            // subscription, the keepalive (specs/166 D2).
+            Ok(false) => match self.params {
+                Some(p) => {
+                    self.state.handle_carrier_response(session, p, response);
+                    true
+                }
+                None => false,
+            },
             Err(e) => {
                 self.defer(e);
                 true
@@ -647,10 +685,36 @@ impl super::inbound::RingService for RingRefresh<'_> {
         {
             self.defer(e);
         }
+        if let Some(p) = self.params {
+            self.state.service_calls(session, self.link, p);
+        }
+    }
+
+    fn serve(&mut self, session: &mut RegisteredSession, req: &SipRequest, sink: &SipSink) {
+        let Some(p) = self.params else {
+            if req.method == "INVITE" {
+                self.decline_busy(req, sink);
+            }
+            return;
+        };
+        // The loop's own entry point. An INVITE for a new call meets the
+        // admission rule with this ring in progress, so it is refused busy
+        // and never nests; one in an existing call's dialog is that call's
+        // re-INVITE.
+        if let Err(e) = self
+            .state
+            .dispatch_request(session, self.link, p, req, sink)
+        {
+            self.defer(e);
+        }
     }
 
     fn decline_busy(&mut self, invite: &SipRequest, sink: &SipSink) {
         self.state.decline_busy(self.ctx.obs, invite, sink);
+    }
+
+    fn stop_ringing(&mut self) -> Option<&'static str> {
+        self.state.ring_stop.take()
     }
 }
 
@@ -1459,14 +1523,16 @@ impl LoopState {
             due: now + DRAIN,
             limit: now + DRAIN_LIMIT,
         });
-        // An answered call's later requests (BYE, session-timer UPDATE) are
-        // built from its dialog, which captured the address and security echo
-        // of the association it was set up under. They go out on the new
-        // connection now, so they must say so; the dialog's identity and routes
-        // do not change.
-        if let Some(call) = self.active_call.as_mut() {
+        // An answered call's later requests (BYE, session-timer UPDATE, hold
+        // re-INVITE) are built from its dialog, which captured the address and
+        // security echo of the association it was set up under. They go out on
+        // the new connection now, so they must say so — for every call on the
+        // line, not only the first (specs/166 D14); the dialogs' identities and
+        // routes do not change.
+        let security_verify = session.security_verify().map(str::to_string);
+        for call in self.calls.iter_mut() {
             call.dialog.local_addr = local;
-            call.dialog.security_verify = session.security_verify().map(str::to_string);
+            call.dialog.security_verify.clone_from(&security_verify);
         }
         // A probe in flight went out on the connection that was just retired.
         self.ping.reset();

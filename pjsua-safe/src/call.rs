@@ -34,6 +34,46 @@ pub struct Call {
     /// via [`Call::set_last_disconnect`]. A linked build reads PJSIP instead.
     #[allow(dead_code)]
     last_disconnect: Option<Disconnect>,
+    /// Stub builds only: what [`Call::remote_direction`] reports, set by
+    /// tests via [`Call::set_remote_direction`].
+    #[allow(dead_code)]
+    remote_direction: Option<RemoteDirection>,
+}
+
+/// The media direction the remote party (the phone or PBX) offered on a call,
+/// read from what PJSIP negotiated (specs/166 D8): `SendOnly` is the remote
+/// holding the call with hold music, `Inactive` holding it silently,
+/// `SendRecv` not holding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteDirection {
+    SendRecv,
+    SendOnly,
+    RecvOnly,
+    Inactive,
+}
+
+impl RemoteDirection {
+    /// The remote's direction from whether PJSIP's local stream sends
+    /// (`encoding`) and receives (`decoding`): the remote sends exactly when
+    /// this side receives, and the other way round.
+    pub fn from_local_stream(encoding: bool, decoding: bool) -> Self {
+        match (decoding, encoding) {
+            (true, true) => Self::SendRecv,
+            (true, false) => Self::SendOnly,
+            (false, true) => Self::RecvOnly,
+            (false, false) => Self::Inactive,
+        }
+    }
+
+    /// The SDP word, as the agents' control protocol carries it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SendRecv => "sendrecv",
+            Self::SendOnly => "sendonly",
+            Self::RecvOnly => "recvonly",
+            Self::Inactive => "inactive",
+        }
+    }
 }
 
 impl Call {
@@ -123,6 +163,7 @@ impl Call {
                     state: CallState::Calling,
                     token,
                     last_disconnect: None,
+                    remote_direction: None,
                 });
             }
         }
@@ -136,6 +177,7 @@ impl Call {
                 state: CallState::Calling,
                 token: 0,
                 last_disconnect: None,
+                remote_direction: None,
             })
         }
     }
@@ -154,6 +196,7 @@ impl Call {
             state,
             token: 0,
             last_disconnect: None,
+            remote_direction: None,
         }
     }
 
@@ -412,6 +455,53 @@ impl Call {
         self.last_disconnect = Some(disconnect);
     }
 
+    /// The direction the remote party offered for the call's audio, as PJSIP
+    /// negotiated it (specs/166 D8): it answers the phone's own hold
+    /// re-INVITE by itself, and this reads the result. `None` while the call
+    /// has no active audio stream (not yet connected, or gone).
+    pub fn remote_direction(&self) -> Option<RemoteDirection> {
+        #[cfg(feature = "pjsip-linked")]
+        {
+            ensure_pjsip_thread();
+            unsafe // SAFETY: PJSIP initialized; call_id owned by this Call; writable stack out-param
+            {
+                let mut info = std::mem::zeroed::<pjsua_sys::pjsua_call_info>();
+                if pjsua_sys::pjsua_call_get_info(self.call_id, &mut info) != crate::error::PJ_SUCCESS
+                {
+                    return None;
+                }
+                if pjsua_sys::pjsua_call_get_user_data(self.call_id) as usize != self.token {
+                    return None;
+                }
+                let count = (info.media_cnt as usize).min(info.media.len());
+                let audio = info.media[..count]
+                    .iter()
+                    .find(|m| m.type_ == pjsua_sys::pjmedia_type_PJMEDIA_TYPE_AUDIO)?;
+                #[allow(non_upper_case_globals)]
+                match audio.status {
+                    pjsua_sys::pjsua_call_media_status_PJSUA_CALL_MEDIA_NONE
+                    | pjsua_sys::pjsua_call_media_status_PJSUA_CALL_MEDIA_ERROR => return None,
+                    _ => {}
+                }
+                let dir = audio.dir;
+                Some(RemoteDirection::from_local_stream(
+                    dir & pjsua_sys::pjmedia_dir_PJMEDIA_DIR_ENCODING != 0,
+                    dir & pjsua_sys::pjmedia_dir_PJMEDIA_DIR_DECODING != 0,
+                ))
+            }
+        }
+        #[cfg(not(feature = "pjsip-linked"))]
+        {
+            self.remote_direction
+        }
+    }
+
+    /// Stub builds: sets what [`Call::remote_direction`] reports. A linked
+    /// build ignores it.
+    pub fn set_remote_direction(&mut self, direction: Option<RemoteDirection>) {
+        self.remote_direction = direction;
+    }
+
     pub fn call_id(&self) -> i32 {
         self.call_id
     }
@@ -440,6 +530,28 @@ fn parse_uri_user(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// specs/166 D8: the remote party sends exactly when this side's stream
+    /// receives, and the other way round.
+    #[test]
+    fn remote_direction_mirrors_the_local_stream() {
+        assert_eq!(
+            RemoteDirection::from_local_stream(true, true),
+            RemoteDirection::SendRecv
+        );
+        assert_eq!(
+            RemoteDirection::from_local_stream(false, true),
+            RemoteDirection::SendOnly
+        );
+        assert_eq!(
+            RemoteDirection::from_local_stream(true, false),
+            RemoteDirection::RecvOnly
+        );
+        assert_eq!(
+            RemoteDirection::from_local_stream(false, false),
+            RemoteDirection::Inactive
+        );
+    }
 
     #[cfg(not(feature = "pjsip-linked"))]
     #[test]

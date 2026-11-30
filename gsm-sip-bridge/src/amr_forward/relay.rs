@@ -210,6 +210,10 @@ pub struct ForwardParams {
 struct Gate {
     towards_a: AtomicBool,
     towards_b: AtomicBool,
+    /// `telephone-event` packets toward leg `a`, on top of `towards_a`:
+    /// closed while the phone/PBX holds the call (specs/166 FR-008), when a
+    /// `sendonly` hold keeps the audio gate open for its hold music.
+    dtmf_towards_a: AtomicBool,
 }
 
 /// A running forwarder. Dropping it stops the pumps, joins them and closes
@@ -239,6 +243,7 @@ impl ForwardSession {
         let gate = Arc::new(Gate {
             towards_a: AtomicBool::new(true),
             towards_b: AtomicBool::new(true),
+            dtmf_towards_a: AtomicBool::new(true),
         });
         let sent_to_a = Arc::new(AtomicU64::new(0));
         let sent_to_b = Arc::new(AtomicU64::new(0));
@@ -252,6 +257,7 @@ impl ForwardSession {
             stop: stop.clone(),
             gate: gate.clone(),
             open_if: |g: &Gate| g.towards_b.load(Ordering::Relaxed),
+            dtmf_open_if: |_: &Gate| true,
             received: p.a_rx.clone(),
             sent: sent_to_b.clone(),
             rtcp: p.a_rtcp,
@@ -265,6 +271,7 @@ impl ForwardSession {
             stop: stop.clone(),
             gate: gate.clone(),
             open_if: |g: &Gate| g.towards_a.load(Ordering::Relaxed),
+            dtmf_open_if: |g: &Gate| g.dtmf_towards_a.load(Ordering::Relaxed),
             received: p.b_rx.clone(),
             sent: sent_to_a.clone(),
             rtcp: p.b_rtcp,
@@ -314,6 +321,12 @@ impl ForwardSession {
     pub fn set_direction(&self, towards_a: bool, towards_b: bool) {
         self.gate.towards_a.store(towards_a, Ordering::Relaxed);
         self.gate.towards_b.store(towards_b, Ordering::Relaxed);
+    }
+
+    /// Open or close `telephone-event` toward leg `a` on its own, beside
+    /// [`Self::set_direction`]'s audio gate (specs/166 FR-008).
+    pub fn set_dtmf_towards_a(&self, open: bool) {
+        self.gate.dtmf_towards_a.store(open, Ordering::Relaxed);
     }
 
     /// Follow the client's renegotiated payload types and packing (leg `b`).
@@ -394,6 +407,8 @@ struct Pump {
     stop: Arc<AtomicBool>,
     gate: Arc<Gate>,
     open_if: fn(&Gate) -> bool,
+    /// The extra gate for this pump's `telephone-event` packets.
+    dtmf_open_if: fn(&Gate) -> bool,
     received: Arc<AtomicU64>,
     sent: Arc<AtomicU64>,
     rtcp: Option<RelayRtcpRole>,
@@ -514,6 +529,9 @@ impl Pump {
             }
             crate::ims::rtcp::note_rtcp(&self.rtcp, &pkt, media_start.elapsed(), clock_rate);
             if !(self.open_if)(&self.gate) {
+                continue;
+            }
+            if Some(pkt.payload_type) == self.src.dtmf_pt() && !(self.dtmf_open_if)(&self.gate) {
                 continue;
             }
             if !self.apply_guard(&mut buf[..n]) {
@@ -1103,6 +1121,37 @@ mod tests {
             .set_read_timeout(Some(Duration::from_millis(1000)))
             .unwrap();
         assert_eq!(&recv(&r.client)[12..], &payload[..]);
+    }
+
+    /// specs/166 FR-008: a `sendonly` hold from the phone keeps the audio
+    /// gate toward the carrier (`a`) open for hold music, but its digits are
+    /// dropped until the hold ends.
+    #[test]
+    fn digits_toward_the_carrier_stop_while_the_phone_holds() {
+        let r = rig(true, true);
+        let payload = oa_payload(15, 2, 1);
+        let digit = [5u8, 0x0a, 0x00, 0xa0];
+        r.carrier
+            .set_read_timeout(Some(Duration::from_millis(400)))
+            .unwrap();
+        r.session.set_dtmf_towards_a(false);
+        r.client
+            .send_to(&build_packet(1, 0, 8, EV_B, &digit), r.b_addr)
+            .unwrap();
+        let mut buf = [0u8; 2048];
+        assert!(r.carrier.recv(&mut buf).is_err(), "no digit while held");
+        r.client
+            .send_to(&build_packet(2, 0, 8, PT_B, &payload), r.b_addr)
+            .unwrap();
+        assert_eq!(&recv(&r.carrier)[12..], &payload[..], "audio still flows");
+
+        r.session.set_dtmf_towards_a(true);
+        r.client
+            .send_to(&build_packet(3, 0, 8, EV_B, &digit), r.b_addr)
+            .unwrap();
+        let resumed = recv(&r.carrier);
+        assert_eq!(resumed[1] & 0x7f, EV_A, "relabelled as before");
+        assert_eq!(&resumed[12..], &digit[..]);
     }
 
     #[test]

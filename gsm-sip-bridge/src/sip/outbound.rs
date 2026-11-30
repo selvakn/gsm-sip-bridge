@@ -28,6 +28,10 @@
 pub enum OutboundOutcome {
     Placed,
     RefusedNoIdleLine,
+    /// Every line busy with calls (specs/166 FR-014). Kept in lockstep with
+    /// `control::protocol::OutboundAttemptOutcome`; only the VoWiFi/VoLTE
+    /// dial-out reports it.
+    RefusedAllLinesBusy,
     RefusedInvalidDestination,
     RefusedNetworkFailure,
     Unanswered,
@@ -42,6 +46,7 @@ impl OutboundOutcome {
         match self {
             OutboundOutcome::Placed => "placed",
             OutboundOutcome::RefusedNoIdleLine => "refused_no_idle_line",
+            OutboundOutcome::RefusedAllLinesBusy => "refused_all_lines_busy",
             OutboundOutcome::RefusedInvalidDestination => "refused_invalid_destination",
             OutboundOutcome::RefusedNetworkFailure => "refused_network_failure",
             OutboundOutcome::Unanswered => "unanswered",

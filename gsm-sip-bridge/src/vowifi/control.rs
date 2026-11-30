@@ -203,7 +203,22 @@ pub enum ControlMessage {
     PlaceCall {
         call_id: String,
         destination: String,
+        /// Agent B accepts this line even if it already carries an answered
+        /// call (specs/166 FR-013): Agent A then places the call in the
+        /// line's second slot when its `call_waiting` allows it.
+        /// `#[serde(default)]`, so a request from an older Agent B reads as
+        /// `false` — "idle lines only", as before.
+        #[serde(default)]
+        allow_waiting: bool,
     },
+    /// Agent B → Agent A (specs/166 D8). The phone/PBX leg's negotiated
+    /// media direction changed: the phone held the call (`sendonly`, with hold
+    /// music; `inactive`, silently) or resumed it (`sendrecv`). Never sent for
+    /// the initial `sendrecv`. Agent A applies it to the relay at once and,
+    /// with `propagate_hold` on, mirrors it to the carrier. A string, not an
+    /// enum, so a direction this build does not know is logged and ignored
+    /// rather than failing the whole message.
+    PhoneHold { call_id: String, direction: String },
     /// Agent A → Agent B. Sent immediately once Agent A decides to attempt
     /// `PlaceCall` (i.e. it was not busy) — *before* touching the carrier
     /// transport at all. Lets Agent B tell "busy, try the next line" (an
@@ -274,6 +289,7 @@ impl ControlMessage {
             | ControlMessage::BridgeFailed { call_id, .. }
             | ControlMessage::HangupAck { call_id, .. }
             | ControlMessage::PlaceCall { call_id, .. }
+            | ControlMessage::PhoneHold { call_id, .. }
             | ControlMessage::CallAttempting { call_id, .. }
             | ControlMessage::CallRinging { call_id, .. }
             | ControlMessage::CallEarlyMedia { call_id, .. }
@@ -548,11 +564,57 @@ mod tests {
         assert_eq!(roundtrip(&msg), msg);
     }
 
+    /// specs/166 contracts/control-protocol.md.
+    #[test]
+    fn phone_hold_roundtrips() {
+        for direction in ["sendonly", "inactive", "sendrecv"] {
+            let msg = ControlMessage::PhoneHold {
+                call_id: "a84b4c76e66710@pcscf.example".to_string(),
+                direction: direction.to_string(),
+            };
+            assert_eq!(roundtrip(&msg), msg);
+        }
+        let wire = r#"{"event":"phone_hold","call_id":"c1","direction":"sendonly"}"#;
+        let parsed: ControlMessage = serde_json::from_str(wire).unwrap();
+        assert_eq!(
+            parsed,
+            ControlMessage::PhoneHold {
+                call_id: "c1".to_string(),
+                direction: "sendonly".to_string(),
+            }
+        );
+    }
+
+    /// An older Agent B's `place_call` has no `allow_waiting`: idle lines only.
+    #[test]
+    fn place_call_without_allow_waiting_reads_false() {
+        let wire = r#"{"event":"place_call","call_id":"out-17","destination":"+919000000001"}"#;
+        let parsed: ControlMessage = serde_json::from_str(wire).unwrap();
+        assert_eq!(
+            parsed,
+            ControlMessage::PlaceCall {
+                call_id: "out-17".to_string(),
+                destination: "+919000000001".to_string(),
+                allow_waiting: false,
+            }
+        );
+    }
+
+    #[test]
+    fn phone_hold_is_call_scoped() {
+        let msg = ControlMessage::PhoneHold {
+            call_id: "c1".to_string(),
+            direction: "inactive".to_string(),
+        };
+        assert_eq!(msg.call_id(), Some("c1"));
+    }
+
     #[test]
     fn place_call_roundtrips() {
         let msg = ControlMessage::PlaceCall {
             call_id: "out1".to_string(),
             destination: "+919000000000".to_string(),
+            allow_waiting: true,
         };
         assert_eq!(roundtrip(&msg), msg);
     }
@@ -603,7 +665,8 @@ mod tests {
         assert_eq!(
             ControlMessage::PlaceCall {
                 call_id: "x".to_string(),
-                destination: "1".to_string()
+                destination: "1".to_string(),
+                allow_waiting: false,
             }
             .call_id(),
             Some("x")

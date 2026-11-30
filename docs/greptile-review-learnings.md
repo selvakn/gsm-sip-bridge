@@ -93,6 +93,39 @@ Greptile has *actually* found here, at least once, and usually more.
 
 ### Config validation vs. runtime reality
 
+- [ ] A limit compiled into a C library is checked at startup against what
+      the configuration needs, and its source is read rather than assumed.
+      specs/166 planned on PJSUA holding 32 calls; `pjsua.h` and this
+      project's `config_site.h` both left it at 4, so two lines with one
+      call each already filled it. Count the need from each line's own
+      settings, so an install that fits today is not refused by the check.
+- [ ] A per-dialog counter has one meaning everywhere it is read. A dialog's
+      `cseq` meant "next unused" at creation and in `build_bye_for`, but
+      "last used" after `build_update_for` pre-incremented it, so a BYE after
+      a session-timer UPDATE reused its number (specs/166). Every builder now
+      takes the number and then moves it on.
+- [ ] Every final response to an INVITE this side sent is ACKed: a `2xx`
+      on a new branch, anything else on the INVITE's own branch
+      (RFC 3261 §17.1.1.3), and a retransmission gets the same ACK again.
+      A transaction this side gave up on (Timer B) still ACKs the answer
+      that arrives late. specs/166's hold re-INVITE ACKed only `2xx` (#248).
+- [ ] An answer to a transaction this side gave up on changes state only if
+      no exchange has completed since; otherwise it is ACKed and ignored,
+      the dialog's target included. Order exchanges rather than comparing
+      SDP versions (an offerless refresh resends the agreed SDP and moves no
+      version): count the peer's re-INVITEs answered, offerless ones
+      included, and order this side's own by CSeq, so that of two late
+      answers the newer request's wins whichever arrives first. And the carrier may have applied an offer
+      it never confirmed, so *every* SDP sent next, a resent one included,
+      is versioned above every offer sent, not above the last one agreed
+      (RFC 3264 §8). Applying a late `2xx` undid a newer swap, and then,
+      after a version check, still undid an offerless refresh (#248).
+- [ ] When a wait parks the loop and hands requests to the loop's own
+      functions, anything those functions end "for every call" must also
+      reach the call being set up inside the wait, which is not among them
+      yet. A reg-event rejection during a waiting call's ring ended the
+      connected call but left the ringing one to be answered (#248).
+
 - [ ] Every configured maximum is checked against the **real** runtime capacity,
       not an arbitrary ceiling (`max_lines` accepted 64; the image builds 8 vpcd slots).
 - [ ] Every derived resource (`base + k*index` for ports, veth addresses, if_ids)

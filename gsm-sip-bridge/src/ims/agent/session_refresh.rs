@@ -238,6 +238,31 @@ impl SessionRefreshState {
     /// `UPDATE` (`refresher == Uac` only — RFC 4028 §7.4: "RECOMMENDED
     /// that the refresher parameter be set to 'uac' if the element
     /// sending the request is currently performing refreshes").
+    /// Whether this side's own refresh `UPDATE` is open, awaiting its final
+    /// response: an in-dialog transaction this side must not overlap with a
+    /// hold re-INVITE (specs/166).
+    pub(super) fn is_awaiting_any(&self) -> bool {
+        matches!(self.phase, RefreshPhase::AwaitingResponse { .. })
+    }
+
+    /// `Session-Expires` for a re-INVITE this side sends on the call (a hold
+    /// or resume, specs/166): the interval in force and whichever side
+    /// refreshes, named from this side as the re-INVITE's UAC (RFC 4028 §7.4).
+    pub(super) fn reinvite_header_value(&self) -> String {
+        let refresher = match self.refresher {
+            Refresher::Uac => "uac",
+            Refresher::Uas => "uas",
+        };
+        format!("{};refresher={refresher}", self.interval.as_secs())
+    }
+
+    /// A re-INVITE this side sent on the call was answered `2xx`: like any
+    /// successful session refresh transaction, by either side, it refreshes
+    /// the session (RFC 4028 §10), so the cycle starts again from `now`.
+    pub(super) fn on_refreshed(&mut self, now: Instant) {
+        *self = Self::starting(self.interval, self.refresher, now);
+    }
+
     pub(super) fn refresh_header_value(&self) -> String {
         format!("{};refresher=uac", self.interval.as_secs())
     }
