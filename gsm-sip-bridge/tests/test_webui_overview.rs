@@ -109,6 +109,7 @@ async fn a_vowifi_line_matches_what_its_agents_reported() {
                 loss_percent: Some(0.4),
                 jitter_ms: Some(12.0),
                 rtt_ms: None,
+                held: false,
             }]),
         ),
     ));
@@ -365,6 +366,7 @@ async fn silence_past_the_threshold_turns_a_card_stale() {
                 loss_percent: None,
                 jitter_ms: None,
                 rtt_ms: None,
+                held: false,
             }]),
         ),
     ));

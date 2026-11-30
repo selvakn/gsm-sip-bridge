@@ -502,6 +502,49 @@ mod tests {
         }
     }
 
+    fn call_on(remote: &str, started_at_unix: u64, held: bool) -> ActiveCallInfoWire {
+        ActiveCallInfoWire {
+            remote: remote.into(),
+            direction: CallDirectionWire::Inbound,
+            started_at_unix,
+            answered: true,
+            loss_percent: None,
+            jitter_ms: None,
+            rtt_ms: None,
+            held,
+        }
+    }
+
+    /// specs/166 FR-016: a line carrying two calls shows both, one row each,
+    /// in the order they started, and counts two.
+    #[test]
+    fn a_line_with_two_calls_shows_two_rows() {
+        let phones = HashMap::new();
+        let mut ims = snap(AgentKind::Ims, "card-1");
+        ims.active_calls = Some(2);
+        ims.details.active_call_details = Some(vec![
+            call_on("+919000000002", 20, false),
+            call_on("+919000000001", 10, true),
+        ]);
+        let lines = assemble(inputs(vec![ims], &phones));
+        let l = &lines[0];
+        assert_eq!(l.active_call_count, 2);
+        let remotes: Vec<&str> = l.active_calls.iter().map(|c| c.remote.as_str()).collect();
+        assert_eq!(remotes, ["+919000000001", "+919000000002"]);
+    }
+
+    /// specs/166 FR-016: a call the phone holds is marked held.
+    #[test]
+    fn a_held_call_is_marked_held() {
+        let phones = HashMap::new();
+        let mut ims = snap(AgentKind::Ims, "card-1");
+        ims.details.active_call_details = Some(vec![call_on("+919000000001", 10, true)]);
+        let lines = assemble(inputs(vec![ims], &phones));
+        assert!(lines[0].active_calls[0].held);
+        let json = serde_json::to_value(&lines[0]).unwrap();
+        assert_eq!(json["active_calls"][0]["held"], true);
+    }
+
     #[test]
     fn agents_of_one_module_fold_into_one_line() {
         let phones = HashMap::from([("card-1".to_string(), "+919000000000".to_string())]);
@@ -524,6 +567,7 @@ mod tests {
             loss_percent: None,
             jitter_ms: None,
             rtt_ms: None,
+            held: false,
         }]);
 
         let lines = assemble(inputs(vec![ims, sup, sip], &phones));

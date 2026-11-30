@@ -382,6 +382,21 @@ respect_caller_privacy = true
 # reaches the recipient twice (TP-RD only stops a duplicate it still holds).
 # 30..=3600. [volte] inherits this value when its own key is unset.
 # sms_rp_ack_timeout_sec = 180
+# Call waiting (specs/166): while a line has one answered call, a second call
+# from the carrier rings the phone/PBX as a separate, waiting call (its 180
+# carries Alert-Info: <urn:alert:service:call-waiting>), and a dial-out may
+# use the line's second slot when no line is idle. At most two calls per
+# line; a third gets 486 Busy Here. Off by default (one call per line).
+# The phone/PBX does its own hold, swap and three-way mix. Overridable per
+# [[vowifi.line]]; [volte] inherits this value when its own key is unset.
+call_waiting = false
+# Pass a hold from the phone/PBX on to the carrier as a hold re-INVITE in
+# the same direction (sendonly keeps the PBX's hold music flowing to the far
+# party, inactive stops both), and resume it with the phone. Applies to every
+# IMS call, call waiting on or off. Turn off for a carrier that mishandles
+# it; a phone hold then stays local, as before. Overridable per
+# [[vowifi.line]]; [volte] inherits it when unset.
+propagate_hold = true
 # Optional originating (INVITE) headers, by name. Empty (the default) is the
 # minimal header set every carrier in production here places calls on --
 # except P-Access-Network-Info, which is unconditionally "IEEE-802.11"
@@ -525,6 +540,8 @@ max_lines = 8
 # imei_override = "864650053414154" # override the IMEI from the modem for this line
 # msisdn = "+919000000001"         # alerts; web UI override requires modem_serial or PC/SC
 # reg_rejected_cooldown_sec = 1800 # this line's reg-event "rejected" cooldown
+# call_waiting = true              # this line only; see [vowifi]
+# propagate_hold = false           # this line only; see [vowifi]
 # tunnel_address_family = "ipv4"   # this line only; see [vowifi]
 #
 # Setting both imsi_override and imei_override (alongside mcc/mnc above)
@@ -622,6 +639,10 @@ respect_caller_privacy = true
 # Same meaning as [vowifi]'s field of the same name above; inherits its value
 # when unset.
 # sms_rp_ack_timeout_sec = 180
+# Same meaning as [vowifi]'s fields of the same names above; each inherits its
+# value when unset. Overridable per [[volte.line]].
+# call_waiting = false
+# propagate_hold = true
 
 # --- Per-line configuration --------------------------------------------
 # Omit entirely for full auto-discovery: every SIM-ready modem becomes its
@@ -637,6 +658,8 @@ respect_caller_privacy = true
 # iface = "wwan1"                # this modem's data interface (default "" = auto-detect)
 # msisdn = "919000000001"        # P-Preferred-Identity; web UI override requires modem_serial
 # reg_rejected_cooldown_sec = 1800 # this line's reg-event "rejected" cooldown
+# call_waiting = true            # this line only; see [volte]
+# propagate_hold = false         # this line only; see [volte]
 
 # Per-line network isolation (specs/020-volte-line-netns): each
 # auto-discovered line's LTE interface and carrier-facing traffic run

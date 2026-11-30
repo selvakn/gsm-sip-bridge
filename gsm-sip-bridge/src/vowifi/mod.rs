@@ -156,6 +156,36 @@ pub(crate) struct RuntimeLine {
     /// line's SMS to Discord. `None` ⇒ the forward's phone field renders
     /// `unknown`.
     pub msisdn: Option<String>,
+    /// This line's resolved `call_waiting` (specs/166): whether Agent A may
+    /// put a second call on it. Agent B serves whatever Agent A admits; it
+    /// reads this only to size PJSIP's call table ([`pjsua_calls_needed`]).
+    pub call_waiting: bool,
+}
+
+/// How many PJSUA calls Agent B may hold at once for `lines`: two legs (the
+/// phone/PBX one and the veth one) for each call a line can carry — one, or
+/// two with call waiting on (specs/166 D7). With call waiting on anywhere, two
+/// more, for a dial-out's phone leg that is still being refused while every
+/// line is full, and an inbound leg racing it. Without it the count is exactly
+/// what a line used before specs/166, so no existing install is refused.
+pub(crate) fn pjsua_calls_needed(lines: &[RuntimeLine]) -> u32 {
+    let legs: usize = lines
+        .iter()
+        .map(|l| {
+            let calls = if l.call_waiting {
+                crate::ims::lifecycle::MAX_CALLS_PER_LINE
+            } else {
+                1
+            };
+            calls * 2
+        })
+        .sum();
+    let slack = if lines.iter().any(|l| l.call_waiting) {
+        2
+    } else {
+        0
+    };
+    u32::try_from(legs + slack).unwrap_or(u32::MAX)
 }
 
 /// Reads the `discover` subcommand's line-resolution file and returns every
@@ -191,6 +221,8 @@ fn runtime_lines_from_resolution(resolution: &discovery::LineResolution) -> Vec<
             // specs/034-alert-identity: the msisdn of the `[[vowifi.line]]`
             // override that pinned this line (auto-discovered lines have none).
             msisdn: l.configured_msisdn(),
+            // Discovery already applied this line's `[[vowifi.line]]` override.
+            call_waiting: l.config.call_waiting,
         })
         .collect()
 }
@@ -292,7 +324,16 @@ pub(crate) fn run_telephony_side(
         snd_rec_latency_ms: config.audio.snd_rec_latency_ms,
         snd_play_latency_ms: config.audio.snd_play_latency_ms,
         public_addr: config.sip.public_addr,
+        required_calls: pjsua_calls_needed(&lines),
     };
+    // A build whose PJSIP cannot hold the calls these lines may carry is a
+    // configuration error, said at start rather than as a call failing inside
+    // PJSIP later; `Config` so the VoLTE path does not retry it forever
+    // (learnings: every configured maximum is checked against real capacity).
+    if let Some(available) = pjsua_safe::compiled_max_calls() {
+        pjsua_safe::check_call_capacity(ep_config.required_calls, available)
+            .map_err(|e| BridgeError::Config(format!("{agent_label}: {e}")))?;
+    }
     let endpoint = Endpoint::create(ep_config)
         .map_err(|e| BridgeError::Ims(format!("PJSIP endpoint creation failed: {e}")))?;
     endpoint
@@ -720,45 +761,18 @@ impl OutboundHistory {
     }
 }
 
-/// Polls for an inbound INVITE this process's account (`Account::local` in
-/// SIP server mode, or the classic PBX-trunk registration otherwise)
-/// accepted, and places it on whichever line is idle.
-///
-/// Tries this process's own configured VoWiFi/VoLTE `lines`, each over
-/// `contracts/agent-outbound-protocol.md`'s `PlaceCall`/`CallAttempting`/
-/// `CallPlaced`/`CallFailed` sequence — a "busy" reply costs no carrier
-/// round trip (Agent A's `dispatch_loop` answers it before ever touching
-/// the carrier transport), so trying several lines in sequence is cheap;
-/// once a line acks with `CallAttempting` it has committed to a real
-/// carrier attempt, so `try_place_on_line` stops treating replies as
-/// quick and switches to a much longer wait (`CALL_ATTEMPT_TIMEOUT`).
-///
-/// **No circuit-switched fallback** (specs/025-outbound-calling review):
-/// this process's `Endpoint`/ALSA audio path is entirely separate from the
-/// daemon's own CS/modem audio path, and no cross-process media bridge
-/// connects them — dispatching a CS dial from here used to answer the
-/// caller `200 OK` while producing dead air, metrics claiming `placed`. A
-/// call refused here because every VoWiFi/VoLTE line is busy/unregistered
-/// is refused outright (`503`, `RefusedNoIdleLine`), not retried elsewhere.
-/// **Simplification, not strict FR-007 no-preference**: lines are tried in
-/// the order `lines` lists them — a real (if arbitrary) ordering, not the
-/// "no preference across every process simultaneously" FR-007 describes;
-/// true unordered arbitration across processes would need a bigger
-/// mechanism than this pass builds.
-///
-/// Handles at most one VoWiFi/VoLTE-originated call at a time: once one is
-/// placed, this loop stops polling for new ones and instead services the
-/// active call's control connection (`service_active_outbound_call`) each
-/// tick, until it ends — the same single-call-at-a-time model
-/// `ims::agent::dispatch_loop` already uses on Agent A's side, chosen for
-/// the same reason rather than adding real concurrency here (`pjsua_safe`'s
-/// `Endpoint`/`Account` don't implement `Clone` — they're thin handles onto
-/// a process-global PJSUA singleton with their own `Drop` teardown — so a
-/// second, independently-scheduled call would need actual shared ownership,
-/// not just a second thread).
+/// Serves dial-outs from the phone/PBX side (specs/025-outbound-calling):
+/// polls this process's account for an outbound-triggering INVITE and hands
+/// each one to its own thread ([`serve_dial_out`]), which owns it from the
+/// attempt to its hangup (specs/166 D11). How many calls a line carries is
+/// Agent A's to decide (its admission rule): a busy line refuses `busy`, and
+/// this side moves on, so nothing here limits how many dial-outs run at once.
+/// Before specs/166 one call at a time was served here, and any dial-out
+/// arriving meanwhile was answered `503`.
 ///
 /// Runs forever on its own thread (see `run_telephony_side`); never returns
-/// in normal operation.
+/// in normal operation. Scoped, so `endpoint`, `account` and the rest stay
+/// borrowed exactly as they were.
 fn run_outbound_listener(
     endpoint: &Endpoint,
     account: &Account,
@@ -775,201 +789,277 @@ fn run_outbound_listener(
     reporter: &Reporter,
     history: &OutboundHistory,
 ) {
-    let mut active: Option<ActiveOutboundCall> = None;
-    'outer: loop {
+    std::thread::scope(|scope| loop {
         std::thread::sleep(OUTBOUND_POLL_INTERVAL);
-
-        if let Some(ac) = active.as_mut() {
-            if service_active_outbound_call(ac) {
-                let mut ac = active.take().expect("just matched Some");
-                endpoint.unpair_call(ac.call.call_id());
-                let _ = ac.call.hangup();
-                let _ = ac.veth_call.hangup();
-            }
-            // Refuse (don't queue) anything that arrives while busy —
-            // otherwise it sits in PJSUA's incoming-call queue until this
-            // call ends, then gets dialed for a caller who may have given
-            // up minutes ago (specs/025-outbound-calling review).
-            if let Some((_, stale_call_id, _)) = endpoint.poll_incoming_call() {
-                let mut stale = Call::from_id(stale_call_id, CallState::Incoming);
-                let _ = stale.answer(503);
-                report_outbound(reporter, OutboundAttemptOutcome::RefusedNoIdleLine);
-            }
-            continue;
-        }
-
         let Some((_, call_id, source_addr)) = endpoint.poll_incoming_call() else {
             continue;
         };
-        let mut call = Call::from_id(call_id, CallState::Incoming);
-
-        // This account's port listens on every interface, and nothing
-        // upstream has checked who actually sent this INVITE — verify the
-        // real transport-level source before it can reach a real carrier
-        // call at all (found in review; see this function's own doc
-        // comment on `bindings`/`trunk_source_ips`).
-        let trusted = match bindings {
-            Some(bindings) => {
-                bindings.is_trusted_dialout_source(source_addr, std::time::Instant::now())
-            }
-            None => trunk_source_ips.contains(&source_addr.ip()),
-        };
-        if !trusted {
-            tracing::warn!(call_id, %source_addr, "outbound: refusing a dial-out request from an untrusted source");
-            let _ = call.answer(403);
-            // Not recorded as a call: a request from an unknown source is
-            // scanner noise, not something this bridge was asked to place.
-            report_outbound(reporter, OutboundAttemptOutcome::RefusedInvalidDestination);
-            continue;
+        let spawned = std::thread::Builder::new()
+            .name("vowifi-dial-out".into())
+            .spawn_scoped(scope, move || {
+                pjsua_safe::ensure_pjsip_thread();
+                serve_dial_out(
+                    endpoint,
+                    account,
+                    lines,
+                    bindings,
+                    trunk_source_ips,
+                    reporter,
+                    history,
+                    call_id,
+                    source_addr,
+                );
+            });
+        if let Err(e) = spawned {
+            tracing::error!(call_id, error = %e, "outbound: could not start a thread for a dial-out; refusing it");
+            let mut call = Call::from_id(call_id, CallState::Incoming);
+            let _ = call.answer(503);
+            report_outbound(reporter, OutboundAttemptOutcome::RefusedNoIdleLine);
         }
-        let started_at = jiff::Timestamp::now();
+    });
+}
 
-        let Some(destination) = call.request_destination() else {
-            tracing::warn!(
-                call_id,
-                "outbound: could not determine a destination for this call, refusing"
-            );
-            let _ = call.answer(400);
-            report_outbound(reporter, OutboundAttemptOutcome::RefusedInvalidDestination);
-            history.write_outcome(
-                "",
-                "",
-                started_at,
-                OutboundAttemptOutcome::RefusedInvalidDestination,
-            );
-            continue;
-        };
+/// One line's answer to a dial-out attempt, as the line choice needs it.
+enum LineAttempt<T> {
+    /// The attempt is over on this line — placed, abandoned, or refused by
+    /// the carrier — and no other line may be tried.
+    Done(T),
+    /// The line never reached the carrier; `reason` is Agent A's refusal
+    /// (exactly `busy` for a busy line) or why it could not be reached.
+    Unavailable(String),
+}
 
-        if crate::sip::outbound::validate_destination(&destination).is_err() {
-            tracing::warn!(destination = %destination, "outbound: invalid destination, refusing");
-            let _ = call.answer(484);
-            report_outbound(reporter, OutboundAttemptOutcome::RefusedInvalidDestination);
-            history.write_outcome(
-                "",
-                &destination,
-                started_at,
-                OutboundAttemptOutcome::RefusedInvalidDestination,
-            );
-            continue;
-        }
+/// Where a dial-out ended up after [`choose_and_place`].
+#[derive(Debug, PartialEq, Eq)]
+enum LineChoice<T> {
+    Done(T),
+    /// Every line refused `busy`, even with a waiting slot allowed: `486`
+    /// (specs/166 FR-014).
+    AllBusy,
+    /// No line could take it for any other reason (none registered or
+    /// reachable, or a mix): `503`, as before.
+    NoIdleLine,
+}
 
-        let wire_call_id = format!("out-{call_id}");
-        for line in lines {
-            match try_place_on_line(
-                endpoint,
-                account,
-                line,
-                &wire_call_id,
-                &destination,
-                &mut call,
-            ) {
-                PlaceCallOutcome::Placed(control, early_veth) => {
-                    let bridge_result = match early_veth {
-                        Some(veth_call) => {
-                            finalize_paired_outbound_leg(endpoint, &mut call, veth_call)
-                        }
-                        None => bridge_outbound_leg(endpoint, account, &mut call, line),
-                    };
-                    match bridge_result {
-                        Ok(veth_call) => {
-                            tracing::info!(destination = %destination, card_id = %line.card_id, "outbound call placed over VoWiFi/VoLTE");
-                            report_outbound(reporter, OutboundAttemptOutcome::Placed);
-                            active = Some(ActiveOutboundCall {
-                                call,
-                                veth_call,
-                                call_id: wire_call_id.clone(),
-                                control,
-                                pending_line: String::new(),
-                            });
-                        }
-                        Err(e) => {
-                            tracing::error!(error = %e, "outbound: failed to bridge the veth leg after the carrier leg was placed");
-                            // Every other terminal path in this loop
-                            // answers the phone/PBX leg with a status
-                            // code; this one must too, or it's left
-                            // ringing until its own timeout.
-                            let _ = call.answer(503);
-                            report_outbound(
-                                reporter,
-                                OutboundAttemptOutcome::RefusedNetworkFailure,
-                            );
-                            history.write_outcome(
-                                &line.card_id,
-                                &destination,
-                                started_at,
-                                OutboundAttemptOutcome::RefusedNetworkFailure,
-                            );
-                        }
-                    }
-                    // Either way this line was tried and the attempt is
-                    // over — don't fall through to the refusal below, and
-                    // don't let the borrow checker see a possible later
-                    // use of the just-moved `call`, which a plain `break`
-                    // + flag check can't prove never happens (the move is
-                    // inside this `for` loop; a labeled `continue` on the
-                    // outer loop is a real, not just provable, guarantee).
-                    continue 'outer;
-                }
-                PlaceCallOutcome::Unavailable(e) => {
-                    tracing::debug!(card_id = %line.card_id, error = %e, "outbound: line unavailable, trying next");
-                }
-                PlaceCallOutcome::Abandoned => {
-                    // Our own caller hung up mid-attempt (specs/029). Agent A
-                    // has already been told to CANCEL the carrier leg, and the
-                    // phone leg is `Disconnected`, so there is nothing to
-                    // answer. Like a committed failure, this ends the whole
-                    // request — trying another line would ring a destination
-                    // for a caller who is gone (FR-004).
-                    tracing::info!(destination = %destination, card_id = %line.card_id, "outbound: caller abandoned the call during the attempt; not trying another line");
-                    report_outbound(reporter, OutboundAttemptOutcome::CallerAbandoned);
-                    history.write_outcome(
-                        &line.card_id,
-                        &destination,
-                        started_at,
-                        OutboundAttemptOutcome::CallerAbandoned,
-                    );
-                    continue 'outer;
-                }
-                PlaceCallOutcome::Committed(reason) => {
-                    // FR-009a: the carrier already answered for this
-                    // destination — trying another line would ring it
-                    // again for a call it just refused. Stop here with
-                    // the carrier's own status code when we have one
-                    // (FR-012's progress table) and a properly
-                    // distinguished outcome (SC-005), rather than a
-                    // blanket 503/`RefusedNetworkFailure` for every
-                    // post-commitment failure regardless of cause.
-                    let (code, outcome) = outbound_outcome_for_committed_failure(&reason);
-                    tracing::warn!(destination = %destination, card_id = %line.card_id, reason = %reason, code, "outbound: carrier rejected the call; not trying another line (FR-009a)");
-                    let _ = call.answer(code);
-                    report_outbound(reporter, outcome);
-                    history.write_outcome(&line.card_id, &destination, started_at, outcome);
-                    continue 'outer;
-                }
+/// Tries the lines in order for a dial-out (specs/166 FR-013, D10): first
+/// idle lines only (`allow_waiting = false`), and — only when every line
+/// refused exactly `busy` — again, accepting a line's second slot, so a
+/// fully idle line is always preferred and second slots stay free for
+/// incoming waiting calls. Agent A refuses a line whose `call_waiting` is
+/// off, or that is full, `busy` either way. `attempt(index, allow_waiting)`
+/// places on one line.
+fn choose_and_place<T>(
+    line_count: usize,
+    mut attempt: impl FnMut(usize, bool) -> LineAttempt<T>,
+) -> LineChoice<T> {
+    if line_count == 0 {
+        return LineChoice::NoIdleLine;
+    }
+    for allow_waiting in [false, true] {
+        let mut all_busy = true;
+        for index in 0..line_count {
+            match attempt(index, allow_waiting) {
+                LineAttempt::Done(done) => return LineChoice::Done(done),
+                // Exactly the string Agent A sends (`outbound_refusal`), never
+                // a substring of some other reason.
+                LineAttempt::Unavailable(reason) => all_busy &= reason == "busy",
             }
         }
+        if !all_busy {
+            return LineChoice::NoIdleLine;
+        }
+    }
+    LineChoice::AllBusy
+}
 
-        // No circuit-switched fallback here (specs/025-outbound-calling
-        // review): the CS modem lives in the daemon's own process, in its
-        // own `SipBridge`/ALSA-device audio path, entirely separate from
-        // this process's PJSUA `Endpoint`. Dispatching `ControlCmd::Dial`
-        // to the daemon used to place a real ATD and answer `call` with
-        // `200 OK` regardless — but nothing ever connected the two
-        // processes' audio: the caller got a connected call and dead air,
-        // while metrics recorded it as `placed`. Refusing outright is
-        // honest about what this process can actually deliver; a real
-        // fix needs a cross-process media bridge as substantial as the
-        // Agent A/B veth link this feature already relies on for
-        // VoWiFi/VoLTE, not a shortcut through the control socket.
-        tracing::warn!(destination = %destination, "outbound: no VoWiFi/VoLTE line available, refusing (no cross-process CS audio bridge exists)");
-        let _ = call.answer(503);
-        report_outbound(reporter, OutboundAttemptOutcome::RefusedNoIdleLine);
+/// One dial-out from the phone/PBX, from checking who sent it to its hangup.
+/// Runs on its own thread (see [`run_outbound_listener`]).
+#[allow(clippy::too_many_arguments)]
+fn serve_dial_out(
+    endpoint: &Endpoint,
+    account: &Account,
+    lines: &[RuntimeLine],
+    bindings: Option<&Arc<crate::sip::server::BindingStore>>,
+    trunk_source_ips: &[std::net::IpAddr],
+    reporter: &Reporter,
+    history: &OutboundHistory,
+    call_id: i32,
+    source_addr: std::net::SocketAddr,
+) {
+    let mut call = Call::from_id(call_id, CallState::Incoming);
+
+    // This account's port listens on every interface, and nothing upstream
+    // has checked who actually sent this INVITE — verify the real
+    // transport-level source before it can reach a real carrier call at all
+    // (see `run_outbound_listener`'s doc comment on `bindings`).
+    let trusted = match bindings {
+        Some(bindings) => {
+            bindings.is_trusted_dialout_source(source_addr, std::time::Instant::now())
+        }
+        None => trunk_source_ips.contains(&source_addr.ip()),
+    };
+    if !trusted {
+        tracing::warn!(call_id, %source_addr, "outbound: refusing a dial-out request from an untrusted source");
+        let _ = call.answer(403);
+        // Not recorded as a call: a request from an unknown source is
+        // scanner noise, not something this bridge was asked to place.
+        report_outbound(reporter, OutboundAttemptOutcome::RefusedInvalidDestination);
+        return;
+    }
+    let started_at = jiff::Timestamp::now();
+
+    let Some(destination) = call.request_destination() else {
+        tracing::warn!(
+            call_id,
+            "outbound: could not determine a destination for this call, refusing"
+        );
+        let _ = call.answer(400);
+        report_outbound(reporter, OutboundAttemptOutcome::RefusedInvalidDestination);
+        history.write_outcome(
+            "",
+            "",
+            started_at,
+            OutboundAttemptOutcome::RefusedInvalidDestination,
+        );
+        return;
+    };
+
+    if crate::sip::outbound::validate_destination(&destination).is_err() {
+        tracing::warn!(destination = %destination, "outbound: invalid destination, refusing");
+        let _ = call.answer(484);
+        report_outbound(reporter, OutboundAttemptOutcome::RefusedInvalidDestination);
         history.write_outcome(
             "",
             &destination,
             started_at,
-            OutboundAttemptOutcome::RefusedNoIdleLine,
+            OutboundAttemptOutcome::RefusedInvalidDestination,
         );
+        return;
+    }
+
+    let wire_call_id = format!("out-{call_id}");
+    let choice = choose_and_place(lines.len(), |index, allow_waiting| {
+        let line = &lines[index];
+        match try_place_on_line(
+            endpoint,
+            account,
+            line,
+            &wire_call_id,
+            &destination,
+            &mut call,
+            allow_waiting,
+        ) {
+            PlaceCallOutcome::Unavailable(e) => {
+                tracing::debug!(card_id = %line.card_id, allow_waiting, error = %e, "outbound: line unavailable, trying next");
+                LineAttempt::Unavailable(e)
+            }
+            other => LineAttempt::Done((line, other)),
+        }
+    });
+
+    match choice {
+        LineChoice::Done((line, PlaceCallOutcome::Placed(control, early_veth))) => {
+            let bridge_result = match early_veth {
+                Some(veth_call) => finalize_paired_outbound_leg(endpoint, &mut call, veth_call),
+                None => bridge_outbound_leg(endpoint, account, &mut call, line),
+            };
+            match bridge_result {
+                Ok(veth_call) => {
+                    tracing::info!(destination = %destination, card_id = %line.card_id, "outbound call placed over VoWiFi/VoLTE");
+                    report_outbound(reporter, OutboundAttemptOutcome::Placed);
+                    let mut ac = ActiveOutboundCall {
+                        call,
+                        veth_call,
+                        call_id: wire_call_id,
+                        control,
+                        pending_line: String::new(),
+                        hold_report: PhoneHoldReport::default(),
+                    };
+                    // This thread owns the call until either side ends it.
+                    loop {
+                        std::thread::sleep(OUTBOUND_POLL_INTERVAL);
+                        if service_active_outbound_call(&mut ac) {
+                            break;
+                        }
+                    }
+                    endpoint.unpair_call(ac.call.call_id());
+                    let _ = ac.call.hangup();
+                    let _ = ac.veth_call.hangup();
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "outbound: failed to bridge the veth leg after the carrier leg was placed");
+                    // Every other terminal path answers the phone/PBX leg with
+                    // a status code; this one must too, or it is left ringing
+                    // until its own timeout.
+                    let _ = call.answer(503);
+                    report_outbound(reporter, OutboundAttemptOutcome::RefusedNetworkFailure);
+                    history.write_outcome(
+                        &line.card_id,
+                        &destination,
+                        started_at,
+                        OutboundAttemptOutcome::RefusedNetworkFailure,
+                    );
+                }
+            }
+        }
+        LineChoice::Done((line, PlaceCallOutcome::Abandoned)) => {
+            // Our own caller hung up mid-attempt (specs/029). Agent A has
+            // already been told to CANCEL the carrier leg, and the phone leg
+            // is `Disconnected`, so there is nothing to answer. Trying another
+            // line would ring a destination for a caller who is gone (FR-004).
+            tracing::info!(destination = %destination, card_id = %line.card_id, "outbound: caller abandoned the call during the attempt; not trying another line");
+            report_outbound(reporter, OutboundAttemptOutcome::CallerAbandoned);
+            history.write_outcome(
+                &line.card_id,
+                &destination,
+                started_at,
+                OutboundAttemptOutcome::CallerAbandoned,
+            );
+        }
+        LineChoice::Done((line, PlaceCallOutcome::Committed(reason))) => {
+            // FR-009a: the carrier already answered for this destination —
+            // trying another line would ring it again for a call it just
+            // refused. Stop here with the carrier's own status code when we
+            // have one (FR-012's progress table) and a distinguished outcome
+            // (SC-005).
+            let (code, outcome) = outbound_outcome_for_committed_failure(&reason);
+            tracing::warn!(destination = %destination, card_id = %line.card_id, reason = %reason, code, "outbound: carrier rejected the call; not trying another line (FR-009a)");
+            let _ = call.answer(code);
+            report_outbound(reporter, outcome);
+            history.write_outcome(&line.card_id, &destination, started_at, outcome);
+        }
+        LineChoice::Done((_, PlaceCallOutcome::Unavailable(_))) => {
+            unreachable!("an unavailable line is never a finished attempt")
+        }
+        LineChoice::AllBusy => {
+            // specs/166 FR-014: every line is busy with calls. `486`, which a
+            // phone shows as "busy", not `503` ("service not available").
+            tracing::info!(destination = %destination, "outbound: every line is busy with calls; refusing 486");
+            let _ = call.answer(486);
+            report_outbound(reporter, OutboundAttemptOutcome::RefusedAllLinesBusy);
+            history.write_outcome(
+                "",
+                &destination,
+                started_at,
+                OutboundAttemptOutcome::RefusedAllLinesBusy,
+            );
+        }
+        LineChoice::NoIdleLine => {
+            // No circuit-switched fallback here (specs/025-outbound-calling
+            // review): the CS modem lives in the daemon's own process, in its
+            // own audio path, entirely separate from this process's PJSUA
+            // `Endpoint`; refusing outright is honest about what this process
+            // can deliver.
+            tracing::warn!(destination = %destination, "outbound: no VoWiFi/VoLTE line available, refusing (no cross-process CS audio bridge exists)");
+            let _ = call.answer(503);
+            report_outbound(reporter, OutboundAttemptOutcome::RefusedNoIdleLine);
+            history.write_outcome(
+                "",
+                &destination,
+                started_at,
+                OutboundAttemptOutcome::RefusedNoIdleLine,
+            );
+        }
     }
 }
 
@@ -1087,6 +1177,8 @@ fn try_place_on_line(
     call_id: &str,
     destination: &str,
     call: &mut Call,
+    // Accept this line's second slot if it has a call up (specs/166 D10).
+    allow_waiting: bool,
 ) -> PlaceCallOutcome {
     let addr = match format!("{}:{}", line.veth_local_addr, line.status_port).parse() {
         Ok(a) => a,
@@ -1104,6 +1196,7 @@ fn try_place_on_line(
         &ControlMessage::PlaceCall {
             call_id: call_id.to_string(),
             destination: destination.to_string(),
+            allow_waiting,
         },
     ) {
         return PlaceCallOutcome::Unavailable(e);
@@ -1394,6 +1487,62 @@ struct ActiveOutboundCall {
     /// across timeouts; only cleared once a complete line has actually
     /// been consumed.
     pending_line: String,
+    /// The phone/PBX leg's direction last reported to Agent A (specs/166).
+    hold_report: PhoneHoldReport,
+}
+
+/// Tells Agent A when the phone/PBX leg's negotiated direction changes —
+/// the phone held or resumed the call (specs/166 D8). PJSIP answers the
+/// phone's hold re-INVITE by itself; this polls the result on the call's
+/// existing service tick and sends `ControlMessage::PhoneHold` on a change,
+/// never for the initial `sendrecv`.
+#[derive(Debug, Default)]
+struct PhoneHoldReport {
+    last: Option<pjsua_safe::RemoteDirection>,
+}
+
+impl PhoneHoldReport {
+    /// The direction to report, given what the leg reads now: `Some` only on
+    /// a change (or a first reading that is already a hold). A leg with no
+    /// active audio (`None`) changes nothing.
+    fn on_reading(
+        &mut self,
+        now: Option<pjsua_safe::RemoteDirection>,
+    ) -> Option<pjsua_safe::RemoteDirection> {
+        let now = now?;
+        let changed = match self.last {
+            None => now != pjsua_safe::RemoteDirection::SendRecv,
+            Some(last) => last != now,
+        };
+        self.last = Some(now);
+        changed.then_some(now)
+    }
+
+    /// Reads `call`'s direction and, on a change, sends `PhoneHold` for
+    /// `call_id` on `control`. Returns the new direction when it changed.
+    fn poll(
+        &mut self,
+        call: &Call,
+        call_id: &str,
+        control: &mut TcpStream,
+    ) -> Option<pjsua_safe::RemoteDirection> {
+        let changed = self.on_reading(call.remote_direction())?;
+        tracing::info!(
+            call_id,
+            direction = changed.as_str(),
+            "phone leg direction changed; telling Agent A"
+        );
+        if let Err(e) = write_msg(
+            control,
+            &ControlMessage::PhoneHold {
+                call_id: call_id.to_string(),
+                direction: changed.as_str().to_string(),
+            },
+        ) {
+            tracing::warn!(call_id, error = %e, "could not tell Agent A about the phone's hold");
+        }
+        Some(changed)
+    }
 }
 
 /// One non-blocking check of `ac.control` (`OUTBOUND_POLL_INTERVAL` read
@@ -1440,6 +1589,9 @@ fn service_active_outbound_call(ac: &mut ActiveOutboundCall) -> bool {
                 std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
             ) =>
         {
+            // The phone holding or resuming this call (specs/166).
+            ac.hold_report
+                .poll(&ac.call, &ac.call_id, ac.control.get_mut());
             if ac.call.poll_state() == CallState::Disconnected {
                 tracing::info!(call_id = %ac.call_id, "outbound: phone leg hung up; telling Agent A to end the carrier leg");
                 let _ = write_msg(
@@ -1617,35 +1769,57 @@ fn run_line_listener(
         "vowifi-sip-agent listening for Agent A"
     );
 
-    for stream in listener.incoming() {
-        let stream = match stream {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(card_id = %card_id, error = %e, "control channel accept failed");
-                continue;
+    // Each connection on its own thread (specs/166 D6): an `IncomingCall`
+    // holds its connection until the call ends, so served one after another a
+    // second call — a waiting call, or a status query or SMS during a call —
+    // would sit in the backlog until the first hung up. Agent A's admission
+    // is the one limit on how many calls a line carries; this serves what it
+    // is offered. Scoped, so every borrow stays as it was; the scope never
+    // ends in normal operation, like the accept loop before it.
+    let reporter = &reporter;
+    std::thread::scope(|scope| {
+        for stream in listener.incoming() {
+            let stream = match stream {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!(card_id = %card_id, error = %e, "control channel accept failed");
+                    continue;
+                }
+            };
+            let store_tx = store_tx.clone();
+            let spawned = std::thread::Builder::new()
+                .name(format!("vowifi-conn-{card_id}"))
+                .spawn_scoped(scope, move || {
+                    pjsua_safe::ensure_pjsip_thread();
+                    if let Err(e) = handle_connection(
+                        stream,
+                        card_id,
+                        leg_addr,
+                        leg_port,
+                        transport,
+                        endpoint,
+                        account,
+                        bindings,
+                        call_placement_lock,
+                        config,
+                        recent_calls,
+                        discord_client,
+                        sms_runtime,
+                        store_tx,
+                        reporter,
+                        line_msisdn,
+                    ) {
+                        tracing::warn!(card_id = %card_id, error = %e, "error handling Agent A control connection");
+                    }
+                });
+            if let Err(e) = spawned {
+                // The stream moved into the closure that failed to start and
+                // was dropped with it, which closes the connection: Agent A
+                // sees it fail, as on any other Agent B error.
+                tracing::error!(card_id = %card_id, error = %e, "could not start a thread for an Agent A control connection");
             }
-        };
-        if let Err(e) = handle_connection(
-            stream,
-            card_id,
-            leg_addr,
-            leg_port,
-            transport,
-            endpoint,
-            account,
-            bindings,
-            call_placement_lock,
-            config,
-            recent_calls,
-            discord_client,
-            sms_runtime,
-            store_tx.clone(),
-            &reporter,
-            line_msisdn,
-        ) {
-            tracing::warn!(card_id = %card_id, error = %e, "error handling Agent A control connection");
         }
-    }
+    });
 }
 
 /// Builds the Discord client used to forward relayed VoWiFi `MESSAGE`s,
@@ -1981,6 +2155,7 @@ fn handle_connection(
             // can change it. Refresh on every poll and keep the last value read
             // once media stops, since the call's final tick can come after it.
             let mut phone_codec = endpoint.negotiated_codec(pbx_call.call_id());
+            let mut hold_report = PhoneHoldReport::default();
             let end_reason = loop {
                 if let Some(reason) = ended_while_deciding.take() {
                     tracing::info!(call_id = %call_id, reason = %reason, "call ended while the media path was being decided, tearing down both legs");
@@ -1988,6 +2163,21 @@ fn handle_connection(
                 }
                 if let Some(codec) = endpoint.negotiated_codec(pbx_call.call_id()) {
                     phone_codec = Some(codec);
+                }
+                // The phone holding or resuming the call (specs/166): Agent A
+                // passes it to the carrier; on a forwarded call it is applied
+                // here, to the forwarder's gate toward the carrier.
+                if let Some(direction) = hold_report.poll(&pbx_call, &call_id, &mut writer) {
+                    if let Some(f) = forwarded.as_mut() {
+                        use pjsua_safe::RemoteDirection;
+                        f.set_phone_direction(
+                            matches!(
+                                direction,
+                                RemoteDirection::SendRecv | RemoteDirection::SendOnly
+                            ),
+                            direction == RemoteDirection::SendRecv,
+                        );
+                    }
                 }
                 if let Some(f) = forwarded.as_mut() {
                     f.follow(&legs);
@@ -3160,7 +3350,6 @@ mod tests {
              10.0.1.10 until 2026-10-14T17:47:40Z"
         );
     }
-    use std::io::Write;
 
     fn ended(status: Option<u16>, q850: Option<u16>) -> Disconnect {
         Disconnect {
@@ -3426,6 +3615,164 @@ mod tests {
         assert_eq!(lines[0].status_port, AGENT_A_STATUS_PORT);
     }
 
+    fn runtime_line(index: u32, call_waiting: bool) -> RuntimeLine {
+        RuntimeLine {
+            index,
+            card_id: format!("card{index}"),
+            veth_local_addr: "10.99.0.1".to_string(),
+            veth_peer_addr: "10.99.0.2".to_string(),
+            control_port: 7050,
+            sip_leg_port: VETH_SIP_PORT,
+            status_port: AGENT_A_STATUS_PORT,
+            msisdn: None,
+            call_waiting,
+        }
+    }
+
+    /// specs/166 D8: only a change of the phone leg's direction is reported,
+    /// never the initial `sendrecv`, and a leg with no audio changes nothing.
+    #[test]
+    fn phone_hold_report_sends_only_changes() {
+        use pjsua_safe::RemoteDirection::{Inactive, SendOnly, SendRecv};
+        let mut r = PhoneHoldReport::default();
+        assert_eq!(r.on_reading(None), None);
+        assert_eq!(r.on_reading(Some(SendRecv)), None, "the initial sendrecv");
+        assert_eq!(r.on_reading(Some(SendRecv)), None);
+        assert_eq!(r.on_reading(Some(SendOnly)), Some(SendOnly));
+        assert_eq!(r.on_reading(None), None, "media briefly gone");
+        assert_eq!(r.on_reading(Some(SendOnly)), None);
+        assert_eq!(r.on_reading(Some(Inactive)), Some(Inactive));
+        assert_eq!(r.on_reading(Some(SendRecv)), Some(SendRecv));
+        // A call whose first reading is already held reports it.
+        assert_eq!(
+            PhoneHoldReport::default().on_reading(Some(Inactive)),
+            Some(Inactive)
+        );
+    }
+
+    /// specs/166 T041: the phone holds and resumes, and Agent A hears each,
+    /// on the call's own control connection.
+    #[cfg(not(feature = "pjsip-linked"))]
+    #[test]
+    fn agent_b_sends_phone_hold_when_the_phone_holds_and_resumes() {
+        use pjsua_safe::RemoteDirection;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut agent_b_side = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (agent_a_side, _) = listener.accept().unwrap();
+        agent_a_side
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut agent_a = std::io::BufReader::new(agent_a_side);
+        let mut phone = Call::from_id(0, CallState::Confirmed);
+        let mut report = PhoneHoldReport::default();
+        let mut step = |phone: &Call| report.poll(phone, "c1", &mut agent_b_side);
+
+        phone.set_remote_direction(Some(RemoteDirection::SendRecv));
+        assert_eq!(step(&phone), None);
+        phone.set_remote_direction(Some(RemoteDirection::SendOnly));
+        assert_eq!(step(&phone), Some(RemoteDirection::SendOnly));
+        assert_eq!(step(&phone), None, "reported once");
+        phone.set_remote_direction(Some(RemoteDirection::SendRecv));
+        assert_eq!(step(&phone), Some(RemoteDirection::SendRecv));
+
+        for expected in ["sendonly", "sendrecv"] {
+            assert_eq!(
+                read_msg(&mut agent_a).unwrap(),
+                ControlMessage::PhoneHold {
+                    call_id: "c1".to_string(),
+                    direction: expected.to_string(),
+                }
+            );
+        }
+        assert!(read_msg(&mut agent_a).is_err(), "nothing more was sent");
+    }
+
+    /// specs/166 FR-013: an idle line is preferred; a line's second slot is
+    /// asked for only once every line refused `busy`.
+    #[test]
+    fn line_choice_prefers_an_idle_line_then_a_waiting_slot() {
+        // Two lines; line 1 is idle.
+        let mut tried = Vec::new();
+        let choice = choose_and_place(2, |i, allow| {
+            tried.push((i, allow));
+            if i == 1 {
+                LineAttempt::Done(i)
+            } else {
+                LineAttempt::Unavailable("busy".into())
+            }
+        });
+        assert_eq!(choice, LineChoice::Done(1));
+        assert_eq!(tried, [(0, false), (1, false)], "no waiting slot needed");
+
+        // Both busy; line 0 has call waiting and takes a second call.
+        let mut tried = Vec::new();
+        let choice = choose_and_place(2, |i, allow| {
+            tried.push((i, allow));
+            if allow && i == 0 {
+                LineAttempt::Done(i)
+            } else {
+                LineAttempt::Unavailable("busy".into())
+            }
+        });
+        assert_eq!(choice, LineChoice::Done(0));
+        assert_eq!(tried, [(0, false), (1, false), (0, true)]);
+    }
+
+    /// specs/166 FR-014: every line busy is `486`; anything else that leaves
+    /// no line is `503`, as before.
+    #[test]
+    fn every_line_busy_answers_486_otherwise_503() {
+        let busy = |_: usize, _: bool| LineAttempt::<()>::Unavailable("busy".into());
+        assert_eq!(choose_and_place(1, busy), LineChoice::AllBusy);
+        assert_eq!(choose_and_place(3, busy), LineChoice::AllBusy);
+        // One line unreachable: not "all busy", and no waiting slot is tried.
+        let mut tried = Vec::new();
+        let mixed = choose_and_place(2, |i, allow| {
+            tried.push((i, allow));
+            LineAttempt::<()>::Unavailable(if i == 0 {
+                "busy".into()
+            } else {
+                "connect failed: refused".into()
+            })
+        });
+        assert_eq!(mixed, LineChoice::NoIdleLine);
+        assert_eq!(tried, [(0, false), (1, false)]);
+        // A reason that merely contains "busy" is not a busy line.
+        let lookalike = choose_and_place(1, |_, _| {
+            LineAttempt::<()>::Unavailable("not busy at all".into())
+        });
+        assert_eq!(lookalike, LineChoice::NoIdleLine);
+        assert_eq!(
+            choose_and_place(0, busy),
+            LineChoice::NoIdleLine,
+            "no line at all"
+        );
+        // The registration-rejected refusal is not busy either.
+        let rejected = choose_and_place(1, |_, _| {
+            LineAttempt::<()>::Unavailable(control::reason::REGISTRATION_REJECTED.into())
+        });
+        assert_eq!(rejected, LineChoice::NoIdleLine);
+    }
+
+    /// specs/166 D7: two legs per call a line can carry. Without call waiting
+    /// the count is what lines used before, so two lines still fit a stock
+    /// PJSIP's four calls; with it a line needs four on its own.
+    #[test]
+    fn pjsua_calls_needed_counts_two_legs_per_call_a_line_can_carry() {
+        assert_eq!(pjsua_calls_needed(&[runtime_line(0, false)]), 2);
+        assert_eq!(
+            pjsua_calls_needed(&[runtime_line(0, false), runtime_line(1, false)]),
+            4
+        );
+        assert_eq!(pjsua_calls_needed(&[runtime_line(0, true)]), 4 + 2);
+        assert_eq!(
+            pjsua_calls_needed(&[runtime_line(0, true), runtime_line(1, false)]),
+            4 + 2 + 2
+        );
+        let eight: Vec<_> = (0..8).map(|i| runtime_line(i, true)).collect();
+        assert_eq!(pjsua_calls_needed(&eight), 8 * 4 + 2);
+    }
+
     #[test]
     fn expires_in_reports_remaining_time_while_the_registration_is_live() {
         assert_eq!(format_expires_in(Some(1_000_600), 1_000_000), "600s");
@@ -3642,8 +3989,15 @@ mod tests {
     /// (specs/025-outbound-calling review). `pending_line` fixes this by
     /// persisting across calls; this proves the fix by forcing exactly
     /// that split.
+    ///
+    /// Stub builds only: its `Call`s are made-up ids with no PJSUA endpoint
+    /// behind them, and under `pjsip-linked` reading one (`poll_state`,
+    /// `remote_direction`) fails PJSIP's own `call_id < max_calls` assertion
+    /// and aborts the whole test binary (found in specs/166's baseline).
+    #[cfg(not(feature = "pjsip-linked"))]
     #[test]
     fn a_message_split_across_a_read_timeout_is_not_lost() {
+        use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("local_addr");
         let mut sender = TcpStream::connect(addr).expect("connect");
@@ -3658,6 +4012,7 @@ mod tests {
             call_id: "out-test".to_string(),
             control: std::io::BufReader::new(receiver),
             pending_line: String::new(),
+            hold_report: PhoneHoldReport::default(),
         };
 
         let full = serde_json::to_string(&ControlMessage::CallEnded {
@@ -3820,6 +4175,7 @@ mod tests {
             (OutboundAttemptOutcome::CallerAbandoned, "missed"),
             (OutboundAttemptOutcome::RefusedNetworkFailure, "failed"),
             (OutboundAttemptOutcome::RefusedNoIdleLine, "failed"),
+            (OutboundAttemptOutcome::RefusedAllLinesBusy, "failed"),
             (OutboundAttemptOutcome::RefusedInvalidDestination, "failed"),
         ] {
             let r = written(outcome).expect("a row");

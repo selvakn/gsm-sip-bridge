@@ -264,6 +264,7 @@ async fn a_call_in_progress_appears_on_its_overview_line() {
                 loss_percent: Some(0.4),
                 jitter_ms: Some(11.0),
                 rtt_ms: None,
+                held: false,
             }]),
         ),
     });

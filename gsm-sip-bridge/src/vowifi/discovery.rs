@@ -429,6 +429,12 @@ fn resolve_one_line(index: u32, modem: &ProbedModem, base: &VowifiConfig) -> Res
     if let Some(cooldown) = over.and_then(|o| o.reg_rejected_cooldown_sec) {
         config.reg_rejected_cooldown_sec = cooldown;
     }
+    if let Some(on) = over.and_then(|o| o.call_waiting) {
+        config.call_waiting = on;
+    }
+    if let Some(on) = over.and_then(|o| o.propagate_hold) {
+        config.propagate_hold = on;
+    }
     if let Some(family) = over.and_then(|o| o.tunnel_address_family) {
         config.tunnel_address_family = family;
     }
@@ -570,6 +576,12 @@ fn resolve_one_pcsc_line(
     config.pcsc_reader = true;
     if let Some(cooldown) = over.reg_rejected_cooldown_sec {
         config.reg_rejected_cooldown_sec = cooldown;
+    }
+    if let Some(on) = over.call_waiting {
+        config.call_waiting = on;
+    }
+    if let Some(on) = over.propagate_hold {
+        config.propagate_hold = on;
     }
     if let Some(family) = over.tunnel_address_family {
         config.tunnel_address_family = family;
@@ -1314,6 +1326,39 @@ mod tests {
         };
         assert_eq!(cooldown_for("/dev/ttyUSB3"), Some(120));
         assert_eq!(cooldown_for("/dev/ttyUSB7"), Some(600));
+    }
+
+    /// specs/166 FR-021: a `[[vowifi.line]]` call-waiting or hold override
+    /// reaches the per-line config the agent reads; a line without one keeps
+    /// `[vowifi]`'s.
+    #[test]
+    fn a_lines_call_waiting_override_reaches_its_config() {
+        let base = VowifiConfig {
+            call_waiting: false,
+            propagate_hold: true,
+            line_overrides: vec![VowifiLineOverride {
+                modem_port: Some("/dev/ttyUSB3".to_string()),
+                call_waiting: Some(true),
+                propagate_hold: Some(false),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let modems = vec![
+            ready_modem("ec20-ABCDEF", "/dev/ttyUSB3", false, "001010000000001"),
+            ready_modem("ec20-FEDCBA", "/dev/ttyUSB7", false, "001010000000002"),
+        ];
+        let assignment = RoleAssignment::from_probed(&modems, &base.line_overrides, false);
+        let result = resolve_lines(&assignment, &base);
+        let settings_for = |port: &str| {
+            result
+                .lines
+                .iter()
+                .find(|l| l.modem_port == std::path::Path::new(port))
+                .map(|l| (l.config.call_waiting, l.config.propagate_hold))
+        };
+        assert_eq!(settings_for("/dev/ttyUSB3"), Some((true, false)));
+        assert_eq!(settings_for("/dev/ttyUSB7"), Some((false, true)));
     }
 
     /// specs/092: a line's `tunnel_address_family` override reaches its

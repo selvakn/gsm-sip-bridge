@@ -749,6 +749,7 @@ fn amr_wb_follows_a_relabel_to_bandwidth_efficient_framing_both_ways() {
         },
         sending: true,
         previous_audio: Some((96, true)),
+        phone_direction: crate::ims::sdp::MediaDirection::SendRecv,
     }));
 
     let tone: Vec<u8> = (0..amr_safe::FRAME_SAMPLES)
@@ -799,6 +800,7 @@ fn a_retired_payload_type_is_no_longer_read_as_audio() {
         },
         sending: true,
         previous_audio: None,
+        phone_direction: crate::ims::sdp::MediaDirection::SendRecv,
     }));
 
     let octet_aligned = speech_payloads(AmrKind::Wb, true, 1);

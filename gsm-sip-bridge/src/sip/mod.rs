@@ -299,6 +299,9 @@ impl SipBridge {
             snd_rec_latency_ms: self.config.snd_rec_latency_ms,
             snd_play_latency_ms: self.config.snd_play_latency_ms,
             public_addr: self.config.public_addr,
+            // The circuit-switched bridge keeps its own limits (specs/166
+            // FR-019): no check here.
+            required_calls: 0,
         }
     }
 

@@ -504,6 +504,12 @@ section! {
         /// How long a sent SMS part waits for its RP-ACK. See
         /// `VowifiConfig::sms_rp_ack_timeout_sec`.
         pub sms_rp_ack_timeout_sec: u64,
+        /// Whether a line may carry a second, waiting call. See
+        /// `VowifiConfig::call_waiting`.
+        pub call_waiting: bool,
+        /// Whether a hold from the phone/PBX is passed on to the carrier.
+        /// See `VowifiConfig::propagate_hold`.
+        pub propagate_hold: bool,
         pub tunnel_engine: String,
         /// `"dual"` (default), `"ipv4"` or `"ipv6"`. See
         /// `VowifiConfig::tunnel_address_family`.
@@ -555,6 +561,8 @@ impl Default for RawVowifi {
             underlay_guard: true,
             reg_rejected_cooldown_sec: crate::config::DEFAULT_REG_REJECTED_COOLDOWN_SEC,
             sms_rp_ack_timeout_sec: crate::config::DEFAULT_SMS_RP_ACK_TIMEOUT_SEC,
+            call_waiting: false,
+            propagate_hold: true,
             tunnel_engine: "strongswan".to_string(),
             tunnel_address_family: "dual".to_string(),
             vpcd_host: "127.0.0.1".to_string(),
@@ -580,6 +588,10 @@ section! {
         pub msisdn: Option<String>,
         /// Overrides `[vowifi].reg_rejected_cooldown_sec` for this line.
         pub reg_rejected_cooldown_sec: Option<u64>,
+        /// Overrides `[vowifi].call_waiting` for this line.
+        pub call_waiting: Option<bool>,
+        /// Overrides `[vowifi].propagate_hold` for this line.
+        pub propagate_hold: Option<bool>,
         /// Overrides `[vowifi].tunnel_address_family` for this line.
         pub tunnel_address_family: Option<String>,
     }
@@ -621,6 +633,12 @@ section! {
         /// Same meaning as `RawVowifi::sms_rp_ack_timeout_sec`. `None`
         /// inherits `[vowifi]`'s value, like `sms_delivery_report` above.
         pub sms_rp_ack_timeout_sec: Option<u64>,
+        /// Same meaning as `RawVowifi::call_waiting`. `None` inherits
+        /// `[vowifi]`'s value, like `sms_delivery_report` above.
+        pub call_waiting: Option<bool>,
+        /// Same meaning as `RawVowifi::propagate_hold`. `None` inherits
+        /// `[vowifi]`'s value.
+        pub propagate_hold: Option<bool>,
         /// `[[volte.line]]` — see [`RawVowifi::line`] on the naming.
         pub line: Vec<RawVolteLine>,
     }
@@ -645,6 +663,8 @@ impl Default for RawVolte {
             respect_caller_privacy: None,
             reg_rejected_cooldown_sec: None,
             sms_rp_ack_timeout_sec: None,
+            call_waiting: None,
+            propagate_hold: None,
             line: Vec::new(),
         }
     }
@@ -662,6 +682,10 @@ section! {
         pub msisdn: Option<String>,
         /// Overrides `[volte].reg_rejected_cooldown_sec` for this line.
         pub reg_rejected_cooldown_sec: Option<u64>,
+        /// Overrides `[volte].call_waiting` for this line.
+        pub call_waiting: Option<bool>,
+        /// Overrides `[volte].propagate_hold` for this line.
+        pub propagate_hold: Option<bool>,
     }
 }
 

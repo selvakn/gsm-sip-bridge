@@ -10,12 +10,12 @@
 use super::observability;
 use super::reinvite::EstablishedMedia;
 use super::session_refresh::SessionRefreshState;
-use crate::ims::lifecycle::BridgedCall;
+use crate::ims::lifecycle::{BridgedCall, MAX_CALLS_PER_LINE};
 use crate::ims::session::respond;
 use crate::ims::session::Inbound;
 use crate::ims::sip_client::{
-    build_200_ok_bye, build_bye, build_update, random_hex, ByeRequest, SipRequest, SipSink,
-    UpdateRequest,
+    build_200_ok_bye, build_bye, build_in_dialog_ack, build_reinvite, build_update, random_hex,
+    ByeRequest, InDialogRequest, SipRequest, SipSink, UpdateRequest,
 };
 use crate::vowifi::control::{read_msg, reason, write_msg, ControlMessage};
 use jiff::Timestamp;
@@ -114,6 +114,77 @@ pub(super) struct ActiveCall {
     /// when the carrier's SDP had no `o=` line to compare with; every
     /// re-INVITE on that call is declined, as before.
     pub(super) established_media: Option<EstablishedMedia>,
+    /// The phone/PBX's hold and this side's re-INVITE passing it on to the
+    /// carrier (specs/166 US2, `agent::hold`).
+    pub(super) phone_hold: super::hold::PhoneHoldState,
+    /// FR-011 mid-call attachment watch: this call's own media baseline, so
+    /// one call's silence is never judged against another's counts (it was
+    /// `LoopState::watch`, reset per call, before a line could hold two).
+    pub(super) watch: AttachmentWatch,
+}
+
+/// The calls a line has connected: one, or two with call waiting on
+/// (specs/166 FR-002). Every handler addresses its call by the Call-ID the
+/// request or control message names, so "which call" is a lookup, never an
+/// order; nothing may rely on the order calls are held in.
+///
+/// Admission (`ims::lifecycle::Admission::for_line`) is what keeps this at
+/// most [`MAX_CALLS_PER_LINE`]; `push` only checks it in debug builds.
+#[derive(Default)]
+pub(super) struct LineCalls {
+    calls: Vec<ActiveCall>,
+}
+
+impl LineCalls {
+    pub(super) fn get(&self, call_id: &str) -> Option<&ActiveCall> {
+        self.calls.iter().find(|c| c.call_id == call_id)
+    }
+
+    pub(super) fn get_mut(&mut self, call_id: &str) -> Option<&mut ActiveCall> {
+        self.calls.iter_mut().find(|c| c.call_id == call_id)
+    }
+
+    /// Removes and returns the call with `call_id`, leaving any other.
+    pub(super) fn take(&mut self, call_id: &str) -> Option<ActiveCall> {
+        let i = self.calls.iter().position(|c| c.call_id == call_id)?;
+        Some(self.calls.remove(i))
+    }
+
+    /// Removes every call, for the teardowns that end them all (FR-017: a
+    /// lost registration, tunnel or attachment).
+    pub(super) fn take_all(&mut self) -> Vec<ActiveCall> {
+        std::mem::take(&mut self.calls)
+    }
+
+    pub(super) fn push(&mut self, call: ActiveCall) {
+        debug_assert!(
+            self.calls.len() < MAX_CALLS_PER_LINE,
+            "admission lets at most {MAX_CALLS_PER_LINE} calls onto a line"
+        );
+        self.calls.push(call);
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = &ActiveCall> {
+        self.calls.iter()
+    }
+
+    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = &mut ActiveCall> {
+        self.calls.iter_mut()
+    }
+
+    /// The Call-IDs of the calls up, for the checks that only ask whether a
+    /// request names one of them.
+    pub(super) fn call_ids(&self) -> impl Iterator<Item = &str> {
+        self.calls.iter().map(|c| c.call_id.as_str())
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.calls.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.calls.is_empty()
+    }
 }
 
 impl ActiveCall {
@@ -122,6 +193,7 @@ impl ActiveCall {
     /// placed did not.
     pub(super) fn live_call(&self) -> observability::LiveCall {
         observability::LiveCall {
+            call_id: self.call_id.clone(),
             remote: self.caller.clone(),
             direction: if self.answered_invite.is_some() {
                 crate::control::protocol::CallDirectionWire::Inbound
@@ -135,6 +207,7 @@ impl ActiveCall {
                 .as_ref()
                 .map(|r| (Arc::clone(&r.receive), r.clock_rate)),
             far_end: self.rtcp.as_ref().map(|r| Arc::clone(&r.far_end)),
+            held: self.phone_hold.held(),
         }
     }
 }
@@ -201,8 +274,14 @@ pub(super) struct DialogInfo {
     pub(super) to: String,
     pub(super) local_addr: SocketAddr,
     pub(super) use_tcp: bool,
-    /// Our own CSeq counter for this dialog. We answered the INVITE, so the
-    /// caller's CSeq space is theirs; ours starts fresh.
+    /// Our own CSeq counter for this dialog: the number the **next** request
+    /// this side sends on it takes. On a call we answered, the caller's CSeq
+    /// space is theirs and ours starts fresh; on one we placed, it follows
+    /// the INVITE's. Every builder that sends a new request uses it and then
+    /// moves it on, so this side's UPDATE, re-INVITE and BYE are strictly
+    /// increasing and contiguous (RFC 3261 §12.2.1.1). It used to be moved on
+    /// *before* use by the `UPDATE` builder only, which left a later `BYE`
+    /// reusing the `UPDATE`'s number (found in specs/166).
     pub(super) cseq: u32,
     /// `Security-Verify` echo of the association this call's requests go out
     /// under (`None` when it negotiated no Gm SA). Captured here, like
@@ -313,12 +392,12 @@ impl DialogInfo {
     }
 
     /// This bridge's own RFC 4028 session-timer refresh `UPDATE`
-    /// (specs/049). Increments `self.cseq` — so a later `build_bye_for`
-    /// always picks a strictly higher `CSeq` than any refresh already sent
-    /// (RFC 3261 §12.2.1.1) — and returns the request built with the new
-    /// value.
+    /// (specs/049), on the dialog's next `CSeq`, which it then moves on — so
+    /// a later `build_bye_for` always picks a strictly higher `CSeq` than any
+    /// refresh already sent (RFC 3261 §12.2.1.1). Read `self.cseq` before
+    /// calling for the number it carries.
     pub(super) fn build_update_for(&mut self, call_id: &str, session_expires: &str) -> String {
-        self.cseq += 1;
+        let cseq = self.next_cseq();
         build_update(&UpdateRequest {
             request_uri: &self.remote_target,
             route_headers: &self.route_headers,
@@ -327,11 +406,86 @@ impl DialogInfo {
             from: &self.from,
             to: &self.to,
             call_id,
-            cseq: self.cseq,
+            cseq,
             branch: &format!("z9hG4bK{}", random_hex(6)),
             session_expires,
             security_verify: self.security_verify.as_deref(),
         })
+    }
+
+    /// Takes the dialog's next `CSeq` for a new request, moving it on.
+    fn next_cseq(&mut self) -> u32 {
+        let cseq = self.cseq;
+        self.cseq += 1;
+        cseq
+    }
+
+    fn in_dialog<'a>(&'a self, call_id: &'a str, branch: &'a str) -> InDialogRequest<'a> {
+        InDialogRequest {
+            request_uri: &self.remote_target,
+            route_headers: &self.route_headers,
+            via_transport: if self.use_tcp { "TCP" } else { "UDP" },
+            local_addr: self.local_addr,
+            from: &self.from,
+            to: &self.to,
+            call_id,
+            cseq: self.cseq,
+            branch,
+            security_verify: self.security_verify.as_deref(),
+        }
+    }
+
+    /// This side's hold or resume re-INVITE offering `sdp` (specs/166), on
+    /// the dialog's next `CSeq`, which it then moves on, as
+    /// [`Self::build_update_for`] does: a later `build_bye_for` always picks a
+    /// strictly higher `CSeq`. Returns the request, the `CSeq` it carries and
+    /// its Via branch, which the `ACK` of a non-2xx answer reuses.
+    pub(super) fn build_reinvite_for(
+        &mut self,
+        call_id: &str,
+        contact: &str,
+        sdp: &str,
+        session_expires: Option<&str>,
+    ) -> (String, u32, String) {
+        let branch = format!("z9hG4bK{}", random_hex(6));
+        let req = self.in_dialog(call_id, &branch);
+        let cseq = req.cseq;
+        let request = build_reinvite(&req, contact, sdp, session_expires);
+        self.cseq += 1;
+        (request, cseq, branch)
+    }
+
+    /// The `ACK` of a `2xx` to this side's re-INVITE with `CSeq` number
+    /// `cseq` that is not taken as the dialog's state (a late answer to a
+    /// re-INVITE something newer has overtaken): sent to `target`, the
+    /// `Contact` that `2xx` names (RFC 3261 §13.2.2.4), without making it
+    /// the dialog's remote target.
+    pub(super) fn build_ack_to(&self, call_id: &str, cseq: u32, target: &str) -> String {
+        let branch = format!("z9hG4bK{}", random_hex(6));
+        let mut req = self.in_dialog(call_id, &branch);
+        req.cseq = cseq;
+        req.request_uri = target;
+        build_in_dialog_ack(&req)
+    }
+
+    /// The `ACK` of a non-2xx final answer to this side's re-INVITE with
+    /// `CSeq` number `cseq`: part of the INVITE's own client transaction, so
+    /// on its `branch` (RFC 3261 §17.1.1.3). Without it the carrier keeps
+    /// resending the answer until its Timer H.
+    pub(super) fn build_non2xx_ack_for(&self, call_id: &str, cseq: u32, branch: &str) -> String {
+        let mut req = self.in_dialog(call_id, branch);
+        req.cseq = cseq;
+        build_in_dialog_ack(&req)
+    }
+
+    /// The `ACK` of the `2xx` to this side's re-INVITE with `CSeq` number
+    /// `cseq`, on a fresh branch (RFC 3261 §13.2.2.4). Built from the dialog
+    /// as it stands now, so after a Gm switch it names the new association.
+    pub(super) fn build_ack_for(&self, call_id: &str, cseq: u32) -> String {
+        let branch = format!("z9hG4bK{}", random_hex(6));
+        let mut req = self.in_dialog(call_id, &branch);
+        req.cseq = cseq;
+        build_in_dialog_ack(&req)
     }
 }
 
@@ -361,9 +515,11 @@ pub(super) fn spawn_control_reader(stream: TcpStream) -> mpsc::Receiver<ControlM
 }
 
 /// Reports an answered call ending — `CallCompleted{Answered}`, the history
-/// row, and `active_calls` back to 0 — shared by every path that can end an
-/// `ActiveCall` (carrier `BYE`, PBX-originated `CallEnded`, Agent B's
-/// control connection dropping mid-call).
+/// row, and the call off the in-progress list — shared by every path that can
+/// end an `ActiveCall` (carrier `BYE`, PBX-originated `CallEnded`, Agent B's
+/// control connection dropping mid-call). The `active_calls` count is the
+/// caller's to publish (`LoopState::publish_calls`): only it knows whether
+/// another call is still up on the line (specs/166).
 ///
 /// **Known, accepted staleness** (specs/046-rtcp-reporting, PR #66 review):
 /// every caller sets `call.stop` immediately before calling this, but the
@@ -482,7 +638,7 @@ pub(super) fn report_answered_call_ended(
             crate::store::calls::CallDirection::Outbound
         },
     );
-    obs.set_active_calls(0);
+    obs.end_live_call(&call.call_id);
 }
 
 /// Watches a call's carrier leg for a genuinely lost attachment (FR-011).
@@ -503,6 +659,19 @@ pub(super) struct AttachmentWatch {
 }
 
 impl AttachmentWatch {
+    /// A watch whose next silent tick with a failing probe confirms the
+    /// loss: stalled long enough, one probe already failed.
+    #[cfg(test)]
+    pub(super) fn one_probe_from_loss() -> Self {
+        Self {
+            carrier_rx_mark: u64::MAX,
+            media_stalled_since: Instant::now()
+                .checked_sub(MEDIA_STALL_BEFORE_ATTACHMENT_CHECK * 2),
+            last_probe: None,
+            down_count: ATTACHMENT_LOSS_CONFIRMATIONS - 1,
+        }
+    }
+
     /// Feeds the current downlink packet count and, once the carrier leg has
     /// been silent long enough, probes `check`. Returns `true` only when the
     /// attachment is confirmed lost.
@@ -656,10 +825,21 @@ pub(super) fn test_active_call(call_id: &str, to_tag: &str, caller_from: &str) -
         rtcp: None,
         session_refresh: None,
         established_media: None,
+        phone_hold: Default::default(),
+        watch: AttachmentWatch::default(),
     }
 }
 
-pub(super) fn handle_bye(sink: &SipSink, req: &SipRequest, mut call: ActiveCall) {
+pub(super) fn handle_bye(sink: &SipSink, req: &SipRequest, call: ActiveCall) {
+    respond(sink, "200 OK (BYE)", &build_200_ok_bye(req, &call.to_tag));
+    end_call_carrier_gone(call);
+}
+
+/// Ends a call whose carrier dialog is already over — a carrier `BYE`, or a
+/// `481` to this side's own in-dialog request (specs/166): the relay stops
+/// and Agent B is told, as on a carrier hangup. Nothing is sent toward the
+/// carrier.
+pub(super) fn end_call_carrier_gone(mut call: ActiveCall) {
     call.stop.store(true, Ordering::Relaxed);
     if let Err(e) = write_msg(
         &mut call.control,
@@ -670,7 +850,6 @@ pub(super) fn handle_bye(sink: &SipSink, req: &SipRequest, mut call: ActiveCall)
     ) {
         tracing::warn!(call_id = %call.call_id, error = %e, "failed to notify Agent B of hangup");
     }
-    respond(sink, "200 OK (BYE)", &build_200_ok_bye(req, &call.to_tag));
     tracing::info!(call_id = %call.call_id, "call ended");
 }
 
@@ -737,6 +916,36 @@ pub(super) fn uac_route_set(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RFC 3261 §12.2.1.1: this side's requests on a dialog carry strictly
+    /// increasing, contiguous CSeq numbers, whatever came before — a BYE after
+    /// a session-timer UPDATE or a hold re-INVITE never reuses its number.
+    #[test]
+    fn the_next_bye_after_a_refresh_or_hold_has_a_higher_cseq() {
+        fn cseq_of(msg: &str) -> u32 {
+            msg.lines()
+                .find_map(|l| l.strip_prefix("CSeq: "))
+                .and_then(|v| v.split_whitespace().next())
+                .and_then(|n| n.parse().ok())
+                .expect("a CSeq header")
+        }
+        let mut call = test_active_call("c1", "our-to-tag", "<sip:a@b>;tag=x");
+        let d = &mut call.dialog;
+        let first_bye = cseq_of(&d.build_bye_for("c1"));
+        let update = cseq_of(&d.build_update_for("c1", "300;refresher=uac"));
+        assert_eq!(update, first_bye, "nothing was sent before the UPDATE");
+        let after_update = cseq_of(&d.build_bye_for("c1"));
+        assert_eq!(after_update, update + 1);
+        let (reinvite, cseq, _branch) = d.build_reinvite_for("c1", "<sip:me@x>", "v=0\r\n", None);
+        assert_eq!(cseq_of(&reinvite), cseq);
+        assert_eq!(cseq, after_update);
+        let after_hold = cseq_of(&d.build_bye_for("c1"));
+        assert_eq!(after_hold, cseq + 1);
+        // The ACK of the re-INVITE's 2xx repeats its number, and moves
+        // nothing on.
+        assert_eq!(cseq_of(&d.build_ack_for("c1", cseq)), cseq);
+        assert_eq!(cseq_of(&d.build_bye_for("c1")), after_hold);
+    }
 
     fn resp_with(headers: &[(&str, &str)]) -> crate::ims::sip_client::SipResponse {
         crate::ims::sip_client::SipResponse {

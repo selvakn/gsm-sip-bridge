@@ -202,6 +202,23 @@ Off by default (`[vowifi].amr_passthrough`, inbound calls only). Normally Agent 
 
 **Reading the path.** Agent B logs `media path decided call_id=… path=forwarded flavour=amr-wb carrier_packing=… client_packing=…` or `path=transcoded reason=…`, Agent A's `call answered and bridged` line has `forwarding=true|false`, and `vowifi-status` recent calls show `media_path=forwarded:amr-wb:oa/be` or `transcoded:<reason>`. Reasons: `disabled`, `outbound`, `carrier_not_amr`, `client_not_amr`, `flavour_differs`, `mode_set`, `feature`, `ptime`, `dtmf`, `ack_timeout`, `reinvite_failed`.
 
+## Call waiting and hold — `ims/agent/hold.rs`, `ims/lifecycle.rs` (specs/166)
+
+Two settings, each global under `[vowifi]`, inherited by `[volte]` when absent, and overridable per `[[vowifi.line]]` / `[[volte.line]]`:
+
+- `call_waiting` (default `false`): a line may carry **two calls**. A carrier call to a line with one answered call rings the phone/PBX as a new, independent call, and the carrier's `180 Ringing` carries `Alert-Info: <urn:alert:service:call-waiting>` (TS 24.615 §4.5.2), so the caller can be told the person is on another call. A dial-out while every line is busy may use a busy line's second slot, but only after every line has refused it as busy, so idle lines are always used first. A third call, or a call offered while the line's only call is still ringing or being placed, is refused `486 Busy Here`. With it off, a line keeps one call, as before.
+- `propagate_hold` (default `true`): a hold from the phone/PBX on any IMS call is passed on to the carrier as a re-INVITE in the same direction. `sendonly` keeps passing on what the phone/PBX sends (its hold music) and stops the far party's audio; `inactive` stops both. DTMF never goes to a held carrier leg. The hold applies to the media at once, whatever the carrier answers: a refusal, or no answer within Timer B, leaves the carrier leg as it was and is logged. A `491` collision is retried after the RFC 3261 delay; a `481` ends the call. A hold the carrier itself sends (#222) is tracked separately: audio flows only while neither side holds it. With it off, a phone hold stays on the phone's leg, as before.
+
+The phone or PBX does the holding, swapping and any three-way mix itself; the bridge only keeps both calls up and mirrors each call's hold. Answer a waiting call with the phone's **Hold & Answer** (or hold the first call first). Many softphones' plain Answer ends the first call: the phone sends its own `BYE`, and the bridge passes it on. The carrier must also have call waiting on for the SIM; without it, the network gives the second caller busy and never sends the bridge their INVITE. A forwarded AMR call (`amr_passthrough`) is held by Agent B's forwarder, digits included, and no re-INVITE is sent to the carrier; status still marks it held. A registration rejection or a lost attachment while a waiting call rings ends the connected call and declines the ringing one `480`.
+
+What makes two calls possible:
+
+- **Agent A** keeps its calls by Call-ID (`LineCalls`) under one admission rule (`Admission::for_line`). While a waiting call rings, the parked ring wait hands the first call's requests and per-pass work to the loop's own functions (`dispatch_request`, `service_calls`), so the first call stays fully served.
+- **Agent B** serves each control connection and each dial-out on its own thread.
+- **PJSIP** needs room: each bridged call holds two PJSUA calls, so a line with call waiting needs four. The image builds PJSIP with `PJSUA_MAX_CALLS 64` (`docker/pjsip-config-site.h`); Agent B checks at start that its lines fit and refuses to start, naming both numbers, if they do not.
+
+Logs to look for: `offering a waiting call`, `declining inbound call: the line already has two calls`, `phone hold`, `sending hold re-INVITE`, `carrier accepted hold`, `carrier refused hold`, `hold re-INVITE glare; retrying`. Status and the web UI list each call on a line, and mark a held one. A dial-out refused because every line is busy is answered `486` and counted as `refused_all_lines_busy`, with call waiting on or off.
+
 ## What's verified vs. what needs real hardware
 
 Everything above is unit- and integration-tested without live hardware (175 `gsm-sip-bridge` lib

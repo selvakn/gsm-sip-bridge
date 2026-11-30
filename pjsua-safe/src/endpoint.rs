@@ -273,6 +273,40 @@ pub struct EndpointConfig {
     /// host networking. `None` preserves that default discovery unchanged.
     /// Already resolved (never a hostname) — see `specs/050-sip-public-addr/`.
     pub public_addr: Option<std::net::IpAddr>,
+    /// How many PJSUA calls this process may need at once — every leg is one
+    /// (the VoWiFi/VoLTE bridge places two per bridged call). `0` asks for no
+    /// check. `Endpoint::create` refuses to start when the linked
+    /// libpjproject was built with a smaller `PJSUA_MAX_CALLS`, rather than
+    /// letting a call fail inside PJSIP later (specs/166 D7).
+    pub required_calls: u32,
+}
+
+/// The `PJSUA_MAX_CALLS` the linked libpjproject was compiled with: the most
+/// calls one process can hold, whatever it asks for at run time. `None` in a
+/// stub build, which links no PJSIP and has no such limit.
+pub fn compiled_max_calls() -> Option<u32> {
+    #[cfg(feature = "pjsip-linked")]
+    {
+        Some(pjsua_sys::PJSUA_MAX_CALLS)
+    }
+    #[cfg(not(feature = "pjsip-linked"))]
+    {
+        None
+    }
+}
+
+/// Whether a libpjproject built with `PJSUA_MAX_CALLS = available` can hold
+/// the `required` calls this process may need at once. Pure, so it is
+/// testable without PJSIP.
+pub fn check_call_capacity(required: u32, available: u32) -> Result<(), PjsipError> {
+    if required > available {
+        return Err(PjsipError::InitFailed(format!(
+            "this configuration needs up to {required} PJSUA calls at once, but the linked \
+             libpjproject was built with PJSUA_MAX_CALLS = {available}; rebuild PJSIP with \
+             this project's docker/pjsip-config-site.h, or turn call_waiting off on some lines"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -313,6 +347,9 @@ impl Endpoint {
     pub fn create(config: EndpointConfig) -> Result<Self, PjsipError> {
         #[cfg(feature = "pjsip-linked")]
         {
+            // Before `pjsua_create`, so a refusal leaves PJSIP's global state
+            // untouched.
+            check_call_capacity(config.required_calls, pjsua_sys::PJSUA_MAX_CALLS)?;
             unsafe // SAFETY: Single init path; zeroed configs passed to PJSIP default/init/start APIs until success or destroy
             {
                 let status = pjsua_sys::pjsua_create();
@@ -324,6 +361,11 @@ impl Endpoint {
 
                 let mut cfg: pjsua_sys::pjsua_config = std::mem::zeroed();
                 pjsua_sys::pjsua_config_default(&mut cfg);
+                // The compiled ceiling, not PJSUA's run-time default of 4:
+                // two lines each with a bridged call already use four calls,
+                // and a line with call waiting needs four on its own
+                // (specs/166 D7). `required_calls` was checked against it above.
+                cfg.max_calls = pjsua_sys::PJSUA_MAX_CALLS;
                 cfg.cb.on_call_media_state = Some(on_call_media_state_cb);
                 cfg.cb.on_call_state = Some(on_call_state_cb);
                 cfg.cb.on_incoming_call = Some(on_incoming_call_cb);
@@ -1607,5 +1649,53 @@ mod dtmf_relay_tests {
         let mut pairs = BRIDGE_PAIRS.lock().unwrap_or_else(|e| e.into_inner());
         pairs.remove(&a);
         pairs.remove(&b);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn call_capacity_is_checked_against_the_compiled_ceiling() {
+        assert!(check_call_capacity(0, 4).is_ok());
+        assert!(check_call_capacity(4, 4).is_ok());
+        let err = check_call_capacity(10, 4).unwrap_err().to_string();
+        assert!(
+            err.contains("10") && err.contains("PJSUA_MAX_CALLS = 4"),
+            "{err}"
+        );
+    }
+
+    /// specs/166 D7: asking for more calls than the linked libpjproject can
+    /// hold fails at start, naming both numbers, before PJSIP is touched.
+    #[cfg(feature = "pjsip-linked")]
+    #[test]
+    fn endpoint_refuses_more_lines_than_it_has_calls_for() {
+        let available = compiled_max_calls().expect("a linked build has a ceiling");
+        let config = EndpointConfig {
+            transport: TransportType::Udp,
+            local_port: 0,
+            tls_verify: false,
+            clock_rate: 8000,
+            jb_init_ms: 0,
+            jb_min_pre: 0,
+            jb_max_ms: -1,
+            vad_enabled: false,
+            tx_level: 1.0,
+            snd_rec_latency_ms: 150,
+            snd_play_latency_ms: 150,
+            public_addr: None,
+            required_calls: available + 1,
+        };
+        let err = match Endpoint::create(config) {
+            Ok(_) => panic!("an endpoint short of calls must not start"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains(&(available + 1).to_string())
+                && err.contains(&format!("PJSUA_MAX_CALLS = {available}")),
+            "{err}"
+        );
     }
 }

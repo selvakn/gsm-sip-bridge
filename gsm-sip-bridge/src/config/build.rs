@@ -869,6 +869,8 @@ fn build_vowifi(raw: RawVowifi) -> BridgeResult<VowifiConfig> {
                     )
                 })
                 .transpose()?,
+            call_waiting: l.call_waiting,
+            propagate_hold: l.propagate_hold,
             tunnel_address_family: l
                 .tunnel_address_family
                 .map(|v| {
@@ -989,6 +991,8 @@ fn build_vowifi(raw: RawVowifi) -> BridgeResult<VowifiConfig> {
             "vowifi.sms_rp_ack_timeout_sec",
             SMS_RP_ACK_TIMEOUT_RANGE,
         )?,
+        call_waiting: raw.call_waiting,
+        propagate_hold: raw.propagate_hold,
         originating_headers: {
             let mut set = crate::config::OriginatingHeaders::default();
             for token in &raw.originating_headers {
@@ -1084,6 +1088,8 @@ fn build_volte(raw: RawVolte, vowifi: &VowifiConfig) -> BridgeResult<VolteConfig
                     )
                 })
                 .transpose()?,
+            call_waiting: l.call_waiting,
+            propagate_hold: l.propagate_hold,
         });
     }
 
@@ -1133,6 +1139,9 @@ fn build_volte(raw: RawVolte, vowifi: &VowifiConfig) -> BridgeResult<VolteConfig
             .map(|v| in_range(v, "volte.sms_rp_ack_timeout_sec", SMS_RP_ACK_TIMEOUT_RANGE))
             .transpose()?
             .unwrap_or(vowifi.sms_rp_ack_timeout_sec),
+        // Absent inherits [vowifi], as above (specs/166 FR-021).
+        call_waiting: raw.call_waiting.unwrap_or(vowifi.call_waiting),
+        propagate_hold: raw.propagate_hold.unwrap_or(vowifi.propagate_hold),
         ..d
     })
 }

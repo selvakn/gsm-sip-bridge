@@ -41,3 +41,19 @@
  * `pjlib/include/pj/config.h` has no default for it.
  */
 #define PJ_GETHOSTIP_DISABLE_LOCAL_RESOLUTION 1
+
+/*
+ * Room for call waiting (specs/166). PJSUA's compiled default is 4 calls per
+ * process, and VoWiFi/VoLTE Agent B holds two PJSUA calls per bridged call
+ * (the phone/PBX leg and the veth leg): two lines with one call each already
+ * fill it. A line with call waiting carries up to two calls, so four PJSUA
+ * calls, and `[vowifi].max_lines` allows eight lines: 8 × 4 + 2 = 34 at most
+ * (`vowifi::pjsua_calls_needed`). Agent B checks its need against this at
+ * start and refuses to run short (`pjsua_safe::check_call_capacity`).
+ *
+ * Each call's media transport holds an RTP and an RTCP socket on PJSIP's
+ * ioqueue, beside the SIP transports, so the ioqueue's handle limit (64 by
+ * default) is raised with it.
+ */
+#define PJSUA_MAX_CALLS 64
+#define PJ_IOQUEUE_MAX_HANDLES 256

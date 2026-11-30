@@ -135,6 +135,8 @@ impl SmsHarness {
             obs: &self.obs,
             progress: &self.progress,
             reg_rejected_cooldown: Duration::from_secs(300),
+            call_waiting: false,
+            propagate_hold: true,
             pcscf_source: None,
         };
         operation(&mut self.session, &params, &mut self.reports, &self.sink);
@@ -871,10 +873,9 @@ fn a_submitted_sms_is_sent_to_the_smsc_and_released_only_by_its_rp_ack() {
 }
 
 /// The review finding: the service centre's RP-ACK that reaches a ring wait
-/// is handled there by the loop's own `MESSAGE` handler (`RingDispatch`
-/// through `serve_outside_call`), so the part is confirmed and answered
-/// `200 OK` rather than lost and later sent again. A request the loop does
-/// not serve outside a call is left to the wait.
+/// is handled there by the loop's own `MESSAGE` handler (`RingLoop::serve`),
+/// so the part is confirmed and answered `200 OK` rather than lost and later
+/// sent again.
 #[test]
 fn an_rp_ack_that_reaches_a_ring_wait_confirms_the_part() {
     let mut h = SmsHarness::new();
@@ -894,16 +895,40 @@ fn an_rp_ack_that_reaches_a_ring_wait_confirms_the_part() {
     let rp_mr = submit.body_bytes[1];
 
     let ack = rp_answer_request(&[0x03, rp_mr]);
-    let mut options = ack.clone();
-    options.method = "OPTIONS".into();
-    let mut served = Vec::new();
-    h.with_dispatch_params(control_addr, |session, params, reports, sink| {
-        served.push(serve_outside_call(session, params, reports, &options, sink));
-        served.push(serve_outside_call(session, params, reports, &ack, sink));
+    let mut state = LoopState::new();
+    let inbound = Inbound::detached();
+    h.with_dispatch_params(control_addr, |session, params, _, sink| {
+        let mut ring = registration_refresh::RingLoop::with_params(&mut state, params, &inbound);
+        inbound::RingService::serve(&mut ring, session, &ack, sink);
     });
-    assert_eq!(served, [false, true]);
     h.expect_ok(&ack);
     assert_eq!(h.outbox.lock().unwrap().len(), 0, "the part is confirmed");
+}
+
+/// A report the store records while a call rings is not left waiting for the
+/// ring to end: each poll of the ring wait sends the RP-ACKs owed.
+#[test]
+fn a_ring_wait_sends_the_rp_acks_owed_for_recorded_reports() {
+    let mut h = SmsHarness::new();
+    let report = rp_request_with_call_id(&[0x01, 0x44], "status-report@example.test");
+    h.report_acks
+        .tx
+        .send(crate::store::sms_delivery::ReportAck {
+            rp_mr: 0x44,
+            ipsmgw: "sip:ipsmgw@ims.example".into(),
+            in_reply_to: Some("status-report@example.test".into()),
+        })
+        .unwrap();
+    let mut state = LoopState::new();
+    let inbound = Inbound::detached();
+    h.with_dispatch_params("127.0.0.1:0".parse().unwrap(), |session, params, _, _| {
+        let mut ring = registration_refresh::RingLoop::with_params(&mut state, params, &inbound);
+        inbound::RingService::tick(&mut ring, session);
+    });
+    let rp_ack = h
+        .rp_ack_sent_within(Duration::from_secs(2))
+        .expect("the RP-ACK goes out from the ring wait");
+    assert_rp_ack(&rp_ack, &report, 0x44);
 }
 
 /// With delivery reports asked for, the part goes out with TP-SRR, the RP-ACK

@@ -43,6 +43,10 @@ fn default_sms_rp_ack_timeout_sec() -> u64 {
     DEFAULT_SMS_RP_ACK_TIMEOUT_SEC
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Which inner address families a line's ePDG tunnel requests (`vips`) and
 /// carries (`remote_ts`): `[vowifi].tunnel_address_family`, overridable per
 /// `[[vowifi.line]]` (specs/092-epdg-inner-address-family).
@@ -1085,6 +1089,21 @@ pub struct VowifiConfig {
     /// `30..=3600`; see `ims::agent::sms_outbound`.
     #[serde(default = "default_sms_rp_ack_timeout_sec")]
     pub sms_rp_ack_timeout_sec: u64,
+    /// Whether a line may carry a second call while it has one answered
+    /// (specs/166, issue #217): a carrier call to the line rings the
+    /// phone/PBX as a separate, waiting call, and a dial-out may use the
+    /// line's second slot. At most two calls; a third is refused `486`.
+    /// Off by default, which keeps one call per line. Per line via
+    /// `[[vowifi.line]]`.
+    #[serde(default)]
+    pub call_waiting: bool,
+    /// Whether a hold from the phone/PBX on a bridged call is passed on to
+    /// the carrier as a hold re-INVITE (specs/166 FR-008), for every IMS
+    /// call whether or not `call_waiting` is on. On by default; turn it off
+    /// for a carrier that mishandles it, and a phone hold then stays local
+    /// as before. Per line via `[[vowifi.line]]`.
+    #[serde(default = "default_true")]
+    pub propagate_hold: bool,
     /// Extra originating (INVITE) headers a carrier's TAS may want before it
     /// will treat the request as an MMTel voice call.
     ///
@@ -1334,6 +1353,12 @@ pub struct VowifiLineOverride {
     /// Overrides `VowifiConfig::reg_rejected_cooldown_sec` for this line.
     #[serde(default)]
     pub reg_rejected_cooldown_sec: Option<u64>,
+    /// Overrides `VowifiConfig::call_waiting` for this line.
+    #[serde(default)]
+    pub call_waiting: Option<bool>,
+    /// Overrides `VowifiConfig::propagate_hold` for this line.
+    #[serde(default)]
+    pub propagate_hold: Option<bool>,
     /// Overrides `VowifiConfig::tunnel_address_family` for this line
     /// (specs/092-epdg-inner-address-family). `None` inherits `[vowifi]`.
     #[serde(default)]
@@ -1357,6 +1382,8 @@ impl Default for VowifiConfig {
             sms_report_pcscf_route: true,
             reg_rejected_cooldown_sec: DEFAULT_REG_REJECTED_COOLDOWN_SEC,
             sms_rp_ack_timeout_sec: DEFAULT_SMS_RP_ACK_TIMEOUT_SEC,
+            call_waiting: false,
+            propagate_hold: true,
             respect_caller_privacy: true,
             originating_headers: OriginatingHeaders::default(),
             pcscf_source_path: "/tmp/pcscf".to_string(),
@@ -1478,6 +1505,13 @@ pub struct VolteConfig {
     /// Inherits `[vowifi]`'s value when the `[volte]` key is absent, like
     /// `sms_delivery_report` above.
     pub sms_rp_ack_timeout_sec: u64,
+    /// The LTE counterpart to `VowifiConfig::call_waiting`. Inherits
+    /// `[vowifi]`'s value when the `[volte]` key is absent; per line via
+    /// `[[volte.line]]`.
+    pub call_waiting: bool,
+    /// The LTE counterpart to `VowifiConfig::propagate_hold`. Inherits like
+    /// `call_waiting`.
+    pub propagate_hold: bool,
     /// Base network namespace name for a line's carrier-facing half
     /// (specs/020-volte-line-netns). Line 0 uses this unindexed; later lines
     /// append their index — the LTE analogue of `[vowifi].netns`, on a
@@ -1532,6 +1566,10 @@ pub struct VolteLineOverride {
     pub msisdn: Option<String>,
     /// Overrides `VolteConfig::reg_rejected_cooldown_sec` for this line.
     pub reg_rejected_cooldown_sec: Option<u64>,
+    /// Overrides `VolteConfig::call_waiting` for this line.
+    pub call_waiting: Option<bool>,
+    /// Overrides `VolteConfig::propagate_hold` for this line.
+    pub propagate_hold: Option<bool>,
 }
 
 impl Default for VolteConfig {
@@ -1549,6 +1587,8 @@ impl Default for VolteConfig {
             sms_report_pcscf_route: true,
             reg_rejected_cooldown_sec: DEFAULT_REG_REJECTED_COOLDOWN_SEC,
             sms_rp_ack_timeout_sec: DEFAULT_SMS_RP_ACK_TIMEOUT_SEC,
+            call_waiting: false,
+            propagate_hold: true,
             respect_caller_privacy: true,
             netns: "volte".to_string(),
             veth_carrier_iface: "veth-volte-ims".to_string(),
@@ -3962,6 +4002,78 @@ password = "s3cret"
             .to_string();
             assert!(err.contains("sms_rp_ack_timeout_sec"), "{section}: {err}");
             assert!(err.contains("30..=3600"), "{section}: {err}");
+        }
+    }
+
+    // ---- specs/166-ims-call-waiting (FR-001, FR-008, FR-021) ----
+
+    #[test]
+    fn vowifi_call_waiting_is_off_by_default() {
+        let c = parse(MINIMAL_TOML);
+        assert!(!c.vowifi.call_waiting);
+        assert!(!c.volte.call_waiting);
+    }
+
+    #[test]
+    fn vowifi_propagate_hold_is_on_by_default() {
+        let c = parse(MINIMAL_TOML);
+        assert!(c.vowifi.propagate_hold);
+        assert!(c.volte.propagate_hold);
+    }
+
+    #[test]
+    fn volte_call_waiting_inherits_vowifi_when_absent() {
+        let c = parse(&format!("{MINIMAL_TOML}\n[vowifi]\ncall_waiting = true\n"));
+        assert!(c.vowifi.call_waiting);
+        assert!(
+            c.volte.call_waiting,
+            "an absent [volte] key inherits [vowifi]"
+        );
+    }
+
+    #[test]
+    fn volte_propagate_hold_overrides_vowifi() {
+        let c = parse(&format!(
+            "{MINIMAL_TOML}\n[vowifi]\npropagate_hold = true\n[volte]\npropagate_hold = false\n"
+        ));
+        assert!(c.vowifi.propagate_hold);
+        assert!(!c.volte.propagate_hold);
+    }
+
+    #[test]
+    fn a_vowifi_line_overrides_call_waiting() {
+        let c = parse(&format!(
+            "{MINIMAL_TOML}\n[[vowifi.line]]\nmodem_port = \"/dev/ttyUSB2\"\ncall_waiting = true\n\
+             [[vowifi.line]]\nmodem_port = \"/dev/ttyUSB3\"\n"
+        ));
+        assert!(!c.vowifi.call_waiting);
+        assert_eq!(c.vowifi.line_overrides[0].call_waiting, Some(true));
+        assert_eq!(c.vowifi.line_overrides[1].call_waiting, None);
+    }
+
+    #[test]
+    fn a_volte_line_overrides_propagate_hold() {
+        let c = parse(&format!(
+            "{MINIMAL_TOML}\n[[volte.line]]\nmodem_port = \"/dev/ttyUSB2\"\npropagate_hold = false\n"
+        ));
+        assert!(c.volte.propagate_hold);
+        assert_eq!(c.volte.line_overrides[0].propagate_hold, Some(false));
+    }
+
+    #[test]
+    fn call_waiting_rejects_a_non_boolean() {
+        for section in [
+            "[vowifi]",
+            "[volte]",
+            "[[vowifi.line]]\nmodem_port = \"/dev/ttyUSB2\"",
+            "[[volte.line]]\nmodem_port = \"/dev/ttyUSB2\"",
+        ] {
+            for key in ["call_waiting", "propagate_hold"] {
+                let err = try_parse(&format!("{MINIMAL_TOML}\n{section}\n{key} = \"yes\"\n"))
+                    .expect_err("a string is not a boolean")
+                    .to_string();
+                assert!(err.contains(key), "{section} {key}: {err}");
+            }
         }
     }
 

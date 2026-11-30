@@ -198,7 +198,7 @@ No answer at all is taken by the network as a delivery that did not complete, an
 - **Fields copied at construction.** The outbox copies the SC address every pass, and `SmsIntake` copies `[sms].enabled` at start, deliberately, since config is read once.
 - **New error strings vs. classifiers.** No classifier reads them (plan, Blast Radius).
 - **Limits.** Each is new, and none shadows an existing one (plan).
-- **Blocking waits.** The send path adds none. The card write runs on its own thread. But the existing ring and ACK waits of an inbound call park the dispatch loop, and they dropped every `MESSAGE`, the RP-ACK included; found in review (2026-11-29) and fixed by handing it to the loop's handler (`RingService::serve_request`).
+- **Blocking waits.** The send path adds none. The card write runs on its own thread. But the existing ring and ACK waits of an inbound call park the dispatch loop, and they dropped every `MESSAGE`, the RP-ACK included; found in review (2026-11-29) and fixed by handing it to the loop's handler. Since the merge with `main` (#248) that is `RingService::serve`, which passes it to `LoopState::dispatch_request`.
 - **Threads and sockets.** One `TpMrWriter` thread per agent, and one short TCP connection per submission.
 - **After a transition.** Each attempt takes `Via`, `CSeq` and `Security-Verify` from the registration as it is then. D5 covers parts in flight.
 - **Docs vs. evidence.** The send commit's message says what was run live and what was not (quickstart, "What was verified live"). The release note is one sentence per the repo's rule (`.cursor/rules/release-notes.mdc`) and makes no live claim.

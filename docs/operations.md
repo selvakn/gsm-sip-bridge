@@ -1480,7 +1480,8 @@ destination check (empty, or otherwise not dialable). The bridge dials it
 verbatim, so check what the PBX or phone actually put there.
 
 **Track outcomes** via `gsm_sip_bridge_outbound_attempts_total{outcome=...}`
-— `placed`, `refused_no_idle_line`, `refused_invalid_destination`,
+— `placed`, `refused_no_idle_line`, `refused_all_lines_busy` (every line busy
+with calls, answered `486`; specs/166), `refused_invalid_destination`,
 `refused_network_failure`, `unanswered`.
 
 ### Limitations

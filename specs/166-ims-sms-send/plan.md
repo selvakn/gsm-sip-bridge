@@ -43,7 +43,7 @@ A line's IMS agent gains an **outbox**. The rest of the work wires submitters in
 
 Review fixes (2026-11-29), one commit on top of the four:
 
-16. **Ring wait.** `inbound::RingService::serve_request` takes a request the ring or ACK wait does not handle itself; the agent's `RingDispatch` wraps `RingRefresh` and sends a `MESSAGE` to `handle_message` (`serve_outside_call`), and its `tick` also sends the RP-ACKs owed for recorded reports.
+16. **Ring wait.** As merged with `main` (2026-11-30, after #248): `registration_refresh::RingLoop::serve` hands every request outside the ringing call's dialog to `LoopState::dispatch_request`, so a `MESSAGE` reaches `handle_message`, and the SIP answers to submitted parts reach `handle_carrier_response`. `RingLoop::tick` also sends the RP-ACKs owed for recorded reports. The outbox itself is not driven while a call rings. This replaces the branch's own `serve_request`/`RingDispatch`; the Blast Radius rows below that name them describe the branch before the merge.
 17. **Report matching.** Schema v9 adds `sms_report_fingerprints` and `sms_outbox_parts.sent_at`. `record_report` takes a report matching the fingerprint of a final report already recorded (line, TP-MR, recipient, TP-SCTS) for a repeat and matches it to nothing; each final report leaves one, and `expire` forgets them after `status_report_timeout_sec`. For a first report long after its message settled, it also drops a candidate first sent more than `REPORT_CLOCK_SLACK_SECS` (2 h) after the report's TP-SCTS.
 18. **Docs.** `sms_rp_ack_timeout_sec` documented under `[vowifi]` and `[volte]`, no longer in `[[vowifi.line]]`.
 19. **Web UI.** The part count fills parts with whole characters (`smsSplit`).

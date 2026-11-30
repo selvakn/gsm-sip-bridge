@@ -31,6 +31,7 @@ fn ep_config() -> EndpointConfig {
         snd_rec_latency_ms: 150,
         snd_play_latency_ms: 150,
         public_addr: None,
+        required_calls: 0,
     }
 }
 
