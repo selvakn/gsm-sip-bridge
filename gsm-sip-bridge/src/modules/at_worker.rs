@@ -919,14 +919,25 @@ mod tests {
         assert!(s.desynced);
     }
 
+    /// The port timeout for the resync tests, which is also the resync's
+    /// bound (as in the worker). The scripted modem answers one command at a
+    /// time, so the sync's queries are answered only after the late reply.
+    /// That reply lands mid-way between the command's timeout (at 1×) and the
+    /// sync's deadline (about 2×), so neither side depends on scheduler
+    /// jitter. With 200 ms and 400 ms the reply and the deadline coincided,
+    /// and the test was flaky on CI (#249).
+    const RESYNC_TIMEOUT: Duration = Duration::from_millis(500);
+    /// When the scripted modem answers the command that timed out.
+    const RESYNC_LATE_REPLY: Duration = Duration::from_millis(750);
+
     #[test]
     fn resync_succeeds_when_the_modem_answers_again() {
         // The cheap remedy: the worker was merely slow, so one sync rescues
         // the channel with no restart and no lost line.
-        let (mut s, modem) = port(Duration::from_millis(200));
+        let (mut s, modem) = port(RESYNC_TIMEOUT);
         let script = test_modem::Script::default().reply(
             "AT+CIMI",
-            Duration::from_millis(400),
+            RESYNC_LATE_REPLY,
             "\r\n001010000000001\r\n\r\nOK\r\n",
         );
         let _events = test_modem::spawn(modem, script);
@@ -949,11 +960,11 @@ mod tests {
     fn a_command_after_a_successful_resync_reads_its_own_answer() {
         // The late IMSI reply lands during the sync and is discarded there;
         // the next command reads its own answer.
-        let (mut s, modem) = port(Duration::from_millis(200));
+        let (mut s, modem) = port(RESYNC_TIMEOUT);
         let script = test_modem::Script::default()
             .reply(
                 "AT+CIMI",
-                Duration::from_millis(400),
+                RESYNC_LATE_REPLY,
                 "\r\n001010000000001\r\n\r\nOK\r\n",
             )
             .reply("AT+CSQ", Duration::ZERO, "\r\n+CSQ: 30,99\r\n\r\nOK\r\n");
