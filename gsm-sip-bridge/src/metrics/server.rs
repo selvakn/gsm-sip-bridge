@@ -77,7 +77,10 @@ fn refresh_agent_liveness() {
             ingest::clear_active_call_details(state.agent, &state.module_id);
         }
 
-        if !state.up && state.agent == crate::control::protocol::AgentKind::Supervisor {
+        if !state.up && state.module_id == crate::sms::delivery::REPORTER_ID {
+            // Not a line: it owns no gauge to zero, and zeroing would create
+            // a tunnel series for a line that does not exist.
+        } else if !state.up && state.agent == crate::control::protocol::AgentKind::Supervisor {
             zero_stale_supervisor_gauges(&state.module_id);
         } else if !state.up {
             super::ACTIVE_CALLS

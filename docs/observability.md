@@ -23,7 +23,7 @@ Prometheus-compatible metrics are served at `http://<host>:9091/metrics`
 | `gsm_sip_bridge_modules_failed` | Gauge | Number of failed modules pending retry |
 | `gsm_sip_bridge_audio_errors_total` | Counter | Audio errors by module and type |
 | `gsm_sip_bridge_sms_received_total` | Counter | SMS messages received per module and **transport** |
-| `gsm_sip_bridge_sms_forwarded_total` | Counter | Discord forwarding outcomes per module, outcome, **transport** and **direction** (`inbound`: a received text; `outbound`: the outcome of an SMS sent from the web UI) |
+| `gsm_sip_bridge_sms_forwarded_total` | Counter | Discord forwarding outcomes per module, outcome, **transport** and **direction** (`inbound`: a received text; `outbound`: the outcome of an SMS sent from the web UI). Posts the supervisor makes for a send outcome nobody else did are counted too; they reach the daemon from the reporter `sms-delivery-sweep`, which also appears in `gsm_sip_bridge_agent_up` as `agent="supervisor"` and is not a line |
 | `gsm_sip_bridge_sms_db_writes_total` | Counter | SMS database write outcomes |
 | `gsm_sip_bridge_sms_undelivered` | Gauge | SMS Discord notifications not yet delivered, by `state` (`pending`, `failed`) and `direction` (`inbound`, `outbound`, as above); read from the store on each scrape. A sent SMS counts only once its outcome is known |
 | `gsm_sip_bridge_sms_abandoned` | Gauge | Notifications, of received texts and sent SMS outcomes together, given up on after `[sms].retry_max_age_sec` |

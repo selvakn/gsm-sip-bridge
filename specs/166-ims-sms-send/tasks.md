@@ -121,6 +121,7 @@ Added after the live duplicate of 2026-11-16 (research F4).
 - [X] T056 [US1] Web UI part count: `smsSplit` fills parts with whole characters, as `gsm7_chunks`/`ucs2_chunks` do (FR-022). Test: `the_part_count_follows_whole_characters` (Rust side).
 - [X] T058 [US2] A queued RP-ACK is served before the outbox times out or resends its part: `message_waiting`, `begin_pass`, `drive_queued_timers`. Tests: `a_queued_rp_ack_is_served_before_a_due_resend_goes_out`, `looking_for_a_waiting_message_takes_no_more_than_one`, `a_busy_queue_puts_the_timers_off_only_so_long`.
 - [X] T059 [US11] With retries off the supervisor makes the first post of a send outcome nobody else will (D31): `store::sms_outbox::unposted`, `claim_unposted`, `sms::delivery::post_unposted_outcomes`. Tests: `with_retries_off_an_interrupted_message_is_still_posted_once`, `with_retries_off_a_failed_first_post_is_not_tried_again`, `with_retries_off_a_lost_relay_of_a_finished_send_is_posted`, `unposted_outcomes_leave_claimed_and_retried_rows_alone`. Neither T058 nor T059 has been run live.
+- [X] T060 [US11] The supervisor's send-outcome posts are counted in `sms_forwarded_total` (FR-036, D31): `sms::delivery::count_send_outcome`, `REPORTER_ID`. Test: `a_send_outcome_posted_here_is_counted_for_its_line`. Not run live.
 - [X] T057 Docs for T053–T056: `RELEASE_NOTES.md` (schema v9), `docs/observability.md` (`sent_at`, `sms_report_fingerprints`), `docs/greptile-review-learnings.md` (two lessons), and this spec-kit.
 
 ## Review history (amends to the same commit)

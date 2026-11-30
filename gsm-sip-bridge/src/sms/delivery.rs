@@ -31,9 +31,13 @@
 
 use super::discord::{DiscordClient, PostError};
 use crate::config::{AppConfig, SmsConfig};
+use crate::control::protocol::{AgentKind, SmsOutcome};
 use crate::error::BridgeResult;
+use crate::observability::reporter::Reporter;
+use crate::store::sms::SmsDirection;
 use crate::store::sms_delivery::{self, DeliveryNotice, Settled};
 use crate::store::sms_outbox::{self, FirstAttempt, OutboxReport};
+use crate::store::Transport;
 use rusqlite::Connection;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -127,6 +131,32 @@ pub fn pass(
     Ok(out)
 }
 
+/// The ID this pass reports to the daemon under. Not a line's: the daemon
+/// keeps each line's supervisor record under the line's ID, and a second
+/// reporter there would keep it looking alive and upset its replay tracking.
+/// Each counted post names its own line.
+pub const REPORTER_ID: &str = "sms-delivery-sweep";
+
+/// Counts one send-outcome post in `gsm_sip_bridge_sms_forwarded_total`,
+/// through `reporter` because this process serves no `/metrics`.
+fn count_send_outcome(
+    reporter: &Option<Reporter>,
+    report: &OutboxReport,
+    result: &Result<u16, PostError>,
+) {
+    super::report_outcome(
+        &report.module_id,
+        Transport::parse(&report.transport).unwrap_or(Transport::Vowifi),
+        SmsDirection::Outbound,
+        if result.is_ok() {
+            SmsOutcome::Sent
+        } else {
+            SmsOutcome::Failed
+        },
+        reporter,
+    );
+}
+
 /// What [`post_unposted_outcomes`] did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SendOutcomePosts {
@@ -199,6 +229,14 @@ pub fn spawn(config: &AppConfig, runtime: Option<tokio::runtime::Handle>) {
     } else {
         None
     };
+    let reporter = client.as_ref().map(|_| {
+        Reporter::spawn(
+            config.control.socket_path.clone(),
+            AgentKind::Supervisor,
+            REPORTER_ID.to_string(),
+            Duration::from_secs(config.metrics.agent_report_interval_seconds),
+        )
+    });
     let spawned = std::thread::Builder::new()
         .name("sms-delivery-sweep".into())
         .spawn(move || loop {
@@ -208,6 +246,7 @@ pub fn spawn(config: &AppConfig, runtime: Option<tokio::runtime::Handle>) {
                 client.as_ref(),
                 runtime.as_ref(),
                 &phones,
+                &reporter,
             );
             std::thread::sleep(PASS_INTERVAL);
         });
@@ -222,6 +261,7 @@ fn run_once(
     client: Option<&DiscordClient>,
     runtime: Option<&tokio::runtime::Handle>,
     phones: &HashMap<String, String>,
+    reporter: &Option<Reporter>,
 ) {
     let conn = match Connection::open(db_path).and_then(|c| {
         c.busy_timeout(crate::store::BUSY_TIMEOUT)?;
@@ -257,7 +297,9 @@ fn run_once(
             .get(&report.module_id)
             .map(String::as_str)
             .or(report.line_phone.as_deref());
-        runtime.block_on(client.forward_sms_report(report, phone, false))
+        let result = runtime.block_on(client.forward_sms_report(report, phone, false));
+        count_send_outcome(reporter, report, &result);
+        result
     };
     match post_unposted_outcomes(&conn, now, settings, &mut post_outcome) {
         Ok(out) => {
@@ -328,7 +370,6 @@ mod tests {
     use super::*;
     use crate::store::schema::init_schema;
     use crate::store::sms_outbox::{Completion, Forwarding, NewOutboxSms, SendStatus};
-    use crate::store::Transport;
 
     const T0: i64 = 1_800_000_000;
 
@@ -648,6 +689,57 @@ mod tests {
         // Retries turned off since it finished: no sweep will run for it.
         let out = post_unposted_outcomes(&conn, T0 + GRACE, &off, &mut |_| Ok(204)).unwrap();
         assert_eq!(out.posted, vec![swept]);
+    }
+
+    /// The review finding: this process serves no `/metrics`, so each post is
+    /// sent to the daemon to count, named for the line it was about.
+    #[test]
+    fn a_send_outcome_posted_here_is_counted_for_its_line() {
+        use crate::control::protocol::{ControlCmd, ObservedEvent};
+        use std::io::{BufRead, BufReader, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        let daemon = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let reporter = Some(Reporter::spawn(
+            socket.to_string_lossy().into_owned(),
+            AgentKind::Supervisor,
+            REPORTER_ID.to_string(),
+            Duration::from_secs(3_600),
+        ));
+        let conn = db();
+        let id = interrupted_message(&conn, false);
+        let report = sms_outbox::report(&conn, id).unwrap().unwrap();
+
+        for (result, expected) in [
+            (Ok(204), SmsOutcome::Sent),
+            (Err(PostError::ServerError(500)), SmsOutcome::Failed),
+        ] {
+            count_send_outcome(&reporter, &report, &result);
+            let (mut stream, _) = daemon.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            stream.write_all(b"{\"ok\":true}\n").unwrap();
+            let ControlCmd::Observe { report: sent } = serde_json::from_str(&line).unwrap() else {
+                panic!("expected an Observe command");
+            };
+            assert_eq!(sent.module_id, REPORTER_ID);
+            let [ObservedEvent::SmsForwarded {
+                outcome,
+                module,
+                transport,
+                direction,
+            }] = sent.events.as_slice()
+            else {
+                panic!("expected one SmsForwarded event: {:?}", sent.events);
+            };
+            assert_eq!(*outcome, expected);
+            assert_eq!(module.as_deref(), Some("line-a"));
+            assert_eq!(transport.as_deref(), Some("volte"));
+            assert_eq!(*direction, Some(SmsDirection::Outbound));
+        }
     }
 
     #[test]
