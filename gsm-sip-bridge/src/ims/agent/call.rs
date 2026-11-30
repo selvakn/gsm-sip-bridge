@@ -455,6 +455,19 @@ impl DialogInfo {
         (request, cseq, branch)
     }
 
+    /// The `ACK` of a `2xx` to this side's re-INVITE with `CSeq` number
+    /// `cseq` that is not taken as the dialog's state (a late answer to a
+    /// re-INVITE something newer has overtaken): sent to `target`, the
+    /// `Contact` that `2xx` names (RFC 3261 §13.2.2.4), without making it
+    /// the dialog's remote target.
+    pub(super) fn build_ack_to(&self, call_id: &str, cseq: u32, target: &str) -> String {
+        let branch = format!("z9hG4bK{}", random_hex(6));
+        let mut req = self.in_dialog(call_id, &branch);
+        req.cseq = cseq;
+        req.request_uri = target;
+        build_in_dialog_ack(&req)
+    }
+
     /// The `ACK` of a non-2xx final answer to this side's re-INVITE with
     /// `CSeq` number `cseq`: part of the INVITE's own client transaction, so
     /// on its `branch` (RFC 3261 §17.1.1.3). Without it the carrier keeps

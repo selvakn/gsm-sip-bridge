@@ -398,6 +398,27 @@ pub fn origin_line(body: &str) -> Option<&str> {
         .find(|line| line.starts_with("o="))
 }
 
+/// The `<sess-version>` of the body's `o=` line (RFC 4566 §5.2).
+pub fn origin_version(body: &str) -> Option<u64> {
+    origin_line(body)?
+        .split_whitespace()
+        .nth(2)
+        .and_then(|version| version.parse().ok())
+}
+
+/// `body` with its `o=` line's `<sess-version>` set to `version`, every
+/// other byte as it was. `None` when it has no `o=` line of six fields.
+pub fn with_origin_version(body: &str, version: u64) -> Option<String> {
+    let origin = origin_line(body)?;
+    let mut fields: Vec<&str> = origin.split_whitespace().collect();
+    if fields.len() != 6 {
+        return None;
+    }
+    let version = version.to_string();
+    fields[2] = &version;
+    Some(body.replacen(origin, &fields.join(" "), 1))
+}
+
 /// The first payload type on the `m=audio` line — the format an answer
 /// selected (RFC 3264 §6.1: the answerer lists what it will send, preferred
 /// first). `None` when there is no `m=audio` line or it lists none.
@@ -2844,6 +2865,16 @@ mod tests {
         assert_eq!(chosen.mode_set, Some(0b111));
         let open = answer.replace("; mode-set=0,1,2", "");
         assert_eq!(parse_answer(&open).unwrap().mode_set, None);
+    }
+
+    #[test]
+    fn the_origin_version_is_read_and_set_without_touching_anything_else() {
+        let body = "v=0\r\no=- 7 41 IN IP4 192.0.2.1\r\ns=-\r\nm=audio 4000 RTP/AVP 0\r\n";
+        assert_eq!(origin_version(body), Some(41));
+        let set = with_origin_version(body, 45).unwrap();
+        assert_eq!(set, body.replace("o=- 7 41 ", "o=- 7 45 "));
+        assert_eq!(origin_version("v=0\r\n"), None);
+        assert_eq!(with_origin_version("v=0\r\no=- 7\r\n", 3), None);
     }
 
     #[test]

@@ -196,6 +196,12 @@ pub(super) struct EstablishedMedia {
     /// The `ACK` of the latest refresh re-INVITE this bridge answered `200
     /// OK`, while it is still due.
     awaiting_ack: Option<AwaitedAck>,
+    /// The highest `o=` version this side has offered without the carrier's
+    /// answer being adopted (a hold re-INVITE refused or never answered,
+    /// specs/166). The carrier may still have applied it, so every SDP this
+    /// side builds next is versioned above it (RFC 3264 §8: a version never
+    /// goes back); `local_sdp` itself stays what was agreed.
+    offered_version: u64,
 }
 
 /// What to do with a re-INVITE naming the active call.
@@ -297,6 +303,7 @@ impl EstablishedMedia {
             payload_type,
             carrier_leg: None,
             awaiting_ack: None,
+            offered_version: 0,
         })
     }
 
@@ -315,6 +322,41 @@ impl EstablishedMedia {
 
     pub(super) fn local_sdp(&self) -> &str {
         &self.local_sdp
+    }
+
+    /// The SDP every new version this side builds starts from: `local_sdp`,
+    /// at the highest version this side has sent in it or in an offer since
+    /// (see [`Self::offered_version`]), so the next version is above both.
+    pub(super) fn version_base(&self) -> std::borrow::Cow<'_, str> {
+        match sdp::origin_version(&self.local_sdp) {
+            Some(agreed) if self.offered_version > agreed => {
+                sdp::with_origin_version(&self.local_sdp, self.offered_version).map_or(
+                    std::borrow::Cow::Borrowed(self.local_sdp.as_str()),
+                    std::borrow::Cow::Owned,
+                )
+            }
+            _ => std::borrow::Cow::Borrowed(&self.local_sdp),
+        }
+    }
+
+    /// This side sent `offer` (a hold re-INVITE): whatever the carrier
+    /// answers, the next SDP this side builds is versioned above it.
+    pub(super) fn note_offer_sent(&mut self, offer: &str) {
+        if let Some(version) = sdp::origin_version(offer) {
+            self.offered_version = self.offered_version.max(version);
+        }
+    }
+
+    /// Whether `offer`, an offer this side sent earlier, is newer than the
+    /// SDP this side last had accepted: nothing has been agreed since.
+    pub(super) fn is_newer_than_agreed(&self, offer: &str) -> bool {
+        match (
+            sdp::origin_version(offer),
+            sdp::origin_version(&self.local_sdp),
+        ) {
+            (Some(offered), Some(agreed)) => offered > agreed,
+            _ => false,
+        }
     }
 
     /// [`Self::classify_for`] with the phone/PBX not holding the call.
@@ -369,7 +411,7 @@ impl EstablishedMedia {
         };
         let answered = self.remote_direction.answered();
         let local_direction = answered.narrowed_by(phone);
-        let answer = sdp::restate_direction(&self.local_sdp, local_direction)
+        let answer = sdp::restate_direction(&self.version_base(), local_direction)
             .map_err(|_| "this side's previous SDP cannot be given a new version")?;
         Ok(Modification {
             answer,
@@ -448,7 +490,7 @@ impl EstablishedMedia {
                 })
             })
             .ok_or("the call's media relay cannot follow the offer's payload type or framing")?;
-        let (answer, chosen) = sdp::build_reanswer(&self.local_sdp, entry, &parsed, phone)
+        let (answer, chosen) = sdp::build_reanswer(&self.version_base(), entry, &parsed, phone)
             .map_err(|_| "this side's previous SDP cannot be given a new version")?;
         let labels = CarrierLabels::of(&chosen);
         if !leg.can_follow(labels) {
@@ -1116,6 +1158,23 @@ pub(super) mod tests {
         media.apply(&hold);
         assert_eq!(leg.state(), HELD_AT_102);
         assert_eq!(media.local_sdp(), hold.answer());
+    }
+
+    /// specs/166: after this side offered a version the carrier never
+    /// answered (a hold re-INVITE that timed out), the answer to the
+    /// carrier's next offer is versioned above that offer, not above the SDP
+    /// last agreed, since the carrier may have applied it (RFC 3264 §8).
+    #[test]
+    fn an_answer_after_an_unanswered_offer_of_ours_is_versioned_above_it() {
+        let (mut media, _leg) = live_established(Relabel::Any);
+        let agreed = sdp::origin_version(media.local_sdp()).unwrap();
+        let unanswered = sdp::with_origin_version(media.local_sdp(), agreed + 1).unwrap();
+        media.note_offer_sent(&unanswered);
+        assert!(media.is_newer_than_agreed(&unanswered));
+        let hold = modification(media.classify(Some(LIVE_HOLD_OFFER)));
+        assert_eq!(sdp::origin_version(hold.answer()), Some(agreed + 2));
+        media.apply(&hold);
+        assert!(!media.is_newer_than_agreed(&unanswered), "agreed past it");
     }
 
     /// The live resume after the hold: `sendrecv` again, still 102, the

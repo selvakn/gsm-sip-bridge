@@ -109,6 +109,12 @@ Greptile has *actually* found here, at least once, and usually more.
       (RFC 3261 §17.1.1.3), and a retransmission gets the same ACK again.
       A transaction this side gave up on (Timer B) still ACKs the answer
       that arrives late. specs/166's hold re-INVITE ACKed only `2xx` (#248).
+- [ ] An answer to a transaction this side gave up on changes state only if
+      nothing newer happened since; otherwise it is ACKed and ignored, the
+      dialog's target included. And the carrier may have applied an offer
+      it never confirmed, so the next SDP is versioned above every offer
+      sent, not above the last one agreed (RFC 3264 §8). Applying a late
+      `2xx` unconditionally undid a newer swap (#248).
 - [ ] When a wait parks the loop and hands requests to the loop's own
       functions, anything those functions end "for every call" must also
       reach the call being set up inside the wait, which is not among them
