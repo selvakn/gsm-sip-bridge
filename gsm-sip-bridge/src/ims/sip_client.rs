@@ -1107,6 +1107,11 @@ pub struct MessageRequest<'a> {
     /// `Security-Verify` value (RFC 3329 §2.3.1) — `None` when the
     /// registration negotiated no Gm SA.
     pub security_verify: Option<&'a str>,
+    /// Further `(name, value)` headers, in order, placed after `CSeq`. A
+    /// delivery report needs none; a submitted SMS carries
+    /// `Request-Disposition` and `P-Access-Network-Info` (TS 24.341
+    /// §5.3.1.2, TS 24.229 §5.1.2A.1).
+    pub extra_headers: &'a [(&'a str, &'a str)],
 }
 
 /// The three headers RFC 3329 §2.3.1 / TS 24.229 §5.1.1.5.1 require on every
@@ -1155,6 +1160,7 @@ pub fn build_message(req: &MessageRequest) -> Vec<u8> {
          Call-ID: {call_id}\r\n\
          {in_reply_to}\
          CSeq: {cseq} MESSAGE\r\n\
+         {extra}\
          Content-Type: {content_type}\r\n\
          Content-Length: {len}\r\n\r\n",
         impu = req.impu,
@@ -1165,6 +1171,11 @@ pub fn build_message(req: &MessageRequest) -> Vec<u8> {
             .in_reply_to
             .map(|v| format!("In-Reply-To: {v}\r\n"))
             .unwrap_or_default(),
+        extra = req
+            .extra_headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}\r\n"))
+            .collect::<String>(),
         cseq = req.cseq,
         content_type = req.content_type,
         len = req.body.len(),
@@ -2152,6 +2163,7 @@ mod tests {
             content_type: "application/vnd.3gpp.sms",
             body,
             security_verify: None,
+            extra_headers: &[],
         })
     }
 
@@ -2170,6 +2182,7 @@ mod tests {
             content_type: "application/vnd.3gpp.sms",
             body: b"\x02\x01\x41",
             security_verify: None,
+            extra_headers: &[],
         }))
         .unwrap()
     }
@@ -2211,6 +2224,7 @@ mod tests {
             content_type: "application/vnd.3gpp.sms",
             body: b"",
             security_verify: Some("ipsec-3gpp; alg=hmac-sha-1-96; ealg=null"),
+            extra_headers: &[],
         }))
         .unwrap();
         assert!(

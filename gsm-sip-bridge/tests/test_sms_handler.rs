@@ -28,7 +28,7 @@ fn test_sms_full_path_persist_then_forward() {
 
     let (id, status): (i64, String) = conn
         .query_row(
-            "SELECT id, forwarding_status FROM sms WHERE sender = '+15551234567'",
+            "SELECT id, forwarding_status FROM sms_inbox WHERE sender = '+15551234567'",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -45,7 +45,7 @@ fn test_sms_full_path_persist_then_forward() {
 
     let final_status: String = conn
         .query_row(
-            "SELECT forwarding_status FROM sms WHERE id = ?1",
+            "SELECT forwarding_status FROM sms_inbox WHERE id = ?1",
             [id],
             |r| r.get(0),
         )
@@ -79,7 +79,7 @@ fn test_sms_discord_unreachable_marks_failed() {
 
     let (status, code): (String, Option<i32>) = conn
         .query_row(
-            "SELECT forwarding_status, discord_status_code FROM sms WHERE id = ?1",
+            "SELECT forwarding_status, discord_status_code FROM sms_inbox WHERE id = ?1",
             [id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -105,7 +105,7 @@ fn test_sms_disabled_skips_forwarding() {
 
     let status: String = conn
         .query_row(
-            "SELECT forwarding_status FROM sms WHERE sender = '+15550000000'",
+            "SELECT forwarding_status FROM sms_inbox WHERE sender = '+15550000000'",
             [],
             |r| r.get(0),
         )

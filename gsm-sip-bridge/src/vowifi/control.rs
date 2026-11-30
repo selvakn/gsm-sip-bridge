@@ -193,6 +193,12 @@ pub enum ControlMessage {
         sender: String,
         body: String,
         received_at: String,
+        /// The receiving line's own number from its registration
+        /// (`P-Associated-URI`), when Agent A knows it: the notification's
+        /// `Phone` when the line has no configured `msisdn`. Absent from the
+        /// modem-storage route, and from an older Agent A.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line_phone: Option<String>,
     },
     /// Agent B → Agent A (specs/025-outbound-calling). Sent once Agent B has
     /// accepted an outbound-triggering INVITE (a PBX call or a registered
@@ -275,6 +281,48 @@ pub enum ControlMessage {
     /// `specs/025-outbound-calling/contracts/sip-dialout.md`) and does not
     /// attempt to bridge.
     CallFailed { call_id: String, reason: String },
+    /// Any submitter (today the daemon, for its web UI) → Agent A, on Agent
+    /// A's status port: send an SMS over IMS (TS 24.341 §5.3.1) from line
+    /// `line_id` — the card id the line is known by (`discover`'s resolution,
+    /// the VoLTE manifest). The agent sends only from its own line: a request
+    /// naming another is answered `SmsSubmitWrongLine` and not queued, so a
+    /// submitter that reached the wrong agent can never send from the wrong
+    /// number. Otherwise answered at once with `SmsSubmitAccepted` or
+    /// `SmsSubmitRejected`; delivery itself carries on in the agent
+    /// (`ims::agent::sms_outbound`), part by part, until the network has
+    /// confirmed every part.
+    SendSms {
+        line_id: String,
+        destination: String,
+        text: String,
+    },
+    /// Agent A → requester: the message is queued. `id` is its `sms_outbox`
+    /// row, stored before this answer; `parts` is how many SMS it was split
+    /// into.
+    SmsSubmitAccepted { id: i64, parts: u32 },
+    /// Agent A → requester: the message was not queued, and why — a bad
+    /// number or text, a line that cannot send, or a full queue.
+    SmsSubmitRejected { reason: String },
+    /// Agent A → requester: `SendSms` named a line this agent does not
+    /// serve; nothing was queued. `serves` is the agent's own line. A
+    /// routing fault on the requester's side, not a verdict on the message.
+    SmsSubmitWrongLine { serves: String },
+    /// Agent A → Agent B, on the control channel like `SmsReceived`: an SMS
+    /// this line sent has its outcome (every part confirmed, or given up).
+    /// Agent B posts it to Discord, as it does a received text, and records
+    /// the attempt on the message's `sms_outbox` row. Fire-and-forget: no
+    /// reply.
+    SmsSendReport {
+        report: Box<crate::store::sms_outbox::OutboxReport>,
+    },
+    /// Agent A → Agent B, like `SmsSendReport`: the delivery reports on an SMS
+    /// this line sent have settled (`store::sms_delivery`), and the line's
+    /// agent claimed its notification. Agent B posts it to Discord and records
+    /// the attempt; the supervisor posts it if this never arrives.
+    /// Fire-and-forget: no reply.
+    SmsDeliveryReport {
+        notice: Box<crate::store::sms_delivery::DeliveryNotice>,
+    },
 }
 
 impl ControlMessage {
@@ -301,7 +349,13 @@ impl ControlMessage {
             ControlMessage::StatusQuery
             | ControlMessage::RegistrationStatusReply { .. }
             | ControlMessage::CallHistoryReply { .. }
-            | ControlMessage::SmsReceived { .. } => None,
+            | ControlMessage::SmsReceived { .. }
+            | ControlMessage::SendSms { .. }
+            | ControlMessage::SmsSubmitAccepted { .. }
+            | ControlMessage::SmsSubmitRejected { .. }
+            | ControlMessage::SmsSubmitWrongLine { .. }
+            | ControlMessage::SmsSendReport { .. }
+            | ControlMessage::SmsDeliveryReport { .. } => None,
         }
     }
 }
@@ -410,6 +464,58 @@ mod tests {
         write_msg(&mut buf, msg).unwrap();
         let mut cursor = Cursor::new(buf);
         read_msg(&mut cursor).unwrap()
+    }
+
+    #[test]
+    fn sms_submission_messages_roundtrip() {
+        for msg in [
+            ControlMessage::SendSms {
+                line_id: "card-1".to_string(),
+                destination: "+919000000001".to_string(),
+                text: "Привет".to_string(),
+            },
+            ControlMessage::SmsSubmitAccepted { id: 7, parts: 2 },
+            ControlMessage::SmsSubmitRejected {
+                reason: "no service centre".to_string(),
+            },
+            ControlMessage::SmsSubmitWrongLine {
+                serves: "card-2".to_string(),
+            },
+            ControlMessage::SmsSendReport {
+                report: Box::new(crate::store::sms_outbox::OutboxReport {
+                    id: 12,
+                    module_id: "line-a".to_string(),
+                    destination: "+919000000001".to_string(),
+                    body: "Привет".to_string(),
+                    created_at: "2026-11-16T10:00:00+00:00".to_string(),
+                    completed_at: "2026-11-16T10:00:05+00:00".to_string(),
+                    transport: "vowifi".to_string(),
+                    status: crate::store::sms_outbox::SendStatus::Failed,
+                    parts_sent: 1,
+                    parts_total: 2,
+                    error: Some("part 2/2: refused".to_string()),
+                    line_phone: Some("+919000000000".to_string()),
+                }),
+            },
+            ControlMessage::SmsDeliveryReport {
+                notice: Box::new(crate::store::sms_delivery::DeliveryNotice {
+                    id: 12,
+                    module_id: "line-a".to_string(),
+                    destination: "+919000000001".to_string(),
+                    body: "Привет".to_string(),
+                    created_at: "2026-11-16T10:00:00Z".to_string(),
+                    settled_at: "2026-11-16T10:03:00Z".to_string(),
+                    status: crate::store::sms_delivery::DeliveryStatus::PartiallyDelivered,
+                    parts_delivered: 1,
+                    parts_total: 2,
+                    attempts: 0,
+                    line_phone: Some("+919000000000".to_string()),
+                }),
+            },
+        ] {
+            assert_eq!(roundtrip(&msg), msg);
+            assert_eq!(msg.call_id(), None);
+        }
     }
 
     #[test]
@@ -838,8 +944,31 @@ mod tests {
             sender: "+919000000000".to_string(),
             body: "hello over VoWiFi".to_string(),
             received_at: "2026-07-13T00:00:00Z".to_string(),
+            line_phone: Some("+919000000001".to_string()),
         };
         assert_eq!(roundtrip(&msg), msg);
+    }
+
+    /// An `SmsReceived` from an Agent A that predates `line_phone` still
+    /// reads, as one without a number.
+    #[test]
+    fn sms_received_without_a_line_phone_still_reads() {
+        let mut old = serde_json::to_value(ControlMessage::SmsReceived {
+            sender: "+919000000000".to_string(),
+            body: "hi".to_string(),
+            received_at: "2026-07-13T00:00:00Z".to_string(),
+            line_phone: Some("+919000000001".to_string()),
+        })
+        .unwrap();
+        old.as_object_mut().unwrap().remove("line_phone").unwrap();
+        let msg: ControlMessage = serde_json::from_value(old).unwrap();
+        assert!(matches!(
+            msg,
+            ControlMessage::SmsReceived {
+                line_phone: None,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -849,6 +978,7 @@ mod tests {
                 sender: "+919000000000".to_string(),
                 body: "hi".to_string(),
                 received_at: "2026-07-13T00:00:00Z".to_string(),
+                line_phone: None,
             }
             .call_id(),
             None

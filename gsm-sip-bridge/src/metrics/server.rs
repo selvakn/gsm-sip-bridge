@@ -77,7 +77,10 @@ fn refresh_agent_liveness() {
             ingest::clear_active_call_details(state.agent, &state.module_id);
         }
 
-        if !state.up && state.agent == crate::control::protocol::AgentKind::Supervisor {
+        if !state.up && state.module_id == crate::sms::delivery::REPORTER_ID {
+            // Not a line: it owns no gauge to zero, and zeroing would create
+            // a tunnel series for a line that does not exist.
+        } else if !state.up && state.agent == crate::control::protocol::AgentKind::Supervisor {
             zero_stale_supervisor_gauges(&state.module_id);
         } else if !state.up {
             super::ACTIVE_CALLS
@@ -130,12 +133,18 @@ async fn refresh_sms_delivery() {
     .await;
     match read {
         Ok(Ok(sum)) => {
-            super::SMS_UNDELIVERED
-                .with_label_values(&["pending"])
-                .set(sum.counts.pending as f64);
-            super::SMS_UNDELIVERED
-                .with_label_values(&["failed"])
-                .set(sum.counts.failed as f64);
+            for (direction, counts) in [
+                ("inbound", &sum.by_direction.inbound),
+                ("outbound", &sum.by_direction.outbound),
+            ] {
+                super::SMS_UNDELIVERED
+                    .with_label_values(&["pending", direction])
+                    .set(counts.pending as f64);
+                super::SMS_UNDELIVERED
+                    .with_label_values(&["failed", direction])
+                    .set(counts.failed as f64);
+            }
+            // Both kinds together: one number to alert on.
             super::SMS_ABANDONED.set(sum.counts.abandoned as f64);
             super::SMS_OLDEST_UNDELIVERED_AGE_SECONDS.set(sum.oldest_undelivered_age_sec as f64);
         }

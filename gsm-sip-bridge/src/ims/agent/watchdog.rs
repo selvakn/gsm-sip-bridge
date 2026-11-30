@@ -199,15 +199,16 @@ impl Phase {
             // call; 15s is generous slack over either.
             Phase::Idle => Duration::from_secs(15),
             // Modem open + a full initial registration, which is renewal's work
-            // plus PLMN derivation. See
+            // plus PLMN derivation and the SIM's SMS counter. See
             // `startup_budget_covers_a_registration_after_plmn_derivation`.
-            Phase::Startup => Duration::from_secs(600),
+            Phase::Startup => Duration::from_secs(630),
             // One OPTIONS round trip plus a reconnect attempt.
             Phase::GmProbe => Duration::from_secs(30),
-            // See `derived_renewal_worst_case`: 440 s since modem AKA got
+            // See `derived_renewal_worst_case`: 465 s since modem AKA got
             // 20 s per APDU (#237), with every challenge of a resync counted,
-            // and the device open its own bound (#239).
-            Phase::Renewal => Duration::from_secs(540),
+            // the device open its own bound (#239) and the SMS service centre
+            // read at each registration.
+            Phase::Renewal => Duration::from_secs(560),
             // Control timeout, PBX ring, bridge setup.
             Phase::InboundCall => Duration::from_secs(180),
             // An RTP socket bind, an SDP/INVITE build and one SIP write. Only
@@ -688,6 +689,10 @@ mod tests {
         // AT command bounded by the AT layer's default timeout.
         let apdus = 16 + 2 + 2;
         let apdu_time = crate::modules::at_commander::DEFAULT_TIMEOUT * apdus;
+        // Every registration then reads the SMS service centre in one card
+        // transaction: `select_usim`'s two selects, SELECT EF_SMSP and READ
+        // RECORD with its wrong-`Le` retry.
+        let sms_settings = crate::modules::at_commander::DEFAULT_TIMEOUT * (2 + 1 + 2);
         // `register_session` answers up to `MAX_RESYNC_ATTEMPTS` sequence
         // mismatches with AUTS, then the challenge that succeeds, all on the
         // card opened once. Each answer is AUTHENTICATE and its GET RESPONSE,
@@ -699,7 +704,14 @@ mod tests {
         let register = Duration::from_secs(32) * (challenges + 1);
         // Installing the Gm SAs shells out to `ip xfrm` ~20 times.
         let sa_install = Duration::from_secs(20);
-        modem_lock + modem_open + identities + apdu_time + aka + register + sa_install
+        modem_lock
+            + modem_open
+            + identities
+            + apdu_time
+            + sms_settings
+            + aka
+            + register
+            + sa_install
     }
 
     #[test]
@@ -735,7 +747,10 @@ mod tests {
         // EF_AD and READ BINARY with its wrong-`Le` retry, then the `AT+COPS?`
         // fallback.
         let plmn = crate::modules::at_commander::DEFAULT_OPEN_BOUND + at * (1 + 1 + 3 + 1);
-        let worst = derived_renewal_worst_case() + plmn;
+        // The line's first registration also reads the SIM's SMS counter:
+        // SELECT EF_SMSS and READ BINARY with its wrong-`Le` retry.
+        let sms_counter = at * (1 + 2);
+        let worst = derived_renewal_worst_case() + plmn + sms_counter;
         let budget = Phase::Startup
             .budget()
             .expect("startup is a working phase and must carry a budget");
@@ -902,7 +917,7 @@ mod tests {
     fn the_deferral_window_is_the_ceiling_for_every_phase() {
         // The ceiling is time past the budget, not time since the phase was
         // entered. Measured from entry, `Renewal` would defer for only
-        // `DEFER_CEILING - 540s` and a phase whose budget reached the ceiling
+        // `DEFER_CEILING - 560s` and a phase whose budget reached the ceiling
         // would not defer at all — it would drop a live call on the first
         // confirmed sample, which is the opposite of what deferral is for.
         let now = Instant::now();

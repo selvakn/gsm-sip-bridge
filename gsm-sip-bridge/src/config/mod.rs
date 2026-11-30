@@ -30,6 +30,19 @@ fn default_reg_rejected_cooldown_sec() -> u64 {
     DEFAULT_REG_REJECTED_COOLDOWN_SEC
 }
 
+/// How long a submitted SMS part waits for the service centre's RP-ACK
+/// after the network accepted its `MESSAGE`, by default
+/// (`sms_rp_ack_timeout_sec`; see `ims::agent::sms_outbound`).
+pub const DEFAULT_SMS_RP_ACK_TIMEOUT_SEC: u64 = 180;
+
+/// How many SMS one line's IMS agent holds at once, queued or being sent, by
+/// default (`[sms].outbox_capacity`; see `ims::agent::sms_outbound`).
+pub const DEFAULT_SMS_OUTBOX_CAPACITY: usize = 32;
+
+fn default_sms_rp_ack_timeout_sec() -> u64 {
+    DEFAULT_SMS_RP_ACK_TIMEOUT_SEC
+}
+
 fn default_true() -> bool {
     true
 }
@@ -443,7 +456,22 @@ pub struct SmsConfig {
     pub retry_interval_sec: u64,
     /// A text still undelivered this long after it was received is abandoned.
     pub retry_max_age_sec: u64,
+    /// How many SMS each line's IMS agent holds at once, queued or being
+    /// sent; a submission beyond it is refused, not queued
+    /// (`ims::agent::sms_outbound`).
+    pub outbox_capacity: usize,
+    /// Ask the service centre for a delivery report (SMS-STATUS-REPORT,
+    /// TS 23.040 §9.2.2.3) on every part of an SMS this bridge sends.
+    /// Reports for messages already sent with the request are handled
+    /// whatever this says now.
+    pub request_status_reports: bool,
+    /// A sent SMS whose reports have not all arrived this long after it was
+    /// queued is settled with what did arrive (`store::sms_delivery`).
+    pub status_report_timeout_sec: u64,
 }
+
+/// Default for `[sms].status_report_timeout_sec`: 7 days.
+pub const DEFAULT_STATUS_REPORT_TIMEOUT_SEC: u64 = 604_800;
 
 #[derive(Clone, Debug)]
 pub struct MetricsConfig {
@@ -1051,6 +1079,16 @@ pub struct VowifiConfig {
     /// agent. `60..=86400`; per line via `[[vowifi.line]]`.
     #[serde(default = "default_reg_rejected_cooldown_sec")]
     pub reg_rejected_cooldown_sec: u64,
+    /// How long, in seconds, an SMS part this line sends waits for the
+    /// service centre's RP-ACK once the network has answered its `MESSAGE`
+    /// 2xx, before the part is sent again. Deliberately longer than TR1M
+    /// (45 s, which still bounds the wait for the SIP answer itself): the SC
+    /// already has the part, and a copy resent after it delivered the first
+    /// reaches the recipient twice, since TP-RD only stops a duplicate the SC
+    /// still holds. A live service centre answered 52 s after its `202`.
+    /// `30..=3600`; see `ims::agent::sms_outbound`.
+    #[serde(default = "default_sms_rp_ack_timeout_sec")]
+    pub sms_rp_ack_timeout_sec: u64,
     /// Whether a line may carry a second call while it has one answered
     /// (specs/166, issue #217): a carrier call to the line rings the
     /// phone/PBX as a separate, waiting call, and a dial-out may use the
@@ -1343,6 +1381,7 @@ impl Default for VowifiConfig {
             sms_delivery_report: true,
             sms_report_pcscf_route: true,
             reg_rejected_cooldown_sec: DEFAULT_REG_REJECTED_COOLDOWN_SEC,
+            sms_rp_ack_timeout_sec: DEFAULT_SMS_RP_ACK_TIMEOUT_SEC,
             call_waiting: false,
             propagate_hold: true,
             respect_caller_privacy: true,
@@ -1462,6 +1501,10 @@ pub struct VolteConfig {
     /// Inherits `[vowifi]`'s value when the `[volte]` key is absent, like
     /// `sms_delivery_report` above; per line via `[[volte.line]]`.
     pub reg_rejected_cooldown_sec: u64,
+    /// The LTE counterpart to `VowifiConfig::sms_rp_ack_timeout_sec`.
+    /// Inherits `[vowifi]`'s value when the `[volte]` key is absent, like
+    /// `sms_delivery_report` above.
+    pub sms_rp_ack_timeout_sec: u64,
     /// The LTE counterpart to `VowifiConfig::call_waiting`. Inherits
     /// `[vowifi]`'s value when the `[volte]` key is absent; per line via
     /// `[[volte.line]]`.
@@ -1543,6 +1586,7 @@ impl Default for VolteConfig {
             sms_delivery_report: true,
             sms_report_pcscf_route: true,
             reg_rejected_cooldown_sec: DEFAULT_REG_REJECTED_COOLDOWN_SEC,
+            sms_rp_ack_timeout_sec: DEFAULT_SMS_RP_ACK_TIMEOUT_SEC,
             call_waiting: false,
             propagate_hold: true,
             respect_caller_privacy: true,
@@ -3921,6 +3965,44 @@ password = "s3cret"
         .expect_err("strict parsing")
         .to_string();
         assert!(err.contains("reg_rejected_cooldown_secs"), "{err}");
+    }
+
+    #[test]
+    fn sms_rp_ack_timeout_defaults_to_three_minutes_and_volte_inherits_it() {
+        let c = parse(MINIMAL_TOML);
+        assert_eq!(c.vowifi.sms_rp_ack_timeout_sec, 180);
+        assert_eq!(c.volte.sms_rp_ack_timeout_sec, 180);
+
+        let c = parse(&format!(
+            "{MINIMAL_TOML}\n[vowifi]\nsms_rp_ack_timeout_sec = 300\n"
+        ));
+        assert_eq!(c.vowifi.sms_rp_ack_timeout_sec, 300);
+        assert_eq!(c.volte.sms_rp_ack_timeout_sec, 300, "[volte] inherits");
+
+        let c = parse(&format!(
+            "{MINIMAL_TOML}\n[vowifi]\nsms_rp_ack_timeout_sec = 300\n\
+             [volte]\nsms_rp_ack_timeout_sec = 120\n"
+        ));
+        assert_eq!(c.vowifi.sms_rp_ack_timeout_sec, 300);
+        assert_eq!(c.volte.sms_rp_ack_timeout_sec, 120);
+    }
+
+    #[test]
+    fn an_out_of_range_sms_rp_ack_timeout_is_rejected_naming_the_key() {
+        for (section, value) in [
+            ("[vowifi]", 29),
+            ("[vowifi]", 3601),
+            ("[volte]", 3),
+            ("[volte]", 3601),
+        ] {
+            let err = try_parse(&format!(
+                "{MINIMAL_TOML}\n{section}\nsms_rp_ack_timeout_sec = {value}\n"
+            ))
+            .expect_err("out of range")
+            .to_string();
+            assert!(err.contains("sms_rp_ack_timeout_sec"), "{section}: {err}");
+            assert!(err.contains("30..=3600"), "{section}: {err}");
+        }
     }
 
     // ---- specs/166-ims-call-waiting (FR-001, FR-008, FR-021) ----

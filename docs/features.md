@@ -75,9 +75,30 @@ re-bridging audio the modem has already decoded.
 
 - Incoming SMS is read on all three paths, both over the IMS registration and by
   sweeping the modem's own storage. Both routes share one PDU decoder,
-  duplicates are suppressed, and multi-part messages are reassembled. The bridge
-  does not send SMS.
-- SQLite store: calls (caller ID, line, duration, outcome), SMS, card slots and
+  duplicates are suppressed, and multi-part messages are reassembled.
+- Outgoing SMS over IMS (VoWiFi and VoLTE lines), sent by the line's IMS
+  agent. Long texts are split into a concatenated message (GSM 7-bit, or UCS-2
+  when a character needs it). Each part is kept in memory and resent until the
+  service centre confirms it with an RP-ACK. A part the network has accepted
+  is given 3 min (`sms_rp_ack_timeout_sec`) for its RP-ACK before it is
+  resent, and a late RP-ACK to an earlier attempt still confirms it, because a
+  copy resent after the first was delivered reaches the recipient twice. The
+  service centre address is read from the SIM's EF_SMSP. Each part's TP-MR
+  continues the SIM's own counter (EF_SMSS), read at the line's first
+  registration; every new number is saved back to the SIM in the background,
+  retried (5 s doubling to 5 min) while the modem or reader cannot be
+  reached; with SMS switched off the counter is left alone. Today messages are
+  submitted from the web UI's line cards. `[sms].enabled = false` switches
+  sending off along with the rest of SMS. Each message is one row in the
+  store's `sms_outbox` table, with its outcome and how many parts were
+  confirmed, and the outcome is posted to the SMS Discord webhook like a
+  received text. With `[sms].request_status_reports` (off by default) the service centre's
+  delivery reports are collected per part, apart from the send status; once
+  every part is sent and a report has arrived, the SMS Outbox shows the
+  message in delivery, then delivered, partially delivered
+  (`n/N` parts), undelivered, or unknown when no report came in time, and
+  that outcome is posted to the SMS Discord webhook.
+- SQLite store: calls (caller ID, line, duration, outcome), received and sent SMS, card slots and
   per-slot network mode. sqlite-web is included for read-only browsing.
 - Discord webhooks: SMS as embeds, plus alerts for module/SIM lifecycle,
   registration loss, tunnel failure, missed calls, line discovery failure and Gm
@@ -85,8 +106,8 @@ re-bridging audio the modem has already decoded.
   and sends a recovery notice when the condition clears.
 - Prometheus metrics endpoint and a Grafana dashboard. See
   [observability.md](observability.md).
-- A read-only web UI for line health, calls, SMS, events and the loaded config.
-  Off by default. See [configuration.md](configuration.md#webui).
+- A web UI for line health, calls, SMS Inbox and SMS Outbox, events and the loaded config, with a
+  box on each IMS line's card to send an SMS from it. Off by default. See [configuration.md](configuration.md#webui).
 
 ## Operation
 

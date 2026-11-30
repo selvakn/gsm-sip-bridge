@@ -27,7 +27,7 @@ fn test_insert_sms_pending() {
 
     let count: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM sms WHERE forwarding_status = 'pending'",
+            "SELECT COUNT(*) FROM sms_inbox WHERE forwarding_status = 'pending'",
             [],
             |r| r.get(0),
         )
@@ -51,7 +51,7 @@ fn test_update_forwarding_to_sent() {
 
     let sms_id: i64 = conn
         .query_row(
-            "SELECT id FROM sms WHERE sender = '+15551234567'",
+            "SELECT id FROM sms_inbox WHERE sender = '+15551234567'",
             [],
             |r| r.get(0),
         )
@@ -67,7 +67,7 @@ fn test_update_forwarding_to_sent() {
 
     let status: String = conn
         .query_row(
-            "SELECT forwarding_status FROM sms WHERE id = ?1",
+            "SELECT forwarding_status FROM sms_inbox WHERE id = ?1",
             [sms_id],
             |r| r.get(0),
         )
@@ -101,7 +101,7 @@ fn test_update_forwarding_to_failed() {
 
     let (status, code): (String, Option<i32>) = conn
         .query_row(
-            "SELECT forwarding_status, discord_status_code FROM sms WHERE id = ?1",
+            "SELECT forwarding_status, discord_status_code FROM sms_inbox WHERE id = ?1",
             [sms_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -126,7 +126,7 @@ fn test_skipped_status() {
 
     let status: String = conn
         .query_row(
-            "SELECT forwarding_status FROM sms WHERE sender = '+15550001111'",
+            "SELECT forwarding_status FROM sms_inbox WHERE sender = '+15550001111'",
             [],
             |r| r.get(0),
         )

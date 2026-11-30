@@ -4,7 +4,9 @@
 use super::call::test_active_call;
 use super::hold::PhoneHoldState;
 use super::reinvite::tests::live_established;
-use super::{observability, watchdog, DispatchParams, LoopState};
+use super::sms_outbound::{Outbox, SharedOutbox};
+use super::sms_outbox_record::OutboxRecorder;
+use super::{observability, watchdog, DispatchParams, LoopState, ReportAcks};
 use crate::control::protocol::AgentKind;
 use crate::ims::carrier_leg::{CarrierLeg, Relabel};
 use crate::ims::sdp;
@@ -30,6 +32,9 @@ pub(super) struct Rig {
     status: Arc<Mutex<crate::ims::RegistrationStatus>>,
     dedupe: Arc<Mutex<Dedupe>>,
     reassembly: Arc<Mutex<Reassembly>>,
+    outbox: SharedOutbox,
+    outbox_record: OutboxRecorder,
+    report_acks: ReportAcks,
     obs: observability::AgentObservability,
     progress: Arc<watchdog::Progress>,
     pub(super) propagate_hold: bool,
@@ -79,6 +84,24 @@ impl Rig {
             status: Arc::new(Mutex::new(crate::ims::RegistrationStatus::default())),
             dedupe: Arc::new(Mutex::new(Dedupe::default())),
             reassembly: Arc::new(Mutex::new(Reassembly::default())),
+            // No SMS is submitted on this rig, so nothing is ever recorded.
+            outbox: Arc::new(Mutex::new(Outbox::new(
+                Duration::from_secs(crate::config::DEFAULT_SMS_RP_ACK_TIMEOUT_SEC),
+                crate::config::DEFAULT_SMS_OUTBOX_CAPACITY,
+            ))),
+            outbox_record: OutboxRecorder::from_parts(
+                "/nonexistent/ims-hold-test-store.db".into(),
+                "hold-test",
+                crate::store::Transport::Vowifi,
+                crate::store::sms_outbox::Forwarding {
+                    forward: false,
+                    retry_eligible: false,
+                },
+                "127.0.0.1:9".parse().unwrap(),
+                Duration::from_millis(100),
+                None,
+            ),
+            report_acks: ReportAcks::default(),
             obs,
             progress: Arc::new(watchdog::Progress::new("hold-test")),
             propagate_hold: true,
@@ -111,6 +134,9 @@ impl Rig {
             modem_lock: None,
             dedupe: &self.dedupe,
             reassembly: &self.reassembly,
+            outbox: &self.outbox,
+            outbox_record: &self.outbox_record,
+            report_acks: &self.report_acks,
             sms_delivery_report: true,
             sms_report_pcscf_route: true,
             originating_headers: Default::default(),

@@ -544,6 +544,11 @@ pub enum ObservedEvent {
         module: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         transport: Option<String>,
+        /// A received text, or the outcome of an SMS this bridge sent.
+        /// Absent from older agents, which only ever forwarded received
+        /// texts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direction: Option<crate::store::sms::SmsDirection>,
     },
     RegistrationAttempt {
         status: RegistrationStatus,

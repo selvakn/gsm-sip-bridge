@@ -60,7 +60,7 @@ fn test_concurrent_writes_via_single_connection() {
         .query_row("SELECT COUNT(*) FROM calls", [], |r| r.get(0))
         .unwrap();
     let sms_count: i64 = guard
-        .query_row("SELECT COUNT(*) FROM sms", [], |r| r.get(0))
+        .query_row("SELECT COUNT(*) FROM sms_inbox", [], |r| r.get(0))
         .unwrap();
     assert_eq!(call_count + sms_count, total_writes);
 }

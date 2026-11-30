@@ -23,11 +23,11 @@ Prometheus-compatible metrics are served at `http://<host>:9091/metrics`
 | `gsm_sip_bridge_modules_failed` | Gauge | Number of failed modules pending retry |
 | `gsm_sip_bridge_audio_errors_total` | Counter | Audio errors by module and type |
 | `gsm_sip_bridge_sms_received_total` | Counter | SMS messages received per module and **transport** |
-| `gsm_sip_bridge_sms_forwarded_total` | Counter | Discord forwarding outcomes per module, outcome, and **transport** |
+| `gsm_sip_bridge_sms_forwarded_total` | Counter | Discord forwarding outcomes per module, outcome, **transport** and **direction** (`inbound`: a received text; `outbound`: the outcome of an SMS sent from the web UI). Posts the supervisor makes for a send outcome nobody else did are counted too; they reach the daemon from the reporter `sms-delivery-sweep`, which also appears in `gsm_sip_bridge_agent_up` as `agent="supervisor"` and is not a line |
 | `gsm_sip_bridge_sms_db_writes_total` | Counter | SMS database write outcomes |
-| `gsm_sip_bridge_sms_undelivered` | Gauge | SMS Discord notifications not yet delivered, by `state` (`pending`, `failed`); read from the store on each scrape |
-| `gsm_sip_bridge_sms_abandoned` | Gauge | Notifications given up on after `[sms].retry_max_age_sec` |
-| `gsm_sip_bridge_sms_oldest_undelivered_age_seconds` | Gauge | Age of the oldest undelivered notification; `0` when none. Suggested alert: `> 7200` |
+| `gsm_sip_bridge_sms_undelivered` | Gauge | SMS Discord notifications not yet delivered, by `state` (`pending`, `failed`) and `direction` (`inbound`, `outbound`, as above); read from the store on each scrape. A sent SMS counts only once its outcome is known |
+| `gsm_sip_bridge_sms_abandoned` | Gauge | Notifications, of received texts and sent SMS outcomes together, given up on after `[sms].retry_max_age_sec` |
+| `gsm_sip_bridge_sms_oldest_undelivered_age_seconds` | Gauge | Age of the oldest undelivered notification of either kind; `0` when none. Suggested alert: `> 7200` |
 | `gsm_sip_bridge_store_writes_total` | Counter | All store writes by table and outcome |
 | `gsm_sip_bridge_store_queue_depth` | Gauge | Pending items for DB writer thread |
 | `gsm_sip_bridge_uptime_seconds` | Gauge | Process uptime in seconds |
@@ -458,7 +458,7 @@ serves a read-only browser for it at `http://localhost:8088`. For direct
 | `sip_destination` | SIP extension dialed (empty for missed/failed calls) |
 | `transport` | `cs` (circuit-switched) or `vowifi`. Rows written before this column existed were backfilled as `cs` — accurate by construction, since the VoWiFi path had never written a row before it existed. |
 
-**SMS table**:
+**sms_inbox table** (received SMS; called `sms` before schema v7):
 
 | Column | Description |
 |---|---|
@@ -468,6 +468,65 @@ serves a read-only browser for it at `http://localhost:8088`. For direct
 | `received_at` | ISO 8601 timestamp (UTC) |
 | `forwarding_status` | `pending`, `sent`, `failed`, or `skipped` |
 | `transport` | `cs` or `vowifi`, same semantics and backfill as the calls table |
+
+**sms_outbox table** (SMS sent from the web UI over IMS; one row per message, however many parts it was split into):
+
+| Column | Description |
+|---|---|
+| `id` | The message's id, returned by `POST /api/lines/{id}/sms` |
+| `module_id` | Line the message was sent from |
+| `destination` | Recipient number |
+| `body` | Message text as typed |
+| `created_at` | ISO 8601 timestamp (UTC) when the line queued it |
+| `transport` | `vowifi` or `volte` |
+| `parts_total` | Number of SMS parts it was split into |
+| `parts_sent` | Parts the service centre has confirmed with an RP-ACK; a part resent along the way counts once |
+| `send_status` | `queued` (held by the line's agent with no part sent yet: a line has at most 4 parts of all its messages out at once, so a message may wait behind earlier ones), `sending` (from its first part on), `sent` (every part confirmed) or `failed` (a part ran out of attempts, or the bridge or the line's agent restarted before the end: the bridge fails every message still `queued` or `sending` when it starts, so one on a line that does not come back is not left unfinished) |
+| `send_error` | Why it failed |
+| `completed_at` | ISO 8601 timestamp (UTC) of the outcome |
+| `forwarding_status` | Discord notification of the outcome: `pending`, `sent`, `failed`, `skipped` or `abandoned`, with the same retry columns as the sms_inbox table |
+| `delivery_status` | Delivery reports (`[sms].request_status_reports`): `NULL` when none was asked for, or when the service centre took no part of the message (set back once sending ends; the message shows its send outcome), `pending` until the first report on any part, `in_delivery` from it (also while later parts are still being sent; independent of `send_status`), then `delivered` (every part reported delivered), `undelivered` (no part delivered: every taken part reported a failure), `partially_delivered` (some parts delivered, the others failed or not reported in time) or `unknown` (no final report before every part's wait ran out) |
+| `parts_delivered` | Parts reported delivered, once `delivery_status` settled |
+| `delivery_settled_at` | ISO 8601 timestamp (UTC) when `delivery_status` settled; an unposted notification is `abandoned` counting from it |
+| `delivery_notice_status` | Discord notification of the settled outcome, posted by the line's agent (settled by a report) or the supervisor (by timeout, after a restart, or left over): `NULL` until it settles, then `pending`, `sent`, `failed`, `skipped` (no webhook, or SMS off) or `abandoned` (not posted `[sms].retry_max_age_sec` after it settled, only while `retry_enabled`) |
+| `delivery_notice_attempts` | Attempts to post it |
+| `delivery_notice_last_attempt` | Unix seconds of the last attempt |
+| `line_phone` | The sending line's own number as the carrier gave it at registration (`P-Associated-URI`) when the message was queued; the notifications' `Phone` field when the line has no configured `msisdn` |
+| `delivery_notice_claimed_until` | Unix seconds until which one poster holds the notification (the line's agent when it settled it, or the supervisor); the other leaves it alone until then |
+
+**sms_outbox_parts table** (one row per part of a sent SMS awaiting delivery reports, from when the part is first sent, so a report that overtakes its RP-ACK is still matched; only while its message's `delivery_status` is `pending` or `in_delivery`; the rows of a message are deleted when it settles):
+
+| Column | Description |
+|---|---|
+| `outbox_id` | The message's `sms_outbox.id` |
+| `part` | Part number, from 1 |
+| `tp_mr` | TP-Message-Reference the part was sent with; its report names it by this and the recipient |
+| `accepted_at` | Unix seconds when the service centre was known to have taken the part: its RP-ACK, or a report on it if that came first. `NULL` until then; a part never taken is not waited for |
+| `waiting_since` | Unix seconds the part's wait for its final report counts from: when it was first sent, then `accepted_at`, then its latest interim report |
+| `sent_at` | Unix seconds the part was first sent. A report whose service-centre timestamp is more than 2 hours before it is on an older message that used the same TP-MR, and is not matched to this part (this catches a first report that comes long after its message settled; a repeated report is caught by `sms_report_fingerprints`). `NULL` when not known (a row made by the RP-ACK, or a part taken before schema v9) |
+| `status` | `pending`, `delivered` or `undelivered` |
+| `tp_status` | TP-Status of the last report on the part (TS 23.040 §9.2.3.15), interim ones included |
+| `reported_at` | Unix seconds of its final report |
+
+**sms_report_fingerprints table** (schema v9; one row per final delivery report recorded, kept for `[sms].status_report_timeout_sec` after it was recorded, then deleted by the supervisor's pass). The service centre sends a report again when the bridge's RP-ACK to it is late or refused. A repeat is identical to the original in these four fields, while a report on a newer message that reused the TP-MR carries its own timestamp, so a report matching a row here is a repeat and is matched to no part, however much the line has sent since:
+
+| Column | Description |
+|---|---|
+| `module_id`, `transport` | The line |
+| `tp_mr` | TP-Message-Reference the report named |
+| `recipient` | The recipient as the report gave it |
+| `sc_timestamp` | The report's TP-SCTS (when the service centre took the part), Unix seconds |
+| `recorded_at` | Unix seconds when the report was recorded |
+
+**recent_sms view**: the 200 latest SMS of both tables, newest first.
+
+| Column | Description |
+|---|---|
+| `direction` | `inbound` (a row of `sms_inbox`) or `outbound` (a row of `sms_outbox`); `id` is unique only within its table |
+| `contact` | The sender of a received SMS, the recipient of a sent one |
+| `timestamp` | When it was received, or when the line queued it |
+
+The other columns (`id`, `module_id`, `body`, `transport` and the Discord notification columns) are those of the two tables.
 
 **card_slots table** (IMEI→slot mapping, persisted across restarts):
 

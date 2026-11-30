@@ -440,6 +440,7 @@ pub(crate) mod scripted {
                 imsi: "001010000000001".into(),
                 imei: "350000000000001".into(),
                 opened: Default::default(),
+                aid: Vec::new(),
             })
         }
     }
@@ -456,6 +457,7 @@ impl scripted::Sim {
             imsi: "001010000000001".into(),
             imei: "350000000000001".into(),
             opened: Default::default(),
+            aid: Vec::new(),
         }
     }
 }
@@ -598,6 +600,7 @@ mod tests {
                 imsi: "001010000000001".into(),
                 imei: "350000000000001".into(),
                 opened: Default::default(),
+                aid: Vec::new(),
             })
         });
         work.cancel();

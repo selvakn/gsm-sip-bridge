@@ -43,12 +43,15 @@ The bridge reads a single TOML configuration file specified via `--config`.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `enabled` | boolean | true | Disable SMS monitoring |
+| `enabled` | boolean | true | `false` switches SMS off: no monitoring or forwarding of received SMS, and no sending. The web UI then shows no box to send an SMS, `POST /api/lines/{id}/sms` answers `403 sms_disabled`, and each line's IMS agent refuses a send request from any other submitter |
 | `discord_webhook_url` | string | `""` | Supports `env:VAR` syntax |
 | `db_path` | string | `/var/lib/gsm-sip-bridge/store.db` | Store path |
 | `retry_enabled` | boolean | true | Retry Discord notifications that failed to deliver. `false` records the failure and never retries |
 | `retry_interval_sec` | integer | 3600 | Interval of the background retry sweep, per process that owns an SMS Discord client (range 60-86400) |
-| `retry_max_age_sec` | integer | 604800 | A text still undelivered this long after it was received is marked `abandoned` (range 3600-2592000) |
+| `retry_max_age_sec` | integer | 604800 | A notification still undelivered this long is marked `abandoned` and never posted: a received text counted from when it was received, a sent SMS's outcome from when its sending ended, its delivery outcome from when it settled. With `retry_enabled = false` nothing is abandoned: a failed post stays `failed` (range 3600-2592000) |
+| `outbox_capacity` | integer | 32 | How many SMS each VoWiFi or VoLTE line holds at once while sending them, queued or being sent. One more is refused, not queued: `POST /api/lines/{id}/sms` answers `422` with `<N> messages are already waiting to be confirmed on this line; try again later`. Each line's IMS agent has its own, so it is a limit per line, not for the whole bridge; however many messages wait, a line sends at most 4 parts at once (range 1-1024) |
+| `request_status_reports` | boolean | false | Ask the service centre for a delivery report (SMS-STATUS-REPORT, TS 23.040) on every part of an SMS the bridge sends, show the outcome in the SMS Outbox, and post it to `discord_webhook_url`. Not the same as `[vowifi]`/`[volte]` `sms_delivery_report`, which acknowledges an SMS the line *receives* |
+| `status_report_timeout_sec` | integer | 604800 | How long each part of a sent SMS waits for its final delivery report, restarted by every interim report on it; once every part still without one has waited this long, the message settles with what arrived (range 3600-2592000) |
 
 **Retry behaviour.** A text whose Discord post fails stays in the store as
 `failed` with the reason in `last_error`. Undelivered texts are re-posted
@@ -57,6 +60,93 @@ each retried notification is titled `[Late] SMS from …` and carries an
 `Originally received` field. Delivered texts are never re-sent. Texts that
 failed before this feature existed are not retried. Retry is on by default —
 upgrading changes behaviour for installs that never set these keys.
+
+**Sent SMS.** An SMS sent from the web UI is reported to the same webhook once
+its outcome is known: `SMS to … sent` when the service centre has confirmed
+every part, `SMS to … not sent` when it was given up, with `Parts sent` and
+`Parts total` fields (whole numbers, on every message) and the reason when it
+failed. The same keys govern it and the same retry applies (`[Late] SMS to …`,
+with an `Originally finished` field). Nothing is posted while the message is
+still queued or being sent.
+
+For a program reading the webhook instead of Discord, every notification has
+a `Category` field that says what it is, and the notifications of a sent SMS
+carry its id and outcome too. These values do not change with the wording of
+the title:
+
+| Field | Value |
+|---|---|
+| `Category` | `sms_received` for a received text, `sms_send` for a sent SMS's send outcome, `sms_delivery` for its delivery outcome below. A critical alert (`[alerts]`) has the same field with its own category, such as `registration_loss` |
+| `SMS ID` | `sms_send` and `sms_delivery`: the message's id, as the web UI's answer to the send gives it (`sms_outbox.id`), such as `7` |
+| `Status` | `sms_send`: `sent` or `failed`. `sms_delivery`: `delivered`, `partially_delivered`, `undelivered` or `unknown` |
+
+A retried post also has `Originally finished` (send) or `Originally settled`
+(delivery). The `Phone` field of every SMS notification, received or sent, is
+the line's configured `msisdn` or, without one, the number the carrier gave
+the line at registration (`P-Associated-URI`). For a sent SMS that number is
+recorded with the message when it is queued. A text received through the
+modem's own storage, where no number is known, gets the one the line last
+gave.
+
+**Delivery reports.** "Sent" means the service centre took every part, not
+that the recipient got them. With `request_status_reports` on (it is off by default),
+every part of a message asks the service centre for a report once it is delivered or
+given up on. Each part of a long message is a short message of its own to the
+network and gets its own report. A report is acknowledged to the service
+centre (its RP-ACK) only once it is recorded; one the store cannot record is
+not acknowledged, so the service centre sends it again. The store keeps the send status and the
+delivery status apart, and the SMS Outbox shows one status per message, chosen
+when it is read: `Queued` until its first part goes out, `Sending` while any
+part is still being sent, even if reports on the first parts of a long message
+have already arrived; then `Sent` (or `Not sent`) until a report arrives; then
+`In delivery`. Once the message is no longer being sent and every part the
+service centre took has its final report, it shows:
+
+- `Delivered`: every part delivered;
+- `Undelivered`: no part delivered;
+- `Partially delivered n/N`: `n` of the `N` parts delivered.
+
+Each part waits `status_report_timeout_sec` (7 days by default) for its final
+report, counted from when the service centre took it. An interim report (the
+service centre still trying) changes no outcome but starts that part's wait
+again. Once every part still without a final report has waited that long, the
+message shows `Unknown` if no final report arrived and `Partially delivered
+n/N` if some did. A part the service centre never took counts as not
+delivered. A message the service centre took no part of (given up, or
+interrupted by a restart, before any part was accepted) has no delivery
+outcome: it keeps showing `Not sent`, and no delivery notification is posted
+for it.
+
+The request is made per message when it is sent. Setting
+`request_status_reports = false` stops new messages asking for reports;
+messages already sent with it keep getting theirs. Not every operator sends reports
+over IMS, for every destination: no report means `Unknown`, not
+`Undelivered`.
+
+Each final outcome is posted to `discord_webhook_url` (`SMS to … delivered`,
+`partially delivered (n/N)`, `undelivered` or `delivery unknown`, with the
+same `SMS ID` as the send notification, and `Parts delivered` and `Parts total`
+as whole numbers on every message) whenever `enabled` is on and a webhook is
+set, like the other SMS notifications. That includes messages sent with
+`request_status_reports` on that settle after it was switched off.
+`In delivery` is not posted.
+
+An outcome settled by a report is posted by the line's agent straight away, as
+the send notification is. The bridge's supervisor checks every minute for
+messages whose wait is over and posts their outcome, and also posts what the
+line could not: an outcome it was handed but did not post within two minutes,
+and one settled while the bridge restarted. A failed post is retried by the
+supervisor every `retry_interval_sec` while `retry_enabled`, titled
+`[Late] SMS to …` with an `Originally settled` field, and given up
+(`abandoned`) `retry_max_age_sec` after the outcome. With `retry_enabled =
+false` a failed post is not retried and stays `failed`, as for the other SMS
+notifications.
+
+The SMS Outbox shows how the post of the delivery outcome went, beside the
+badge of the send notification, once the message has settled: `Forwarding
+report`, `Report forwarded`, `Report forward failed`, `Report forward
+abandoned`, or `Report not forwarded` when SMS or the webhook is off (not
+shown when the send notification was not forwarded either).
 
 ### `[alerts]`
 
@@ -104,7 +194,7 @@ category without one falls back to `[alerts].discord_webhook_url`. See
 
 ### `[webui]`
 
-The read-only management web UI. Off unless `enabled = true`. It shows one card per line (registration, tunnel, signal, calls in progress), call history, received SMS with a copy button for one-time codes, a timeline of alerts and recoveries, and the configuration the bridge started with, secrets redacted. It cannot place a call, send a message, restart a card or change anything: the only writes are login and logout.
+The management web UI. Off unless `enabled = true`. It shows one card per line (registration, tunnel, signal, calls in progress), call history, received SMS (SMS Inbox) with a copy button for one-time codes, sent SMS (SMS Outbox) with each message's outcome, a timeline of alerts and recoveries, and the configuration the bridge started with, secrets redacted. Each VoWiFi or VoLTE line's card also has a box to send an SMS from that line over IMS (`POST /api/lines/{id}/sms`); the line's IMS agent stores the message as one `sms_outbox` row, whose `id` the answer returns, splits a long text into parts and resends each part until the network confirms it. The request to the agent names the line too, and an agent serving another line refuses it (`502 wrong_line_agent`), so a stale line table cannot send from the wrong number. With `[sms].enabled = false` the box is not shown and the route answers `403 sms_disabled`. Apart from that it cannot place a call, restart a card or change anything: the only other writes are login and logout.
 
 ```toml
 [webui]
@@ -337,6 +427,7 @@ gets discovered/resolved.
 | `dpd_delay_sec` | integer | `120` | strongSwan engine only. Seconds with nothing received from the ePDG (inbound ESP included) before charon sends a dead-peer-detection request; `0` turns charon-initiated DPD off (the line still answers the ePDG's own). `0` or `10..=3600`. 120s is the Android IWLAN default. It was a fixed 30s until [#120](https://github.com/selvakn/gsm-sip-bridge/issues/120): with nothing else arriving, one DPD exchange every 30s gave the ePDG many chances to ignore one, and charon then tore down a working tunnel. Takes effect only with `supervisor_pcscf_probe` off, the default: that probe's traffic keeps DPD from ever firing. Ignored by the swu engine. Per deployment, not per line; takes effect when the container is recreated |
 | `underlay_guard` | boolean | `true` | strongSwan engine only. While the path from this host to a line's ePDG is down, the supervisor holds back the recoveries that are only inferred from the ePDG being unreachable: tearing the tunnel down for an unreachable or exhausted P-CSCF, a missing or stuck CHILD_SA, a stuck rekey or a stuck half-open IKE_SA, restarting the IMS agent for any of those, and re-initiating a lost IKE_SA beyond one attempt. The path counts as down when `ip route get` finds no route to the ePDG (confirmed on two checks at least 10s apart), or when the ePDG has left at least two retransmits unanswered with nothing received from it; one liveness check (a DPD, sent on demand) settles a doubt before any such recovery. A dead charon, a broken vici socket, a vanished tunnel interface and a missing namespace default route are never held. A hold ends as soon as the path returns, and at most 15 minutes after it began. `vowifi-status` shows it as `uplink:`, and the metrics `gsm_sip_bridge_vowifi_uplink_*` count it. `false` restores the previous behaviour; the half-open IKE_SA handling (a `CONNECTING` IKE_SA is left to charon while it is still retrying) always applies. Ignored by the swu engine. Per deployment, not per line; takes effect when the container is recreated |
 | `reg_rejected_cooldown_sec` | integer | `1800` | How long a reg-event NOTIFY reporting this line's registration `rejected` holds it off before one more attempt (specs/089, TS 24.229 §5.1.1.7). The network's own `retry-after` wins when it is longer. The cooldown never counts against the renewal-failure budget, so a network that keeps rejecting the line does not restart the agent; `vowifi-status` shows it as `rejection_cooldown`. Accepted range `60..=86400` — the floor stops a short value from turning a rejection into a re-registration loop. Overridable per `[[vowifi.line]]`; `[volte]` inherits it when its own key is unset |
+| `sms_rp_ack_timeout_sec` | integer | `180` | How long an SMS part this line sends waits for the service centre's RP-ACK once the network has accepted its `MESSAGE` (2xx), before the part is sent again. Longer than TR1M (45 s), which still bounds the wait for the SIP answer itself: the service centre already has the part, and a copy resent after it delivered the first reaches the recipient twice, because TP-RD only stops a duplicate it still holds. A live service centre has answered 52 s after its `202`. A late RP-ACK to an earlier attempt still confirms the part. `30..=3600` |
 | `call_waiting` | bool | `false` | Call waiting (specs/166): while a line has one answered call, a second carrier call rings the phone/PBX as a separate, waiting call (`180` with `Alert-Info: <urn:alert:service:call-waiting>`), and a dial-out may use the line's second slot when no line is idle. At most two calls per line; a third is refused `486 Busy Here`. Off keeps one call per line. The phone/PBX does its own hold, swap and three-way mix. Overridable per `[[vowifi.line]]`; `[volte]` inherits it when its own key is unset |
 | `propagate_hold` | bool | `true` | Pass a hold from the phone/PBX on to the carrier as a hold re-INVITE in the same direction (`sendonly` keeps the PBX's hold music flowing to the far party, `inactive` stops both), and resume it with the phone (specs/166). Applies to every IMS call, whether or not `call_waiting` is on. Off keeps a phone hold local. Overridable per `[[vowifi.line]]`; `[volte]` inherits it when unset |
 | `tunnel_engine` | enum | `strongswan` | `strongswan` or `swu` (specs/012-strongswan-epdg). **`swu` requires the full image** (`ghcr.io/selvakn/gsm-sip-bridge:<version>-swu`): the default slim image ships without the SWu/Python engine and fails fast at startup if this is set to `swu` (specs/033-slim-optional-swu-image) |
@@ -411,6 +502,7 @@ infrastructure with no config knob at all.
 | `sms_report_pcscf_route` | boolean | inherits `[vowifi].sms_report_pcscf_route` | Same meaning as `[vowifi]`'s field above. Inherits `[vowifi]`'s value when absent, settable independently |
 | `respect_caller_privacy` | boolean | inherits `[vowifi].respect_caller_privacy` | Same meaning as `[vowifi]`'s field above — the RFC 3325 `Privacy` header is a SIP/IMS-layer signal, not an access one. Inherits `[vowifi]`'s value when absent, settable independently, for the same upgrade-compatibility reason as `sms_delivery_report` above |
 | `reg_rejected_cooldown_sec` | integer | inherits `[vowifi].reg_rejected_cooldown_sec` | Same meaning as `[vowifi]`'s field above; `volte-status` shows it as `rejection_cooldown`. Inherits `[vowifi]`'s value when absent, `60..=86400` |
+| `sms_rp_ack_timeout_sec` | integer | inherits `[vowifi].sms_rp_ack_timeout_sec` | Same meaning as `[vowifi]`'s field above. Inherits `[vowifi]`'s value when absent, `30..=3600`. Not settable per line, in `[[vowifi.line]]` or `[[volte.line]]` |
 | `call_waiting` | bool | inherits `[vowifi].call_waiting` | Same meaning as `[vowifi]`'s field above. Inherits `[vowifi]`'s value when absent |
 | `propagate_hold` | bool | inherits `[vowifi].propagate_hold` | Same meaning as `[vowifi]`'s field above. Inherits `[vowifi]`'s value when absent |
 

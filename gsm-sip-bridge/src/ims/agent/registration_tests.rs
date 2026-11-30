@@ -775,7 +775,6 @@ fn an_answer_that_arrived_while_a_call_rang_is_honoured_even_after_timer_f() {
         .as_mut()
         .unwrap()
         .set_deadline(Instant::now() - Duration::from_secs(12));
-    rig.st.after_blocking_handler = true;
 
     assert_eq!(one_pass(&mut rig), Some(true));
 
@@ -800,7 +799,6 @@ fn without_an_answer_the_refresh_still_times_out_after_the_block() {
         .as_mut()
         .unwrap()
         .set_deadline(Instant::now() - Duration::from_secs(12));
-    rig.st.after_blocking_handler = true;
 
     assert_eq!(one_pass(&mut rig), None);
 
@@ -823,7 +821,6 @@ fn timers_are_not_judged_while_held_messages_wait() {
         .as_mut()
         .unwrap()
         .set_deadline(Instant::now() - Duration::from_secs(1));
-    rig.st.after_blocking_handler = true;
     let ctx = RefreshCtx {
         status: &rig.status,
         obs: &rig.obs,

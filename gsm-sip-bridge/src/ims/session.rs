@@ -363,7 +363,18 @@ pub(crate) fn register_checked(
     reg_cfg: &ImsRegisterConfig,
     rejected: &str,
 ) -> Result<super::RegisteredSession, RegisterFailure> {
-    let mut new_session = super::register_session(reg_cfg)?;
+    register_checked_with(reg_cfg, rejected, false)
+}
+
+/// [`register_checked`], also reading the SIM's SMS counter when
+/// `read_sms_counter` (`super::register_session_with`): the line's first
+/// registration.
+pub(crate) fn register_checked_with(
+    reg_cfg: &ImsRegisterConfig,
+    rejected: &str,
+    read_sms_counter: bool,
+) -> Result<super::RegisteredSession, RegisterFailure> {
+    let mut new_session = super::register_session_with(reg_cfg, read_sms_counter)?;
     if new_session.status != 200 {
         let status = new_session.status;
         let reason = new_session.reason.clone();
@@ -668,6 +679,7 @@ pub(crate) fn send_sms_delivery_report(
         content_type: "application/vnd.3gpp.sms",
         body: rp_ack,
         security_verify: session.security_verify(),
+        extra_headers: &[],
     });
     match session.transport_mut().and_then(|t| t.send_bytes(&msg)) {
         Ok(()) => {
@@ -687,6 +699,72 @@ pub(crate) fn send_sms_delivery_report(
                 ipsmgw = %ipsmgw_uri,
                 "failed to send the SMS delivery report; the network may redeliver this message"
             );
+            None
+        }
+    }
+}
+
+/// TS 24.341 §5.3.1.2: submit one short message — an RP-DATA wrapping an
+/// SMS-SUBMIT (`sms_pdu::build_rp_data_submit`) — in a `MESSAGE` addressed to
+/// the service centre.
+///
+/// The Request-URI and `To` name the SC. The specification prefers the SC's
+/// PSI when the UE has one; this bridge only knows the SC's E.164 number (from
+/// EF_SMSP), so it uses that as a `tel:` URI, which is the alternative the
+/// same clause allows. `Request-Disposition: no-fork` keeps the request from
+/// being forked to several contacts, and `P-Access-Network-Info` is the one
+/// every originating request carries (TS 24.229 §5.1.2A.1.1).
+///
+/// The route set is the delivery report's (`pcscf_route` as for
+/// [`send_sms_delivery_report`]): both are out-of-dialog `MESSAGE`s through
+/// our own P-CSCF and S-CSCF. Everything per-attempt — `Via`, `CSeq`,
+/// `Security-Verify` — is taken from `session` as it is now, so a
+/// retransmission after the registration was renewed carries the new
+/// association's values, never the old one's.
+///
+/// Returns the request's `Call-ID` when it was written, so the caller can
+/// match the network's SIP answer; `None` when the send failed.
+pub(crate) fn send_sms_submit(
+    session: &mut super::RegisteredSession,
+    smsc: &crate::ims::sms_codec::PhoneNumber,
+    rp_data: &[u8],
+    access_network_info: &str,
+    pcscf_route: bool,
+) -> Option<String> {
+    let impu = session
+        .default_impu()
+        .unwrap_or_else(|| format!("sip:{}", session.public_uri));
+    let route_headers = report_route_headers(session, pcscf_route);
+    let cseq = session.cseq;
+    session.cseq += 1;
+    let call_id = random_hex(8);
+    let target = smsc.tel_uri();
+    let msg = build_message(&MessageRequest {
+        target_uri: &target,
+        impu: &impu,
+        route_headers: &route_headers,
+        local_addr: session.local_addr,
+        transport: if session.use_tcp { "TCP" } else { "UDP" },
+        call_id: &call_id,
+        in_reply_to: None,
+        from_tag: &random_hex(4),
+        branch: &format!("z9hG4bK{}", random_hex(6)),
+        cseq,
+        content_type: "application/vnd.3gpp.sms",
+        body: rp_data,
+        security_verify: session.security_verify(),
+        extra_headers: &[
+            ("Request-Disposition", "no-fork"),
+            ("P-Access-Network-Info", access_network_info),
+        ],
+    });
+    match session.transport_mut().and_then(|t| t.send_bytes(&msg)) {
+        Ok(()) => {
+            tracing::debug!(smsc = %target, submit_call_id = %call_id, "sent an SMS-SUBMIT MESSAGE");
+            Some(call_id)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, smsc = %target, "failed to send an SMS-SUBMIT MESSAGE");
             None
         }
     }

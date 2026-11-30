@@ -5,6 +5,7 @@
 use gsm_sip_bridge::metrics::server;
 use gsm_sip_bridge::store::schema::init_schema;
 use gsm_sip_bridge::store::sms::{insert_sms, SmsRecord};
+use gsm_sip_bridge::store::sms_outbox::{self, Completion, Forwarding, NewOutboxSms, SendStatus};
 use gsm_sip_bridge::store::Transport;
 use rusqlite::Connection;
 use std::process::Command;
@@ -39,9 +40,60 @@ fn seed(path: &std::path::Path) {
         )
         .unwrap();
         conn.execute(
-            "UPDATE sms SET forwarding_status=?1, first_seen_at=?2, claimed_until=NULL, \
+            "UPDATE sms_inbox SET forwarding_status=?1, first_seen_at=?2, claimed_until=NULL, \
              last_error=CASE WHEN ?1 IN ('failed','abandoned') THEN 'unreachable' END WHERE id=?3",
             rusqlite::params![status, now - age, conn.last_insert_rowid()],
+        )
+        .unwrap();
+    }
+    seed_outbox(&conn, now);
+}
+
+/// Sent SMS (`sms_outbox`): one whose outcome notification failed 10 min ago,
+/// one delivered, and one still being sent, which has nothing to deliver yet.
+fn seed_outbox(conn: &Connection, now: i64) {
+    let on = Forwarding {
+        forward: true,
+        retry_eligible: true,
+    };
+    for (notification, outcome) in [
+        ("failed", Some(SendStatus::Failed)),
+        ("sent", Some(SendStatus::Sent)),
+        ("pending", None),
+    ] {
+        let id = sms_outbox::insert(
+            conn,
+            &NewOutboxSms {
+                module_id: "line-2".into(),
+                destination: "+919000000002".into(),
+                body: SECRET_BODY.into(),
+                created_at: "2026-03-09T00:00:00Z".into(),
+                transport: Transport::Volte,
+                parts_total: 2,
+                forwarding: on,
+                status_reports: false,
+                line_phone: None,
+            },
+        )
+        .unwrap();
+        let Some(status) = outcome else { continue };
+        sms_outbox::finish(
+            conn,
+            &Completion {
+                id,
+                status,
+                parts_sent: 1,
+                error: None,
+                completed_at: "2026-03-09T00:01:00Z".into(),
+                forwarding: on,
+            },
+            now - 600,
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE sms_outbox SET forwarding_status = ?1, claimed_until = NULL, \
+             last_error = CASE WHEN ?1 = 'failed' THEN 'rejected:400' END WHERE id = ?2",
+            rusqlite::params![notification, id],
         )
         .unwrap();
     }
@@ -87,12 +139,21 @@ fn sms_status_reports_counts_and_never_prints_bodies() {
         String::from_utf8_lossy(&out.stderr)
     );
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("delivered: 2"), "{text}");
-    assert!(text.contains("pending: 1"), "{text}");
-    assert!(text.contains("failed: 1"), "{text}");
-    assert!(text.contains("abandoned: 1"), "{text}");
+    assert!(
+        text.contains("  delivered: 3   pending: 1   failed: 2   abandoned: 1"),
+        "the totals count both kinds: {text}"
+    );
+    assert!(
+        text.contains("received SMS:      delivered: 2   pending: 1   failed: 1   abandoned: 1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("sent SMS outcomes: delivered: 1   pending: 0   failed: 1   abandoned: 0"),
+        "a message still being sent is not counted: {text}"
+    );
     assert!(text.contains("oldest undelivered: 1h 0m"), "{text}");
     assert!(text.contains("unreachable"), "{text}");
+    assert!(text.contains("rejected:400"), "{text}");
     assert!(!text.contains(SECRET_BODY));
 
     let out = run_cli(&cfg, &["--json"]);
@@ -100,9 +161,20 @@ fn sms_status_reports_counts_and_never_prints_bodies() {
     let raw = String::from_utf8_lossy(&out.stdout);
     assert!(!raw.contains(SECRET_BODY));
     let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(v["counts"]["sent"], 2);
-    assert_eq!(v["counts"]["failed"], 1);
-    assert_eq!(v["rows"].as_array().unwrap().len(), 3);
+    assert_eq!(v["counts"]["sent"], 3);
+    assert_eq!(v["counts"]["failed"], 2);
+    assert_eq!(v["by_direction"]["inbound"]["failed"], 1);
+    assert_eq!(v["by_direction"]["outbound"]["failed"], 1);
+    assert_eq!(v["by_direction"]["outbound"]["sent"], 1);
+    let rows = v["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    let outbound: Vec<_> = rows
+        .iter()
+        .filter(|r| r["direction"] == "outbound")
+        .collect();
+    assert_eq!(outbound.len(), 1);
+    assert_eq!(outbound[0]["sender"], "+919000000002", "the recipient");
+    assert_eq!(outbound[0]["status"], "failed");
     let age = v["oldest_undelivered_age_sec"].as_i64().unwrap();
     assert!((3_600..3_700).contains(&age), "{age}");
 }
@@ -141,11 +213,17 @@ async fn metrics_expose_the_same_state() {
     }
     task.abort();
 
-    assert!(
-        body.contains("gsm_sip_bridge_sms_undelivered{state=\"failed\"} 1"),
-        "{body}"
-    );
-    assert!(body.contains("gsm_sip_bridge_sms_undelivered{state=\"pending\"} 1"));
+    for (series, value) in [
+        ("{direction=\"inbound\",state=\"failed\"}", 1),
+        ("{direction=\"inbound\",state=\"pending\"}", 1),
+        ("{direction=\"outbound\",state=\"failed\"}", 1),
+        ("{direction=\"outbound\",state=\"pending\"}", 0),
+    ] {
+        assert!(
+            body.contains(&format!("gsm_sip_bridge_sms_undelivered{series} {value}")),
+            "{series}: {body}"
+        );
+    }
     assert!(body.contains("gsm_sip_bridge_sms_abandoned 1"));
     let age_line = body
         .lines()

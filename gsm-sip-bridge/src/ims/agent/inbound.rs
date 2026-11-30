@@ -2133,10 +2133,12 @@ mod tests {
         SipRequest::try_parse(raw.as_bytes()).unwrap().unwrap().0
     }
 
-    /// Records the second calls the wait hands to the dispatch loop.
+    /// Records what the wait hands to the dispatch loop: second calls, which
+    /// it declines busy, and every other request it serves.
     #[derive(Default)]
     struct BusyLoop {
         declined: Vec<String>,
+        served: Vec<String>,
     }
     impl RingService for BusyLoop {
         fn answer(
@@ -2151,6 +2153,119 @@ mod tests {
             self.declined
                 .push(invite.header("Call-ID").unwrap_or_default().to_string());
         }
+        fn serve(
+            &mut self,
+            _session: &mut crate::ims::RegisteredSession,
+            req: &SipRequest,
+            sink: &SipSink,
+        ) {
+            if req.method == "INVITE" {
+                self.decline_busy(req, sink);
+                return;
+            }
+            self.served
+                .push(req.header("Call-ID").unwrap_or_default().to_string());
+        }
+    }
+
+    /// A `MESSAGE` from the service centre, such as its RP-ACK to an SMS this
+    /// line sent.
+    fn message_request(call_id: &str) -> SipRequest {
+        let raw = format!(
+            "MESSAGE sip:me@10.0.0.9:5060 SIP/2.0\r\n\
+             Via: SIP/2.0/UDP 10.1.1.1:5067;branch=z9hG4bKmsg\r\n\
+             From: <sip:smsc@ims.example>;tag=s\r\nTo: <sip:me@ims.example>\r\n\
+             Call-ID: {call_id}\r\nCSeq: 1 MESSAGE\r\n\
+             Content-Type: application/vnd.3gpp.sms\r\nContent-Length: 2\r\n\r\n\x03\x07"
+        );
+        SipRequest::try_parse(raw.as_bytes()).unwrap().unwrap().0
+    }
+
+    /// The review finding: a `MESSAGE` that reaches either wait while a call
+    /// is being set up, such as the RP-ACK to a part this line sent, goes to
+    /// the dispatch loop's handler, not into the wait's "ignored" branch,
+    /// where it was lost for good. So does any other request outside the
+    /// ringing call's dialog, an `OPTIONS` among them.
+    #[test]
+    fn a_message_that_arrives_while_a_call_is_set_up_goes_to_the_loop() {
+        let (carrier, sink) = carrier_with_sink();
+        let (sip_tx, sip_rx) = mpsc::channel::<(SipMessage, SipSink)>();
+        let (ctrl_tx, ctrl_rx) = mpsc::channel::<ControlMessage>();
+        let mut options = second_invite("opt");
+        options.method = "OPTIONS".into();
+        let mut session =
+            crate::ims::test_session_with_sa(None, carrier.local_addr().unwrap(), None);
+        let mut busy = BusyLoop::default();
+        let req = invite_with_headers("From: <sip:+919000000000@ims.example>;tag=abc\r\n");
+
+        // While the PBX rings ...
+        sip_tx
+            .send((SipMessage::Request(message_request("m1")), sink.clone()))
+            .unwrap();
+        sip_tx
+            .send((SipMessage::Request(options.clone()), sink.clone()))
+            .unwrap();
+        ctrl_tx
+            .send(ControlMessage::CallAnswered {
+                call_id: "c1".into(),
+            })
+            .unwrap();
+        let mut held = HeldMessages::new(&sip_tx, false);
+        let outcome = await_pbx_answer(
+            "c1",
+            &ctrl_rx,
+            &sip_rx,
+            &req,
+            "tag",
+            "<sip:me@10.0.0.9>",
+            false,
+            &sink,
+            None,
+            &mut held,
+            Some(RingWork {
+                service: &mut busy,
+                session: &mut session,
+            }),
+        )
+        .unwrap();
+        drop(held);
+        assert!(matches!(outcome, RingOutcome::Answered));
+        assert_eq!(
+            busy.served,
+            ["m1", "opt"],
+            "the ring wait hands them to the loop"
+        );
+
+        // ... and while an offerless call awaits its ACK.
+        sip_tx
+            .send((SipMessage::Request(message_request("m2")), sink.clone()))
+            .unwrap();
+        sip_tx
+            .send((SipMessage::Request(options), sink.clone()))
+            .unwrap();
+        sip_tx
+            .send((SipMessage::Request(ack_for_first_call("tag")), sink.clone()))
+            .unwrap();
+        let mut held = HeldMessages::new(&sip_tx, false);
+        let waited = await_offerless_ack(
+            &req,
+            "c1",
+            "tag",
+            &sip_rx,
+            &mut held,
+            &mut session,
+            Some(&mut busy),
+            Duration::from_secs(2),
+        );
+        drop(held);
+        assert_eq!(waited, AckWait::Ack(None));
+        assert_eq!(
+            busy.served,
+            ["m1", "opt", "m2", "opt"],
+            "the ACK wait hands them to the loop"
+        );
+        assert!(busy.declined.is_empty());
+        assert!(sip_rx.try_recv().is_err(), "nothing is left over");
     }
 
     /// Every request of the call being set up stays the wait's; anything

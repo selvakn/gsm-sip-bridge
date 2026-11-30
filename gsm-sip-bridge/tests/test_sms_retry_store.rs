@@ -47,7 +47,7 @@ fn add(conn: &Connection, status: &str, eligible: bool, received_at: &str) -> i6
 /// Makes a row look like it failed `age_secs` ago with no live lease.
 fn settle(conn: &Connection, id: i64, status: &str, age_secs: i64) {
     conn.execute(
-        "UPDATE sms SET forwarding_status = ?1, claimed_until = NULL, first_seen_at = ?2 WHERE id = ?3",
+        "UPDATE sms_inbox SET forwarding_status = ?1, claimed_until = NULL, first_seen_at = ?2 WHERE id = ?3",
         rusqlite::params![status, NOW - age_secs, id],
     )
     .unwrap();
@@ -85,16 +85,18 @@ fn a_v4_database_migrates_with_every_row_history_only() {
 
     init_schema(&conn).unwrap();
 
-    assert_eq!(version(&conn), "6");
+    assert_eq!(version(&conn), "9");
     let (n, eligible): (i64, i64) = conn
-        .query_row("SELECT COUNT(*), SUM(retry_eligible) FROM sms", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
+        .query_row(
+            "SELECT COUNT(*), SUM(retry_eligible) FROM sms_inbox",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .unwrap();
     assert_eq!((n, eligible), (4, 0));
     let code: i64 = conn
         .query_row(
-            "SELECT discord_status_code FROM sms WHERE body='b'",
+            "SELECT discord_status_code FROM sms_inbox WHERE body='b'",
             [],
             |r| r.get(0),
         )
@@ -110,9 +112,9 @@ fn a_v4_database_migrates_with_every_row_history_only() {
 fn a_fresh_database_is_current_and_init_is_idempotent() {
     let dir = tempfile::tempdir().unwrap();
     let conn = fresh(&dir);
-    assert_eq!(version(&conn), "6");
+    assert_eq!(version(&conn), "9");
     init_schema(&conn).unwrap();
-    assert_eq!(version(&conn), "6");
+    assert_eq!(version(&conn), "9");
 }
 
 #[test]
@@ -122,9 +124,11 @@ fn the_status_check_accepts_abandoned() {
     let id = add(&conn, "pending", true, "t1");
     settle(&conn, id, "abandoned", 0);
     let s: String = conn
-        .query_row("SELECT forwarding_status FROM sms WHERE id=?1", [id], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT forwarding_status FROM sms_inbox WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(s, "abandoned");
 }
@@ -173,9 +177,11 @@ fn a_live_lease_blocks_a_claim_and_an_expired_one_does_not() {
     assert!(claim_for_retry(&conn, id, NOW + 121, 120).unwrap());
 
     let attempts: i64 = conn
-        .query_row("SELECT attempt_count FROM sms WHERE id=?1", [id], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT attempt_count FROM sms_inbox WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )
         .unwrap();
     // One from the insert (first attempt) plus the two successful claims.
     assert_eq!(attempts, 3);
@@ -236,9 +242,11 @@ fn abandon_expired_flips_only_old_unleased_rows() {
 
     assert_eq!(abandon_expired(&conn, NOW, 500).unwrap(), 1);
     let status = |id: i64| -> String {
-        conn.query_row("SELECT forwarding_status FROM sms WHERE id=?1", [id], |r| {
-            r.get(0)
-        })
+        conn.query_row(
+            "SELECT forwarding_status FROM sms_inbox WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )
         .unwrap()
     };
     assert_eq!(status(old), "abandoned");
@@ -254,7 +262,7 @@ fn mark_failed_keeps_the_category_and_mark_sent_clears_it() {
     mark_failed(&conn, id, "http_500", Some(500)).unwrap();
     let (st, err, lease): (String, Option<String>, Option<i64>) = conn
         .query_row(
-            "SELECT forwarding_status, last_error, claimed_until FROM sms WHERE id=?1",
+            "SELECT forwarding_status, last_error, claimed_until FROM sms_inbox WHERE id=?1",
             [id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
@@ -269,7 +277,7 @@ fn mark_failed_keeps_the_category_and_mark_sent_clears_it() {
     mark_failed(&conn, id, "timeout", None).unwrap();
     let (st, err): (String, Option<String>) = conn
         .query_row(
-            "SELECT forwarding_status, last_error FROM sms WHERE id=?1",
+            "SELECT forwarding_status, last_error FROM sms_inbox WHERE id=?1",
             [id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -353,9 +361,9 @@ fn a_failed_migration_rolls_back_and_can_be_retried() {
 
     conn.execute_batch("DROP TABLE sms_v5").unwrap();
     init_schema(&conn).unwrap();
-    assert_eq!(version(&conn), "6");
+    assert_eq!(version(&conn), "9");
     let n: i64 = conn
-        .query_row("SELECT COUNT(*) FROM sms", [], |r| r.get(0))
+        .query_row("SELECT COUNT(*) FROM sms_inbox", [], |r| r.get(0))
         .unwrap();
     assert_eq!(n, 1);
 }

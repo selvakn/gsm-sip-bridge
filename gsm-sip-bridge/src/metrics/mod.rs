@@ -275,7 +275,9 @@ pub static SMS_FORWARDED_TOTAL: Lazy<CounterVec> = Lazy::new(|| {
             "gsm_sip_bridge_sms_forwarded_total",
             "Discord forwarding outcomes"
         ),
-        &["module", "outcome", "transport"]
+        // `direction`: `inbound` for a received text, `outbound` for the
+        // outcome of an SMS this bridge sent.
+        &["module", "outcome", "transport", "direction"]
     )
     .unwrap()
 });
@@ -289,7 +291,7 @@ pub static SMS_UNDELIVERED: Lazy<GaugeVec> = Lazy::new(|| {
             "gsm_sip_bridge_sms_undelivered",
             "SMS Discord notifications not yet delivered"
         ),
-        &["state"]
+        &["state", "direction"]
     )
     .unwrap()
 });

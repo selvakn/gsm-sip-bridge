@@ -1,8 +1,11 @@
-//! Read-only management web UI (specs/122-management-webui).
+//! Management web UI (specs/122-management-webui).
 //!
 //! A second, authenticated HTTP listener (off unless `[webui].enabled`) that
-//! serves a small embedded single-page app and a JSON API. Nothing here can
-//! change state: the only non-GET routes are login and logout.
+//! serves a small embedded single-page app and a JSON API. It changes no
+//! bridge state. The non-GET routes are login, logout, and sending an SMS
+//! from an IMS line ([`sms_send`]), which hands the message to that line's
+//! agent. The session cookie is `SameSite=Strict` and that route only accepts
+//! a JSON body, so another site cannot make a signed-in browser post one.
 
 pub mod api;
 pub mod auth;
@@ -10,6 +13,7 @@ pub mod config_view;
 pub mod lines;
 pub mod queries;
 pub mod signal;
+pub mod sms_send;
 
 use crate::config::secret::Secret;
 use crate::config::LoadedConfig;
@@ -145,6 +149,8 @@ pub fn router(state: WebuiState) -> Router {
         .route("/api/logout", post(auth::logout))
         .route("/api/overview", get(api::overview))
         .route("/api/sms", get(api::sms))
+        .route("/api/sms/outbox", get(api::sms_outbox))
+        .route("/api/lines/{id}/sms", post(api::send_sms))
         .route("/api/events", get(api::events))
         .route("/api/config", get(api::config))
         .route("/api/calls", get(api::calls))

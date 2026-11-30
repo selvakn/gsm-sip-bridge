@@ -1,9 +1,10 @@
 //! `sms-status`: read-only report of SMS Discord delivery state
-//! (specs/121-sms-alert-retry, contracts/cli.md).
+//! (specs/121-sms-alert-retry, contracts/cli.md): received texts and the
+//! outcomes of sent SMS (`sms_outbox`).
 
 use crate::cli::Cli;
 use crate::config::load_config;
-use crate::store::sms::{summary, SmsDeliverySummary};
+use crate::store::sms::{summary, SmsDeliveryCounts, SmsDeliverySummary, SmsDirection};
 use rusqlite::{Connection, OpenFlags};
 use std::process::ExitCode;
 
@@ -64,12 +65,25 @@ fn at(ts: Option<i64>) -> String {
         .unwrap_or_else(|| "-".into())
 }
 
+fn counts_line(c: &SmsDeliveryCounts) -> String {
+    format!(
+        "delivered: {}   pending: {}   failed: {}   abandoned: {}   skipped: {}",
+        c.sent, c.pending, c.failed, c.abandoned, c.skipped
+    )
+}
+
 pub fn render(s: &SmsDeliverySummary, _now: i64) -> String {
     let c = &s.counts;
-    let mut out = format!(
-        "SMS Discord delivery\n  delivered: {}   pending: {}   failed: {}   abandoned: {}   skipped: {}\n",
-        c.sent, c.pending, c.failed, c.abandoned, c.skipped
-    );
+    let mut out = format!("SMS Discord delivery\n  {}\n", counts_line(c));
+    // The split only once a sent SMS has a notification, so an install that
+    // never sends sees the report it always did.
+    if s.has_outbound() {
+        out.push_str(&format!(
+            "    received SMS:      {}\n    sent SMS outcomes: {}\n",
+            counts_line(&s.by_direction.inbound),
+            counts_line(&s.by_direction.outbound)
+        ));
+    }
     if c.legacy_failed > 0 {
         out.push_str(&format!(
             "  failed before retry existed (never retried): {}\n",
@@ -85,11 +99,16 @@ pub fn render(s: &SmsDeliverySummary, _now: i64) -> String {
             "\nUndelivered / abandoned (newest first, max {}):\n",
             crate::store::sms::SUMMARY_ROW_LIMIT
         ));
-        out.push_str("  id   module   transport  received_at           status     attempts  last_attempt      last_error\n");
+        out.push_str("  id   kind      module   transport  at                    status     attempts  last_attempt      last_error\n");
         for r in &s.rows {
+            let kind = match r.direction {
+                SmsDirection::Inbound => "received",
+                SmsDirection::Outbound => "sent",
+            };
             out.push_str(&format!(
-                "  {}  {}  {}  {}  {}  {}  {}  {}\n",
+                "  {}  {}  {}  {}  {}  {}  {}  {}  {}\n",
                 r.id,
+                kind,
                 r.module_id,
                 r.transport,
                 r.received_at,

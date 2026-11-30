@@ -62,14 +62,14 @@ fn seed(f: &Fixture) -> gsm_sip_bridge::store::StoreHandle {
     ] {
         tx.send(StoreCommand::InsertSms(record)).unwrap();
     }
-    wait_for_rows(&f.db_path, "sms", 5);
+    wait_for_rows(&f.db_path, "sms_inbox", 5);
     store
 }
 
 fn statuses(f: &Fixture) -> Vec<(i64, String)> {
     let conn = rusqlite::Connection::open(&f.db_path).unwrap();
     let mut stmt = conn
-        .prepare("SELECT id, forwarding_status FROM sms ORDER BY id")
+        .prepare("SELECT id, forwarding_status FROM sms_inbox ORDER BY id")
         .unwrap();
     stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap()
@@ -161,7 +161,10 @@ async fn a_hostile_body_and_an_injection_attempt_are_inert() {
     );
 
     let (status, _) = f
-        .get_json(&cookie, "/api/sms?q=x%27%3B%20DROP%20TABLE%20sms%3B%20--")
+        .get_json(
+            &cookie,
+            "/api/sms?q=x%27%3B%20DROP%20TABLE%20sms_inbox%3B%20--",
+        )
         .await;
     assert_eq!(status, 200);
     let (_, still) = f.get_json(&cookie, "/api/sms").await;
@@ -194,4 +197,159 @@ async fn an_unreadable_store_fails_sms_but_not_the_overview() {
 
     let (status, _) = f.get_json(&cookie, "/api/overview").await;
     assert_eq!(status, 200, "the overview does not depend on the store");
+}
+
+// ------------------------------------------------------------- outbox --
+
+/// Three sent messages: a two-part one still sending with one part confirmed,
+/// a one-part one sent, a three-part one given up after two parts.
+fn seed_outbox(f: &Fixture) -> gsm_sip_bridge::store::StoreHandle {
+    use gsm_sip_bridge::store::sms_outbox::{
+        self, Completion, Forwarding, NewOutboxSms, SendStatus,
+    };
+    let store = open_store(&f.db_path);
+    let conn = rusqlite::Connection::open(&f.db_path).unwrap();
+    let on = Forwarding {
+        forward: true,
+        retry_eligible: true,
+    };
+    let mut ids = Vec::new();
+    for (module, to, body, at, parts) in [
+        (
+            "line-a",
+            "+919000000001",
+            "first, still sending",
+            "2026-11-16T10:00:00+00:00",
+            2,
+        ),
+        (
+            "line-a",
+            "+919000000002",
+            "second, sent",
+            "2026-11-16T10:01:00+00:00",
+            1,
+        ),
+        (
+            "line-b",
+            "+919000000001",
+            "third, given up",
+            "2026-11-16T10:02:00+00:00",
+            3,
+        ),
+    ] {
+        ids.push(
+            sms_outbox::insert(
+                &conn,
+                &NewOutboxSms {
+                    module_id: module.into(),
+                    destination: to.into(),
+                    body: body.into(),
+                    created_at: at.into(),
+                    transport: Transport::Volte,
+                    parts_total: parts,
+                    forwarding: on,
+                    status_reports: false,
+                    line_phone: None,
+                },
+            )
+            .unwrap(),
+        );
+    }
+    sms_outbox::mark_sending(&conn, ids[0]).unwrap();
+    sms_outbox::record_progress(&conn, ids[0], 1).unwrap();
+    for (id, status, sent, error) in [
+        (ids[1], SendStatus::Sent, 1, None),
+        (ids[2], SendStatus::Failed, 2, Some("part 3/3: refused")),
+    ] {
+        sms_outbox::finish(
+            &conn,
+            &Completion {
+                id,
+                status,
+                parts_sent: sent,
+                error: error.map(str::to_string),
+                completed_at: "2026-11-16T10:05:00+00:00".into(),
+                forwarding: on,
+            },
+            1_800_000_000,
+        )
+        .unwrap();
+    }
+    // The failed one asked for delivery reports, one of its parts arrived,
+    // and posting that outcome failed.
+    conn.execute(
+        "UPDATE sms_outbox SET delivery_status = 'partially_delivered', parts_delivered = 1, \
+             delivery_notice_status = 'failed' \
+         WHERE id = ?1",
+        [ids[2]],
+    )
+    .unwrap();
+    store
+}
+
+#[tokio::test]
+async fn the_outbox_lists_one_row_per_message_with_its_status_and_parts() {
+    let f = Fixture::start("").await;
+    let _store = seed_outbox(&f);
+    let cookie = f.login().await;
+
+    let (status, body) = f.get_json(&cookie, "/api/sms/outbox").await;
+    assert_eq!(status, 200);
+    assert_eq!(body["total"], 3);
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(items[0]["body"], "third, given up", "newest first");
+    assert_eq!(items[0]["send_status"], "failed");
+    assert_eq!(items[0]["send_error"], "part 3/3: refused");
+    assert_eq!(items[0]["parts_sent"], 2);
+    assert_eq!(items[0]["parts_total"], 3);
+    assert_eq!(items[0]["forwarding_status"], "pending");
+    assert_eq!(items[0]["delivery_status"], "partially_delivered");
+    assert_eq!(items[0]["parts_delivered"], 1);
+    assert_eq!(
+        items[0]["status"], "partially_delivered",
+        "a delivery report says more than the send outcome"
+    );
+    assert_eq!(items[0]["delivery_notice_status"], "failed");
+    assert!(
+        items[1]["delivery_notice_status"].is_null(),
+        "no delivery outcome to post"
+    );
+    assert_eq!(items[1]["status"], "sent");
+    assert_eq!(items[2]["status"], "sending");
+    assert_eq!(items[1]["send_status"], "sent");
+    assert!(
+        items[1]["delivery_status"].is_null(),
+        "sent without asking for a report"
+    );
+    assert_eq!(items[1]["parts_total"], 1);
+    assert_eq!(items[2]["send_status"], "sending");
+    assert_eq!(items[2]["parts_sent"], 1);
+    assert!(items[2]["completed_at"].is_null());
+
+    let (_, by_line) = f.get_json(&cookie, "/api/sms/outbox?line=line-a").await;
+    assert_eq!(by_line["total"], 2);
+    let (_, by_number) = f
+        .get_json(&cookie, "/api/sms/outbox?q=%2B919000000001")
+        .await;
+    assert_eq!(by_number["total"], 2, "q matches the recipient");
+    let (_, by_text) = f.get_json(&cookie, "/api/sms/outbox?q=SENT").await;
+    assert_eq!(by_text["total"], 1, "and the text, case-insensitively");
+    let (_, paged) = f
+        .get_json(&cookie, "/api/sms/outbox?per_page=1&page=3")
+        .await;
+    assert_eq!(paged["items"][0]["body"], "first, still sending");
+
+    // The inbox is a different list.
+    let (_, inbox) = f.get_json(&cookie, "/api/sms").await;
+    assert_eq!(inbox["total"], 0);
+}
+
+#[tokio::test]
+async fn an_unreadable_store_fails_the_outbox_too() {
+    let f =
+        Fixture::start_with_db("[cs]\nenabled = false\n", Some("/nonexistent/dir/store.db")).await;
+    let cookie = f.login().await;
+    let (status, body) = f.get_json(&cookie, "/api/sms/outbox").await;
+    assert_eq!(status, 503);
+    assert_eq!(body["error"], "store_unavailable");
 }

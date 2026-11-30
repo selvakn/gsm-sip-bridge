@@ -35,6 +35,15 @@ impl Fixture {
     /// Like [`Self::start`], with `[sms].db_path` pointed somewhere else --
     /// e.g. a path that cannot be opened.
     pub async fn start_with_db(extra: &str, db_override: Option<&str>) -> Self {
+        Self::start_with(extra, db_override, true).await
+    }
+
+    /// Like [`Self::start`], with `[sms].enabled` set to `sms_enabled`.
+    pub async fn start_with_sms(extra: &str, sms_enabled: bool) -> Self {
+        Self::start_with(extra, None, sms_enabled).await
+    }
+
+    async fn start_with(extra: &str, db_override: Option<&str>, sms_enabled: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let db_path = match db_override {
             Some(p) => PathBuf::from(p),
@@ -51,6 +60,7 @@ username = "user"
 password = "sip-password-synthetic"
 
 [sms]
+enabled = {sms_enabled}
 db_path = "{db}"
 
 [webui]

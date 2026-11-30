@@ -127,7 +127,8 @@
   var NAV = [
     ["overview", "Overview"],
     ["calls", "Calls"],
-    ["sms", "SMS"],
+    ["sms-inbox", "SMS Inbox"],
+    ["sms-outbox", "SMS Outbox"],
     ["events", "Events"],
     ["config", "Config"]
   ];
@@ -323,7 +324,162 @@
     return isNaN(ago) ? "—" : fmtDuration(ago) + " ago";
   }
 
-  function lineCard(line, revealed, rerender) {
+  // ------------------------------------------------------- send SMS --
+
+  // Client-side estimate only, for the counter under the box: the agent
+  // makes the real split (ims::sms_submit) and its answer says how many parts
+  // it sent. Same rules: GSM 7-bit when every character has a GSM7 form
+  // (extension characters take two septets), UCS-2 otherwise. And the same
+  // split: each part is filled with whole characters, because an extension
+  // character or a surrogate pair (an emoji) is never divided between two
+  // parts, so a part can hold less than 153 septets or 67 units. Dividing the
+  // total instead showed 153 `^` (306 septets) as 2 SMS where 3 are sent.
+  var GSM7_BASIC = "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?" +
+    "¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà";
+  var GSM7_EXTENSION = "^{}\\[~]|€";
+
+  // Each character's width in GSM7 septets, or null when one has no GSM7 form.
+  function gsm7Widths(text) {
+    var widths = [];
+    for (var i = 0; i < text.length; i++) {
+      var c = text.charAt(i);
+      if (GSM7_BASIC.indexOf(c) >= 0) {
+        widths.push(1);
+      } else if (GSM7_EXTENSION.indexOf(c) >= 0) {
+        widths.push(2);
+      } else {
+        return null;
+      }
+    }
+    return widths;
+  }
+
+  // Each character's width in UTF-16 code units, as UCS-2 sends them: two for
+  // a surrogate pair.
+  function ucs2Widths(text) {
+    var widths = [];
+    for (var i = 0; i < text.length; i++) {
+      var high = text.charCodeAt(i);
+      var low = text.charCodeAt(i + 1);
+      if (high >= 0xD800 && high <= 0xDBFF && low >= 0xDC00 && low <= 0xDFFF) {
+        widths.push(2);
+        i++;
+      } else {
+        widths.push(1);
+      }
+    }
+    return widths;
+  }
+
+  // The parts `widths` fill, `single` fitting one SMS and `concat` in each
+  // part of a longer one, never splitting a character (sms_submit's
+  // gsm7_chunks and ucs2_chunks).
+  function smsSplit(widths, single, concat) {
+    var size = 0;
+    for (var i = 0; i < widths.length; i++) size += widths[i];
+    var limit = size <= single ? single : concat;
+    var parts = 1;
+    var used = 0;
+    for (var j = 0; j < widths.length; j++) {
+      if (used + widths[j] > limit) {
+        parts += 1;
+        used = 0;
+      }
+      used += widths[j];
+    }
+    return { size: size, parts: parts };
+  }
+
+  function smsEstimate(text) {
+    var widths = gsm7Widths(text);
+    if (widths) {
+      var gsm7 = smsSplit(widths, 160, 153);
+      return { coding: "GSM 7-bit", size: gsm7.size, parts: gsm7.parts };
+    }
+    var ucs2 = smsSplit(ucs2Widths(text), 70, 67);
+    return { coding: "UCS-2", size: ucs2.size, parts: ucs2.parts };
+  }
+
+  function postJson(path, body) {
+    return fetch(path, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify(body)
+    }).then(function (response) {
+      if (response.status === 401) {
+        window.location.assign("/login");
+        throw new ApiError(401, null);
+      }
+      return response.json().catch(function () { return null; }).then(function (data) {
+        return { status: response.status, body: data };
+      });
+    });
+  }
+
+  // One form per line, kept across the overview's periodic redraws so a
+  // half-typed message and the last result survive them.
+  function smsForm(line, forms) {
+    if (forms[line.id]) return forms[line.id];
+    var to = el("input", { type: "tel", name: "to", placeholder: "Number, e.g. +919000000000",
+      autocomplete: "off", required: true, "aria-label": "Recipient number" });
+    var text = el("textarea", { name: "text", rows: "2", placeholder: "Message", required: true,
+      "aria-label": "Message text" });
+    var counter = el("span", { class: "muted small" });
+    var button = el("button", { class: "btn primary small", type: "submit", text: "Send SMS" });
+    var status = el("p", { class: "form-status small", role: "status" });
+
+    function updateCounter() {
+      if (!text.value) {
+        counter.textContent = "";
+        return;
+      }
+      var e = smsEstimate(text.value);
+      counter.textContent = e.size + (e.coding === "UCS-2" ? " chars" : " septets") + " · " + e.coding +
+        " · " + e.parts + " SMS";
+    }
+    text.addEventListener("input", updateCounter);
+
+    var form = el("form", { class: "send-sms" },
+      el("div", { class: "k small", text: "Send SMS" }),
+      to, text,
+      el("div", { class: "send-row" }, counter, button),
+      status);
+
+    form.addEventListener("submit", function (event) {
+      event.preventDefault();
+      if (!to.value.trim() || !text.value) return;
+      button.disabled = true;
+      status.className = "form-status small";
+      status.textContent = "Sending…";
+      postJson("/api/lines/" + encodeURIComponent(line.id) + "/sms", { to: to.value.trim(), text: text.value })
+        .then(function (r) {
+          if (r.status === 202) {
+            var parts = r.body && r.body.parts;
+            status.className = "form-status small ok";
+            status.textContent = "Queued as #" + (r.body && r.body.id) + ", " + parts + " SMS" +
+              (parts === 1 ? "" : " parts") +
+              ". The line keeps resending until the network confirms every part; SMS Outbox shows how it ends.";
+            text.value = "";
+            updateCounter();
+          } else {
+            status.className = "form-status small bad";
+            status.textContent = (r.body && r.body.detail) || ("Not sent (" + r.status + ").");
+          }
+        })
+        .catch(function (err) {
+          if (err instanceof ApiError) return;
+          status.className = "form-status small bad";
+          status.textContent = "Could not reach the server.";
+        })
+        .then(function () { button.disabled = false; });
+    });
+
+    forms[line.id] = form;
+    return form;
+  }
+
+  function lineCard(line, revealed, rerender, forms, smsEnabled) {
     var number = line.msisdn;
     var shown = revealed[line.id] ? number : maskNumber(number);
     var numberEl = el("span", null, shown || "—");
@@ -378,6 +534,11 @@
       body.push(el("div", { class: "row small muted" }, el("span", { class: "k", text: "Last report" }),
         el("span", { text: fmtDuration(line.last_report_age_seconds) + " ago" })));
     }
+    // SMS can be sent over IMS only, so only VoWiFi and VoLTE lines get the box,
+    // and none at all while SMS is switched off ([sms].enabled = false).
+    if (smsEnabled && (line.transport === "vowifi" || line.transport === "volte")) {
+      body.push(smsForm(line, forms));
+    }
     return el("article", { class: "panel card health-" + line.health }, body);
   }
 
@@ -391,7 +552,9 @@
       var alerts = el("div");
       var cards = el("div", { class: "cards" });
       var revealed = {};
+      var forms = {};
       var last = null;
+      var cardsDeferred = false;
 
       container.appendChild(el("h1", { text: "Lines" }));
       container.appendChild(header);
@@ -420,12 +583,32 @@
           alerts.appendChild(el("div", { class: "banner bad" }, "Active alerts", list));
         }
 
+        // Rebuilding the cards would take the focus out of a send box someone
+        // is typing in; wait until they leave it (see the focusout below).
+        if (typing()) {
+          cardsDeferred = true;
+          return;
+        }
+        cardsDeferred = false;
         clear(cards);
         if (!data.lines.length) {
           cards.appendChild(el("div", { class: "empty" }, "No lines yet. Cards appear once a modem or an agent reports in."));
         }
-        data.lines.forEach(function (line) { cards.appendChild(lineCard(line, revealed, function () { draw(last); })); });
+        var smsEnabled = !!(data.bridge && data.bridge.sms_enabled);
+        data.lines.forEach(function (line) { cards.appendChild(lineCard(line, revealed, function () { draw(last); }, forms, smsEnabled)); });
       }
+
+      function typing() {
+        var active = document.activeElement;
+        return !!(active && cards.contains(active) && active.closest && active.closest(".send-sms"));
+      }
+
+      cards.addEventListener("focusout", function () {
+        // The next element has focus only after this event; check then.
+        window.setTimeout(function () {
+          if (cardsDeferred && last && !typing()) draw(last);
+        }, 0);
+      });
 
       var timer = window.setInterval(function () {
         Array.prototype.forEach.call(container.querySelectorAll("[data-countdown]"), function (node) {
@@ -491,7 +674,8 @@
     sent: ["ok", "Forwarded"],
     failed: ["bad", "Forward failed"],
     pending: ["info", "Forwarding"],
-    skipped: ["stale", "Not forwarded"]
+    skipped: ["stale", "Not forwarded"],
+    abandoned: ["bad", "Forward abandoned"]
   };
 
   function smsCard(m) {
@@ -550,46 +734,128 @@
     };
   }
 
-  pages.sms = {
-    mount: function (container) {
-      var state = { page: 1 };
-      var results = el("div");
-      var line = lineSelect(function () { state.page = 1; load(); });
-      var search = el("input", { type: "search", placeholder: "Search sender or text", "aria-label": "Search" });
-      search.addEventListener("input", debounce(function () { state.page = 1; load(); }, 300));
-
-      container.appendChild(el("h1", { text: "SMS" }));
-      container.appendChild(el("div", { class: "filters" }, line, search));
-      container.appendChild(results);
-
-      var seq = 0;
-      function load() {
-        var mine = ++seq;
-        api("/api/sms" + query({ line: line.value, q: search.value, page: state.page })).then(function (data) {
-          if (mine !== seq) return;
-          if (pastTheEnd(state, data)) { load(); return; }
-          clear(results);
-          if (!data.items.length) {
-            results.appendChild(el("div", { class: "empty", text: "No messages match." }));
-            return;
-          }
-          var list = el("div", { class: "sms-list" });
-          data.items.forEach(function (m) { list.appendChild(smsCard(m)); });
-          results.appendChild(list);
-          results.appendChild(pager(data, function (p) { state.page = p; load(); }));
-        }).catch(function (err) { if (mine === seq) errorBanner(results, err); });
-      }
-
-      return {
-        refresh: function () {
-          // Leave the list alone while it is being read or copied from.
-          var selecting = window.getSelection && !window.getSelection().isCollapsed;
-          if (state.page === 1 && !selecting && document.activeElement !== search) load();
-          else if (!results.firstChild) load();
-        }
-      };
-    }
+  // The one status the backend chose for a sent SMS (`status`): its send
+  // status until a delivery report says more. Resent parts are not shown.
+  var OUTBOX_STATUS = {
+    queued: ["info", "Queued", "Waiting for its turn: the line sends at most 4 parts of all its messages at once."],
+    sending: ["info", "Sending", "Some part is still being sent."],
+    sent: ["ok", "Sent", "The service centre took every part."],
+    failed: ["bad", "Not sent", "A part could not be sent."],
+    in_delivery: ["info", "In delivery", "Some delivery reports have arrived; the others are still awaited."],
+    delivered: ["ok", "Delivered", "Every part was reported delivered."],
+    partially_delivered: ["warn", "Partially delivered", "Only some parts were reported delivered; the rest failed or were not reported in time."],
+    undelivered: ["bad", "Undelivered", "No part was delivered."],
+    unknown: ["stale", "Unknown", "No delivery report arrived in time."]
   };
+
+  // The Discord notification of the delivery outcome, a post of its own
+  // after the send notification's. It exists once the outcome settled, and
+  // `pending` then means it is being posted.
+  var REPORT_FORWARD = {
+    sent: ["ok", "Report forwarded"],
+    failed: ["bad", "Report forward failed"],
+    pending: ["info", "Forwarding report"],
+    skipped: ["stale", "Report not forwarded"],
+    abandoned: ["bad", "Report forward abandoned"]
+  };
+
+  function statusBadge(m) {
+    var d = OUTBOX_STATUS[m.status] || ["stale", m.status, ""];
+    var text = d[1];
+    if (m.status === "partially_delivered") text += " " + m.parts_delivered + "/" + m.parts_total;
+    return el("span", { class: "badge " + d[0], text: text, title: d[2] });
+  }
+
+  function outboxCard(m) {
+    var fwd = FORWARD[m.forwarding_status] || ["stale", m.forwarding_status];
+    var head = el("div", { class: "sms-head" },
+      el("span", { class: "from", text: m.destination }),
+      el("span", { text: "← " + m.module_id }),
+      el("span", { class: "chip", text: TRANSPORT[m.transport] || m.transport }),
+      el("span", { text: fmtTime(m.created_at) }),
+      statusBadge(m));
+    // Only a message split into several parts shows its part count.
+    if (m.parts_total > 1) {
+      head.appendChild(el("span", { class: "parts", text: m.parts_sent + "/" + m.parts_total + " parts sent" }));
+    }
+    // The outcome is posted only once the last part is out, so a `pending`
+    // notification of a message still queued or sending is not being
+    // forwarded yet: it gets no badge until then.
+    var unfinished = m.send_status === "queued" || m.send_status === "sending";
+    if (!(unfinished && m.forwarding_status === "pending")) {
+      head.appendChild(el("span", { class: "badge " + fwd[0], text: fwd[1] }));
+    }
+    // With SMS or the webhook off both notifications are skipped: one
+    // "Not forwarded" says it.
+    var notice = m.delivery_notice_status;
+    if (notice && !(notice === "skipped" && m.forwarding_status === "skipped")) {
+      var rep = REPORT_FORWARD[notice] || ["stale", notice];
+      head.appendChild(el("span", { class: "badge " + rep[0], text: rep[1] }));
+    }
+    var parts = [head, el("div", { class: "sms-body", text: m.body })];
+    if (m.send_status === "failed" && m.send_error) {
+      parts.push(el("div", { class: "sms-error small", text: m.send_error }));
+    }
+    return el("article", { class: "panel sms" + (m.send_status === "failed" ? " failed" : "") }, parts);
+  }
+
+  // The inbox and the outbox are the same page over different lists.
+  function smsListPage(opts) {
+    return {
+      mount: function (container) {
+        var state = { page: 1 };
+        var results = el("div");
+        var line = lineSelect(function () { state.page = 1; load(); });
+        var search = el("input", { type: "search", placeholder: opts.placeholder, "aria-label": "Search" });
+        search.addEventListener("input", debounce(function () { state.page = 1; load(); }, 300));
+
+        container.appendChild(el("h1", { text: opts.title }));
+        container.appendChild(el("div", { class: "filters" }, line, search));
+        container.appendChild(results);
+
+        var seq = 0;
+        function load() {
+          var mine = ++seq;
+          api(opts.endpoint + query({ line: line.value, q: search.value, page: state.page })).then(function (data) {
+            if (mine !== seq) return;
+            if (pastTheEnd(state, data)) { load(); return; }
+            clear(results);
+            if (!data.items.length) {
+              results.appendChild(el("div", { class: "empty", text: "No messages match." }));
+              return;
+            }
+            var list = el("div", { class: "sms-list" });
+            data.items.forEach(function (m) { list.appendChild(opts.card(m)); });
+            results.appendChild(list);
+            results.appendChild(pager(data, function (p) { state.page = p; load(); }));
+          }).catch(function (err) { if (mine === seq) errorBanner(results, err); });
+        }
+
+        return {
+          refresh: function () {
+            // Leave the list alone while it is being read or copied from.
+            var selecting = window.getSelection && !window.getSelection().isCollapsed;
+            if (state.page === 1 && !selecting && document.activeElement !== search) load();
+            else if (!results.firstChild) load();
+          }
+        };
+      }
+    };
+  }
+
+  pages["sms-inbox"] = smsListPage({
+    title: "SMS Inbox",
+    endpoint: "/api/sms",
+    placeholder: "Search sender or text",
+    card: smsCard
+  });
+
+  pages["sms-outbox"] = smsListPage({
+    title: "SMS Outbox",
+    endpoint: "/api/sms/outbox",
+    placeholder: "Search recipient or text",
+    card: outboxCard
+  });
 
   // -------------------------------------------------------------- calls --
 

@@ -257,6 +257,8 @@ pub(crate) fn run(
             line.reg_rejected_cooldown_sec
                 .unwrap_or(app_config.volte.reg_rejected_cooldown_sec),
         ),
+        // `[volte]`, itself inheriting `[vowifi]` when unset.
+        sms_rp_ack_timeout: std::time::Duration::from_secs(app_config.volte.sms_rp_ack_timeout_sec),
         // Resolved the same way (specs/166 FR-021).
         call_waiting: line.call_waiting.unwrap_or(app_config.volte.call_waiting),
         propagate_hold: line

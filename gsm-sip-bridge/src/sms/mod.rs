@@ -1,3 +1,4 @@
+pub mod delivery;
 pub mod discord;
 pub mod reader;
 pub mod retry;
@@ -6,7 +7,9 @@ use crate::config::SmsConfig;
 use crate::control::protocol::{AgentState, ObservedEvent, SmsOutcome};
 use crate::metrics;
 use crate::observability::reporter::Reporter;
-use crate::store::sms::{SmsForwardingByTimeUpdate, SmsRecord};
+use crate::store::sms::{SmsDirection, SmsForwardingByTimeUpdate, SmsRecord};
+use crate::store::sms_delivery::DeliveryNotice;
+use crate::store::sms_outbox::{FirstAttempt, OutboxReport};
 use crate::store::{StoreCommand, Transport};
 use crossbeam_channel::Sender;
 pub use retry::SmsForwarder;
@@ -52,7 +55,7 @@ impl SmsHandler {
 /// forwarding status once the attempt completes. Shared by the
 /// circuit-switched AT-command flow (`modules::mod`'s
 /// `BridgeEvent::SmsReceived` handler) and the VoWiFi SIP `MESSAGE` flow
-/// (`vowifi::mod`), so both transports land in one `sms` table with
+/// (`vowifi::mod`), so both transports land in one `sms_inbox` table with
 /// identical semantics — the two flows differ only in what puts a `(sender,
 /// body, received_at)` triple in front of this function, and in the
 /// `transport` they pass. `module_id` is the same card identity on both
@@ -118,9 +121,7 @@ pub fn record_and_forward(
     let Some(forwarder) = forwarder else {
         return;
     };
-    if let Some(phone) = phone_number.as_deref().filter(|p| !p.trim().is_empty()) {
-        forwarder.remember_phone(&module_id, phone);
-    }
+    let phone_number = forwarder.resolve_phone(&module_id, phone_number);
 
     handle.spawn(async move {
         let result = forwarder
@@ -161,7 +162,13 @@ pub fn record_and_forward(
                 SmsOutcome::Failed
             }
         };
-        report_outcome(&module_id, transport, outcome, &vowifi_reporter);
+        report_outcome(
+            &module_id,
+            transport,
+            SmsDirection::Inbound,
+            outcome,
+            &vowifi_reporter,
+        );
 
         // The "next alert" retry trigger (FR-003). Only after this text's own
         // first attempt has finished, so a fresh text never waits behind a
@@ -171,18 +178,158 @@ pub fn record_and_forward(
         retry::sweep_excluding(
             &forwarder,
             &vowifi_reporter,
-            Some((&module_id, &received_at)),
+            Some(retry::JustAttempted::Inbox {
+                module_id: &module_id,
+                received_at: &received_at,
+            }),
         )
         .await;
+    });
+}
+
+/// Posts the outcome of an SMS this bridge sent (`sms_outbox`, relayed by the
+/// line's IMS agent as `ControlMessage::SmsSendReport`) and records the
+/// attempt on its row — the outbound counterpart of [`record_and_forward`],
+/// with the same first-attempt, rate-limit and "next alert" retry rules. The
+/// row already exists: the agent stored it when it accepted the message.
+///
+/// Counted in `gsm_sip_bridge_sms_forwarded_total` under
+/// `direction="outbound"`.
+pub fn forward_outbox_report(
+    handle: &Handle,
+    store_tx: Sender<StoreCommand>,
+    forwarder: Option<SmsForwarder>,
+    report: OutboxReport,
+    phone_number: Option<String>,
+    vowifi_reporter: Option<Reporter>,
+) {
+    let Some(forwarder) = forwarder else {
+        // The agent saw a webhook configured, this process has no client:
+        // nobody here can post it, so it is not left pending forever.
+        let _ = store_tx.send(StoreCommand::UpdateOutboxForwarding(FirstAttempt {
+            id: report.id,
+            forwarding_status: "skipped".to_string(),
+            forwarded_at: None,
+            discord_status_code: None,
+            last_error: None,
+        }));
+        return;
+    };
+    let phone_number = forwarder.resolve_phone(&report.module_id, phone_number);
+    handle.spawn(async move {
+        let result = forwarder
+            .client
+            .forward_sms_report(&report, phone_number.as_deref(), false)
+            .await;
+        let (status, code, last_error) = match &result {
+            Ok(code) => ("sent", Some(i32::from(*code)), None),
+            Err(e) => ("failed", e.status_code().map(i32::from), Some(e.category())),
+        };
+        let _ = store_tx.send(StoreCommand::UpdateOutboxForwarding(FirstAttempt {
+            id: report.id,
+            forwarding_status: status.to_string(),
+            forwarded_at: Some(jiff::Timestamp::now().to_string()),
+            discord_status_code: code,
+            last_error,
+        }));
+        match &result {
+            Ok(code) => tracing::info!(
+                sms_id = report.id,
+                module = %report.module_id,
+                status = code,
+                "sent SMS outcome forwarded to Discord"
+            ),
+            Err(e) => tracing::warn!(
+                sms_id = report.id,
+                module = %report.module_id,
+                error = %e,
+                "sent SMS outcome Discord forwarding failed"
+            ),
+        }
+        if let Err(discord::PostError::RateLimited { retry_after }) = &result {
+            forwarder.note_rate_limit(*retry_after);
+        }
+        report_outcome(
+            &report.module_id,
+            Transport::parse(&report.transport).unwrap_or(Transport::Vowifi),
+            SmsDirection::Outbound,
+            if result.is_ok() {
+                SmsOutcome::Sent
+            } else {
+                SmsOutcome::Failed
+            },
+            &vowifi_reporter,
+        );
+        retry::sweep_excluding(
+            &forwarder,
+            &vowifi_reporter,
+            Some(retry::JustAttempted::Outbox(report.id)),
+        )
+        .await;
+    });
+}
+
+/// Posts the settled delivery outcome of an SMS this bridge sent
+/// (`store::sms_delivery`, relayed by the line's IMS agent as
+/// `ControlMessage::SmsDeliveryReport` with its notification already claimed)
+/// and records the attempt, which releases the claim. Without a client, or if
+/// the post fails, the supervisor posts it later: once the claim runs out, or
+/// as a late retry (`sms::delivery`).
+pub fn forward_delivery_notice(
+    handle: &Handle,
+    store_tx: Sender<StoreCommand>,
+    forwarder: Option<SmsForwarder>,
+    notice: DeliveryNotice,
+    phone_number: Option<String>,
+) {
+    let Some(forwarder) = forwarder else {
+        tracing::info!(
+            sms_id = notice.id,
+            "no Discord client here for a sent SMS's delivery outcome; the supervisor posts it"
+        );
+        return;
+    };
+    let phone_number = forwarder.resolve_phone(&notice.module_id, phone_number);
+    handle.spawn(async move {
+        let result = forwarder
+            .client
+            .forward_sms_delivery(&notice, phone_number.as_deref(), notice.attempts > 0)
+            .await;
+        let _ = store_tx.send(StoreCommand::UpdateDeliveryNotice {
+            id: notice.id,
+            posted: result.is_ok(),
+        });
+        match &result {
+            Ok(code) => tracing::info!(
+                sms_id = notice.id,
+                module = %notice.module_id,
+                delivery = notice.status.as_str(),
+                status = code,
+                "sent SMS delivery outcome forwarded to Discord"
+            ),
+            Err(e) => tracing::warn!(
+                sms_id = notice.id,
+                module = %notice.module_id,
+                error = %e,
+                "sent SMS delivery outcome Discord forwarding failed; the supervisor retries it"
+            ),
+        }
+        if let Err(discord::PostError::RateLimited { retry_after }) = &result {
+            forwarder.note_rate_limit(*retry_after);
+        }
     });
 }
 
 /// Counts one forwarding attempt. The VoWiFi path goes through its reporter
 /// because Agent B owns no scrape endpoint (see [`record_and_forward`]); the
 /// circuit-switched path increments the local, scraped registry directly.
+///
+/// `direction` says which notification it was: a received text, or the
+/// outcome of an SMS this bridge sent (`sms_outbox`).
 pub(crate) fn report_outcome(
     module_id: &str,
     transport: Transport,
+    direction: SmsDirection,
     outcome: SmsOutcome,
     vowifi_reporter: &Option<Reporter>,
 ) {
@@ -194,6 +341,7 @@ pub(crate) fn report_outcome(
                     outcome,
                     module: Some(module_id.to_string()),
                     transport: Some(transport.as_str().to_string()),
+                    direction: Some(direction),
                 }],
             );
         }
@@ -203,7 +351,12 @@ pub(crate) fn report_outcome(
                 SmsOutcome::Failed => "failed",
             };
             metrics::SMS_FORWARDED_TOTAL
-                .with_label_values(&[module_id, outcome_str, transport.as_str()])
+                .with_label_values(&[
+                    module_id,
+                    outcome_str,
+                    transport.as_str(),
+                    direction.as_str(),
+                ])
                 .inc();
         }
     }

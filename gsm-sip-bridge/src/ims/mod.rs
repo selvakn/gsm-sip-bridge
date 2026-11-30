@@ -65,7 +65,9 @@ pub mod session;
 /// but `siptest` deliberately does not call them; its own REGISTER/INVITE are
 /// plain RFC 3261, not IMS.
 pub mod sip_client;
+pub(crate) mod sms_codec;
 pub(crate) mod sms_pdu;
+pub(crate) mod sms_submit;
 mod transcode;
 pub mod transport;
 
@@ -348,6 +350,32 @@ pub(crate) struct RegisteredSession {
     /// received nonce and the last calculated response. `None` for a
     /// registration that carried no credentials.
     registration_auth: Option<RegistrationAuth>,
+    /// The SMS service centre this SIM submits through, read from EF_SMSP at
+    /// registration (`read_smsc`). `None` when the card has none or could
+    /// not be read: submitting an SMS then fails with that reason, since the
+    /// RP-DATA cannot be addressed without it (TS 24.011 §8.2.5.2).
+    smsc: Option<sms_codec::PhoneNumber>,
+    /// The USIM application's AID, as this registration selected it: what
+    /// a later write to the SIM selects again without walking EF_DIR.
+    usim_aid: Vec<u8>,
+    /// The SIM's SMS counter (EF_SMSS), read only by the registration that
+    /// asked for it ([`register_session_with`]): the line's first.
+    sms_counter: SimSmsCounter,
+}
+
+/// The SIM's SMS counter as a registration found it: byte 1 of EF_SMSS, the
+/// TP-MR of the last SMS-SUBMIT sent with this SIM (TS 31.102 §4.2.28,
+/// TS 23.040 §9.2.3.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SimSmsCounter {
+    /// Not asked for: only the line's first registration reads it.
+    NotRead,
+    /// The last TP-MR used.
+    Last(u8),
+    /// The card has no EF_SMSS: there is no counter to continue or save.
+    Missing,
+    /// The card could not be read; it may still be written later.
+    Unreadable,
 }
 
 /// The cached `Authorization` header value of an accepted REGISTER. Holds
@@ -399,6 +427,21 @@ impl RegisteredSession {
         self.default_impu()
             .map(|impu| impu.trim_start_matches("sip:").to_string())
             .unwrap_or_else(|| self.public_uri.clone())
+    }
+
+    /// The SMS service centre read from the SIM at registration.
+    pub(crate) fn smsc(&self) -> Option<&sms_codec::PhoneNumber> {
+        self.smsc.as_ref()
+    }
+
+    /// The SIM's SMS counter, if this registration read it.
+    pub(crate) fn sms_counter(&self) -> SimSmsCounter {
+        self.sms_counter
+    }
+
+    /// The USIM application's AID this registration selected.
+    pub(crate) fn usim_aid(&self) -> &[u8] {
+        &self.usim_aid
     }
 
     /// `Security-Verify` to attach to requests sent over the Gm SA.
@@ -1100,6 +1143,9 @@ pub(crate) struct OpenedCard {
     pub(crate) imei: String,
     /// How long opening the card took, for the AKA timing line.
     pub(crate) opened: OpenTimings,
+    /// The USIM application's AID, read from EF_DIR (on a card-reader line
+    /// by `PcscTransport::connect`'s probe).
+    pub(crate) aid: Vec<u8>,
 }
 
 /// How long [`open_card`] took, logged with each AKA run's own time
@@ -1151,6 +1197,7 @@ pub(crate) fn open_card(cfg: &ImsRegisterConfig) -> BridgeResult<OpenedCard> {
     let mut card: Box<dyn ApduTransport>;
     let imsi: String;
     let imei: String;
+    let reader_aid: Option<Vec<u8>>;
     if cfg.pcsc_reader {
         // Config validation guarantees both are set for a pcsc_reader
         // line — there is no modem to fall back to AT+CIMI/AT+CGSN, and
@@ -1165,7 +1212,9 @@ pub(crate) fn open_card(cfg: &ImsRegisterConfig) -> BridgeResult<OpenedCard> {
         // first reader" — with more than one pcsc_reader line configured,
         // that would authenticate every line as whichever subscriber
         // happened to be plugged into the first reader pcscd lists.
-        card = Box::new(PcscTransport::connect(&imsi)?);
+        let reader = PcscTransport::connect(&imsi)?;
+        reader_aid = Some(reader.aid().to_vec());
+        card = Box::new(reader);
     } else {
         let mut at = open_modem_waiting(
             &cfg.modem_port.to_string_lossy(),
@@ -1185,30 +1234,65 @@ pub(crate) fn open_card(cfg: &ImsRegisterConfig) -> BridgeResult<OpenedCard> {
             None => at.query_imei()?,
         };
         card = Box::new(at);
+        reader_aid = None;
     }
     tracing::info!(imsi = %imsi, "read IMSI from SIM");
     tracing::info!(imei = %imei, "read IMEI from modem");
 
     let open = started.elapsed();
 
-    // A card-reader line found its USIM AID while identifying the card and
-    // selects it inside each AKA's transaction; selecting it here, outside
-    // one, would protect nothing.
     let mut select = None;
-    if !cfg.pcsc_reader {
-        let selecting = std::time::Instant::now();
-        let aid = usim::discover_usim_aid(card.as_mut())?;
-        usim::select_usim(card.as_mut(), &aid)?;
-        select = Some(selecting.elapsed());
-        tracing::info!(aid = %aid.iter().map(|b| format!("{b:02X}")).collect::<String>(), "selected USIM application");
-    }
+    let aid = match reader_aid {
+        // A card-reader line found its USIM AID while identifying the card
+        // and selects it inside each transaction that needs it (AKA, the SMS
+        // reads and writes); selecting it here, outside one, would protect
+        // nothing.
+        Some(aid) => aid,
+        None => {
+            let selecting = std::time::Instant::now();
+            let aid = usim::discover_usim_aid(card.as_mut())?;
+            usim::select_usim(card.as_mut(), &aid)?;
+            select = Some(selecting.elapsed());
+            tracing::info!(aid = %aid.iter().map(|b| format!("{b:02X}")).collect::<String>(), "selected USIM application");
+            aid
+        }
+    };
 
     Ok(OpenedCard {
         card,
         imsi,
         imei,
         opened: OpenTimings { open, select },
+        aid,
     })
+}
+
+/// The SIM's SMS service centre (EF_SMSP, see `usim::read_smsp_record`).
+/// Best-effort: a card without one, or a read that fails, only costs this
+/// line the ability to *send* SMS, so it is logged and registration goes on.
+fn read_smsc(card: &mut dyn ApduTransport) -> Option<sms_codec::PhoneNumber> {
+    match usim::read_smsp_record(card) {
+        Ok(Some(record)) => {
+            let smsc = sms_codec::smsc_from_smsp_record(&record);
+            match &smsc {
+                Some(number) => {
+                    tracing::info!(smsc = %number, "read the SMS service centre from the SIM")
+                }
+                None => tracing::warn!(
+                    "the SIM's EF_SMSP holds no service-centre address; this line cannot send SMS"
+                ),
+            }
+            smsc
+        }
+        Ok(None) => {
+            tracing::warn!("the SIM has no EF_SMSP record; this line cannot send SMS");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "could not read EF_SMSP from the SIM; this line cannot send SMS");
+            None
+        }
+    }
 }
 
 /// Runs the SIM's AKA on a challenge: the nonce is RAND followed by AUTN,
@@ -1233,13 +1317,109 @@ pub(crate) fn run_aka(
     card.authenticate_usim(&rand_arr, &autn_arr)
 }
 
+/// The last TP-MR used with this SIM (EF_SMSS, see `usim::read_last_tp_mr`).
+/// Best-effort like [`read_smsc`]: without it the line numbers its SMS from a
+/// random start.
+fn read_sms_counter(card: &mut dyn ApduTransport) -> SimSmsCounter {
+    match usim::read_last_tp_mr(card) {
+        Ok(Some(last)) => {
+            tracing::info!(
+                last_tp_mr = last,
+                "read the SMS counter (last TP-MR) from the SIM"
+            );
+            SimSmsCounter::Last(last)
+        }
+        Ok(None) => {
+            tracing::warn!(
+                "the SIM has no EF_SMSS; this line numbers its SMS from a random TP-MR and saves none"
+            );
+            SimSmsCounter::Missing
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "could not read the SMS counter (EF_SMSS) from the SIM; this line numbers its SMS \
+                 from a random TP-MR"
+            );
+            SimSmsCounter::Unreadable
+        }
+    }
+}
+
+/// Writes `last_used` to this line's SIM as the last TP-MR used (EF_SMSS),
+/// opening the card the way a registration does: the modem's `AT+CSIM`,
+/// waiting out another holder of its port as [`open_card`] does, or the
+/// line's PC/SC reader. `aid` is the USIM application to select (from
+/// [`RegisteredSession::usim_aid`]). `Err` when the card could not be
+/// reached; a refusal by the card is `CardWrite::Refused`.
+pub(crate) fn write_sms_counter(
+    cfg: &ImsRegisterConfig,
+    aid: &[u8],
+    last_used: u8,
+) -> BridgeResult<usim::CardWrite> {
+    let mut card: Box<dyn ApduTransport> = if cfg.pcsc_reader {
+        let imsi = cfg.imsi.as_deref().ok_or_else(|| {
+            BridgeError::Ims("pcsc_reader line has no imsi_override configured".into())
+        })?;
+        Box::new(PcscTransport::connect(imsi)?)
+    } else {
+        Box::new(open_modem_waiting(
+            &cfg.modem_port.to_string_lossy(),
+            MODEM_OPEN_MAX_WAIT,
+            MODEM_OPEN_RETRY_INTERVAL,
+            || AtCommander::open(&cfg.modem_port),
+            |e: &BridgeError| !e.is_port_out_of_step(),
+            std::time::Instant::now,
+            std::thread::sleep,
+        )?)
+    };
+    let mut outcome = None;
+    card.atomically(&mut |t| {
+        usim::select_usim(t, aid)?;
+        outcome = Some(usim::write_last_tp_mr(t, last_used)?);
+        Ok(())
+    })?;
+    outcome.ok_or_else(|| BridgeError::Ims("the SIM write did not run".into()))
+}
+
 pub(crate) fn register_session(cfg: &ImsRegisterConfig) -> BridgeResult<RegisteredSession> {
+    register_session_with(cfg, false)
+}
+
+/// [`register_session`], also reading the SIM's SMS counter (EF_SMSS) when
+/// `read_sms_counter`: the line's first registration does, so the counter is
+/// read once per line start and never again over the line's own writes.
+pub(crate) fn register_session_with(
+    cfg: &ImsRegisterConfig,
+    read_sms_counter: bool,
+) -> BridgeResult<RegisteredSession> {
     let OpenedCard {
         mut card,
         imsi,
         imei,
         opened,
+        aid,
     } = open_card(cfg)?;
+    // SELECT-then-READ: one card transaction on a shared PC/SC reader, so
+    // charon's EAP cannot select another file in between. The USIM is
+    // selected inside it too: a card-reader line does not keep it selected
+    // between transactions (#232).
+    let mut smsc = None;
+    let mut sms_counter = SimSmsCounter::NotRead;
+    let read = card.atomically(&mut |t| {
+        usim::select_usim(t, &aid)?;
+        smsc = read_smsc(t);
+        if read_sms_counter {
+            sms_counter = self::read_sms_counter(t);
+        }
+        Ok(())
+    });
+    if let Err(e) = read {
+        tracing::warn!(error = %e, "could not reach the SIM to read its SMS settings; this line cannot send SMS");
+        if read_sms_counter {
+            sms_counter = SimSmsCounter::Unreadable;
+        }
+    }
 
     let realm = format!("ims.mnc{}.mcc{}.3gppnetwork.org", cfg.mnc, cfg.mcc);
     // The IMPI (private identity) — always IMSI-based per TS 33.203,
@@ -1561,6 +1741,9 @@ pub(crate) fn register_session(cfg: &ImsRegisterConfig) -> BridgeResult<Register
         registration_auth: sent_authorization
             .filter(|_| status == 200)
             .map(|authorization| RegistrationAuth { authorization }),
+        smsc,
+        usim_aid: aid,
+        sms_counter,
     })
 }
 
@@ -1795,6 +1978,9 @@ pub(crate) fn test_session_with_sa(
         imei: "000000000000000".to_string(),
         registration_cseq: 2,
         registration_auth: None,
+        smsc: sms_codec::PhoneNumber::parse("+919000000009").ok(),
+        usim_aid: Vec::new(),
+        sms_counter: SimSmsCounter::NotRead,
     }
 }
 

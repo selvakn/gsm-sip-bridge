@@ -20,24 +20,20 @@
 //! The other half of the module is [`build_rp_ack`], the delivery report owed
 //! back to the network for every message decoded here. The two are joined by
 //! [`DecodedSms::rp_mr`], which the report echoes.
+//!
+//! The submitting direction (MS→network) lives here too, at the RP layer:
+//! [`build_rp_data_submit`] wraps an SMS-SUBMIT TPDU (`sms_submit`) for the
+//! network, and the network's verdict comes back through
+//! [`decode_vnd_3gpp_sms`] as [`DecodedRp::Ack`] or [`DecodedRp::Error`], and
+//! the delivery report on it, when one was asked for, as
+//! [`DecodedRp::StatusReport`]. The character and address coding both
+//! directions share is in `sms_codec`.
 
-/// A concatenation UDH's own fields (TS 23.040 §9.2.3.24.1): which
-/// multi-part message this part belongs to (`reference`, scoped to the
-/// sender — not globally unique), its 1-indexed position (`sequence`), and
-/// how many parts the message has in total (`total`).
-///
-/// `reference` is carried as `u16` regardless of which concatenation IEI
-/// produced it (`0x00`: an 8-bit reference; `0x08`: 16-bit) so both fit one
-/// field — specs/047-offerless-invite-sms-reassembly (SMS-05) needs this
-/// value to tell apart two multi-part messages in flight at once from the
-/// same sender with the same total part count, which `sequence`/`total`
-/// alone cannot do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ConcatPart {
-    pub reference: u16,
-    pub sequence: u8,
-    pub total: u8,
-}
+pub use super::sms_codec::ConcatPart;
+use super::sms_codec::{
+    decode_address, decode_gsm7_reporting_escapes, decode_ucs2, parse_concatenation_udh,
+    udh_fill_septets, unpack_septets, PhoneNumber,
+};
 
 /// One decoded SMS. `sender` is the real originating number from the TPDU's
 /// TP-OA — **not** the SIP `From`, which on a real network names an IMS
@@ -76,19 +72,28 @@ pub enum DecodedRp {
     /// RP-DATA (network→MS): an actual short message, decoded.
     Message(DecodedSms),
     /// RP-ACK (network→MS, TS 24.011 §7.3.3): acknowledges an RP-DATA *we*
-    /// submitted. This bridge never submits an SMS over IMS itself — it only
-    /// answers what the network delivers — so a well-behaved peer never sends
-    /// this; it exists here so a peer that does gets logged and ignored
-    /// rather than misread as a message.
+    /// submitted (`ims::agent::sms_outbound`), matched to it by `rp_mr`.
+    /// Never a message to forward.
     Ack { rp_mr: u8 },
     /// RP-ERROR (network→MS, TS 24.011 §7.3.4): the network refusing an
     /// RP-DATA *we* submitted, with a §8.2.5.4 cause octet when present.
-    /// Same "nothing to forward" as `Ack`.
-    Error { rp_mr: u8, cause: Option<u8> },
+    /// `tp_fcs` is the TP-Failure-Cause (TS 23.040 §9.2.3.22) of the
+    /// SMS-SUBMIT-REPORT the RP-User-Data may carry — the SC's own reason,
+    /// e.g. `0xC5` for a duplicate it already holds. Same "nothing to
+    /// forward" as `Ack`.
+    Error {
+        rp_mr: u8,
+        cause: Option<u8>,
+        tp_fcs: Option<u8>,
+    },
+    /// RP-DATA (network→MS) carrying an SMS-STATUS-REPORT: the service
+    /// centre's delivery report on a part this line submitted with TP-SRR
+    /// set. Owed an RP-ACK like any RP-DATA, never relayed as text.
+    StatusReport { rp_mr: u8, report: SmsStatusReport },
     /// specs/045 SMS-02: the RP-DATA envelope was fine, but the TPDU inside
-    /// it isn't SMS-DELIVER (its own TP-MTI says SMS-SUBMIT-REPORT or
-    /// SMS-STATUS-REPORT) — recognized, not garbled, and not a deliverable
-    /// message either. Same "nothing to forward" treatment as `Ack`/`Error`;
+    /// it isn't SMS-DELIVER (its own TP-MTI says SMS-SUBMIT-REPORT, or
+    /// SMS-STATUS-REPORT too short to read) — recognized, not garbled, and not
+    /// a deliverable message either. Same "nothing to forward" treatment as `Ack`/`Error`;
     /// the RP-DATA itself was still received, so the caller still owes an
     /// RP-ACK, not an RP-ERROR.
     UnsupportedTpdu { rp_mr: u8, kind: TpduMessageType },
@@ -97,6 +102,86 @@ pub enum DecodedRp {
     /// failure, unlike `UnsupportedTpdu`. The caller sends an RP-ERROR
     /// instead of relaying `req.body` as if it were text.
     Undecodable { rp_mr: u8 },
+}
+
+/// An SMS-STATUS-REPORT TPDU (TS 23.040 §9.2.2.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmsStatusReport {
+    /// TP-MR of the SMS-SUBMIT it reports on.
+    pub tp_mr: u8,
+    /// TP-RA: the recipient of that SMS-SUBMIT, `+<digits>` when
+    /// international.
+    pub recipient: String,
+    /// TP-SCTS: when the service centre took the SMS-SUBMIT.
+    pub scts: [u8; 7],
+    /// TP-DT: when it delivered it, or gave up.
+    pub discharge_time: [u8; 7],
+    /// TP-ST (§9.2.3.15).
+    pub tp_status: u8,
+    /// TP-SRQ (§9.2.3.26): the report is on an SMS-COMMAND, which this
+    /// bridge never sends, not on an SMS-SUBMIT.
+    pub for_command: bool,
+}
+
+impl SmsStatusReport {
+    fn parse(buf: &[u8]) -> Result<Self, String> {
+        let first_octet = *buf.first().ok_or("empty TPDU")?;
+        if TpduMessageType::from_first_octet(first_octet) != TpduMessageType::StatusReport {
+            return Err("TPDU is not SMS-STATUS-REPORT".into());
+        }
+        let tp_mr = *buf.get(1).ok_or("TPDU truncated before TP-MR")?;
+        let ra_digits = usize::from(*buf.get(2).ok_or("TPDU truncated before TP-RA length")?);
+        let ra_type = *buf.get(3).ok_or("TPDU truncated before TP-RA type")?;
+        let mut pos = 4 + ra_digits.div_ceil(2);
+        let ra = buf.get(4..pos).ok_or("TP-RA digits exceed the buffer")?;
+        let recipient = decode_address(ra_type, ra_digits, ra);
+        let mut timestamp = |field: &str| -> Result<[u8; 7], String> {
+            let octets = buf
+                .get(pos..pos + 7)
+                .and_then(|b| <[u8; 7]>::try_from(b).ok())
+                .ok_or_else(|| format!("TPDU truncated at {field}"))?;
+            pos += 7;
+            Ok(octets)
+        };
+        let scts = timestamp("TP-SCTS")?;
+        let discharge_time = timestamp("TP-DT")?;
+        let tp_status = *buf.get(pos).ok_or("TPDU truncated before TP-ST")?;
+        Ok(Self {
+            tp_mr,
+            recipient,
+            scts,
+            discharge_time,
+            tp_status,
+            for_command: first_octet & 0x20 != 0,
+        })
+    }
+}
+
+/// A TP-SCTS or TP-DT (TS 23.040 §9.2.3.11) as Unix seconds: semi-octet
+/// year, month, day, hour, minute and second, then the offset from UTC in
+/// quarter hours with its sign in bit 3. `None` for a value that is not a
+/// real time.
+pub fn sc_timestamp_unix(octets: &[u8; 7]) -> Option<i64> {
+    fn bcd(octet: u8) -> Option<i8> {
+        let (tens, units) = (octet & 0x0F, octet >> 4);
+        if tens > 9 || units > 9 {
+            return None;
+        }
+        i8::try_from(tens * 10 + units).ok()
+    }
+    let date = jiff::civil::Date::new(
+        2000 + i16::from(bcd(octets[0])?),
+        bcd(octets[1])?,
+        bcd(octets[2])?,
+    )
+    .ok()?;
+    let time = jiff::civil::Time::new(bcd(octets[3])?, bcd(octets[4])?, bcd(octets[5])?, 0).ok()?;
+    let tz = octets[6];
+    let quarters = bcd(tz & !0x08)?;
+    let sign = if tz & 0x08 != 0 { -1 } else { 1 };
+    let offset = jiff::tz::Offset::from_seconds(sign * i32::from(quarters) * 15 * 60).ok()?;
+    let timestamp = offset.to_timestamp(date.to_datetime(time)).ok()?;
+    Some(timestamp.as_second())
 }
 
 /// TS 23.040 §9.2.3.1, SC→MS direction (the only direction this bridge
@@ -150,6 +235,14 @@ pub fn decode_vnd_3gpp_sms(body: &[u8]) -> Result<DecodedRp, String> {
                 .first()
                 .map(|&b| TpduMessageType::from_first_octet(b))
                 .unwrap_or(TpduMessageType::Reserved);
+            if kind == TpduMessageType::StatusReport {
+                if let Ok(report) = SmsStatusReport::parse(rp.user_data) {
+                    return Ok(DecodedRp::StatusReport {
+                        rp_mr: rp.mr,
+                        report,
+                    });
+                }
+            }
             if kind != TpduMessageType::Deliver {
                 return Ok(DecodedRp::UnsupportedTpdu { rp_mr: rp.mr, kind });
             }
@@ -165,7 +258,11 @@ pub fn decode_vnd_3gpp_sms(body: &[u8]) -> Result<DecodedRp, String> {
             }
         }
         RpMessage::Ack { mr } => Ok(DecodedRp::Ack { rp_mr: mr }),
-        RpMessage::Error { mr, cause } => Ok(DecodedRp::Error { rp_mr: mr, cause }),
+        RpMessage::Error { mr, cause, tp_fcs } => Ok(DecodedRp::Error {
+            rp_mr: mr,
+            cause,
+            tp_fcs,
+        }),
     }
 }
 
@@ -258,8 +355,14 @@ struct RpData<'a> {
 /// there at all.
 enum RpMessage<'a> {
     Data(RpData<'a>),
-    Ack { mr: u8 },
-    Error { mr: u8, cause: Option<u8> },
+    Ack {
+        mr: u8,
+    },
+    Error {
+        mr: u8,
+        cause: Option<u8>,
+        tp_fcs: Option<u8>,
+    },
 }
 
 impl<'a> RpMessage<'a> {
@@ -291,20 +394,26 @@ impl<'a> RpMessage<'a> {
             }
             // RP-ACK, network→MS (TS 24.011 §7.3.3): no address fields at
             // all — just the message reference, and an optional RP-User-Data
-            // this bridge has no use for (it never submitted the RP-DATA
-            // being acknowledged).
+            // (an SMS-SUBMIT-REPORT) that says nothing the acknowledgement
+            // itself does not.
             3 => Ok(RpMessage::Ack { mr }),
             // RP-ERROR, network→MS (TS 24.011 §7.3.4): message reference,
             // then a length-prefixed RP-Cause element — octet 2 is the
-            // length, octet 3 the cause value (TS 24.011 §8.2.5.4);
-            // diagnostic bytes beyond it are not needed just to log the
-            // cause.
+            // length, octet 3 the cause value (TS 24.011 §8.2.5.4), then
+            // any diagnostic octets — then an optional RP-User-Data element
+            // (IEI 0x41) holding an SMS-SUBMIT-REPORT for RP-ERROR.
             5 => {
-                let cause = match buf.get(2) {
-                    Some(&len) if len >= 1 => buf.get(3).copied(),
-                    _ => None,
+                let cause_len = buf.get(2).copied().map_or(0, usize::from);
+                let cause = if cause_len >= 1 {
+                    buf.get(3).copied()
+                } else {
+                    None
                 };
-                Ok(RpMessage::Error { mr, cause })
+                Ok(RpMessage::Error {
+                    mr,
+                    cause,
+                    tp_fcs: submit_report_failure_cause(buf.get(3 + cause_len..)),
+                })
             }
             other => Err(format!(
                 "RP message type indicator {other} is not a network-to-MS \
@@ -327,6 +436,58 @@ fn skip_length_prefixed(buf: &[u8], pos: usize, field: &str) -> Result<usize, St
         return Err(format!("{field}'s length exceeds the buffer"));
     }
     Ok(end)
+}
+
+/// The TP-FCS of the SMS-SUBMIT-REPORT in an RP-ERROR's optional
+/// RP-User-Data element (`rest` starts right after the RP-Cause element).
+/// TS 23.040 §9.2.2.2a: the report's first octet carries TP-MTI `01`, the
+/// second is TP-FCS. Anything that does not have that shape is `None`, never
+/// a guess.
+fn submit_report_failure_cause(rest: Option<&[u8]>) -> Option<u8> {
+    let rest = rest?;
+    if *rest.first()? != RP_USER_DATA_IEI {
+        return None;
+    }
+    let len = usize::from(*rest.get(1)?);
+    let tpdu = rest.get(2..2 + len)?;
+    if TpduMessageType::from_first_octet(*tpdu.first()?) != TpduMessageType::SubmitReport {
+        return None;
+    }
+    tpdu.get(1).copied()
+}
+
+/// IEI of the RP-User-Data element (TS 24.011 §8.2.5.3) where it is optional
+/// (RP-ACK, RP-ERROR). In RP-DATA it is mandatory and carries no IEI.
+const RP_USER_DATA_IEI: u8 = 0x41;
+
+/// TP-FCS `0xC5` (TS 23.040 §9.2.3.22): "SM Rejected — Duplicate SM". The SC
+/// already holds a message with this TP-MR and TP-DA from us, which is what a
+/// retransmission with TP-RD set is *for*: the earlier copy got through and
+/// only its acknowledgement was lost.
+pub const TP_FCS_DUPLICATE_SM: u8 = 0xC5;
+
+/// The RP-DATA (MS→network) that submits one short message over IMS
+/// (TS 24.011 §7.3.1.2, carried per TS 24.341 §5.3.1.2): message reference,
+/// an empty RP-Originator-Address (the MS does not state one), the service
+/// centre as RP-Destination-Address, and the SMS-SUBMIT TPDU as RP-User-Data.
+///
+/// `rp_mr` is what the network's RP-ACK or RP-ERROR will echo
+/// ([`DecodedRp::Ack`] / [`DecodedRp::Error`]); a retransmission is a new RP
+/// transaction and takes a new one.
+pub fn build_rp_data_submit(rp_mr: u8, smsc: &PhoneNumber, tpdu: &[u8]) -> Vec<u8> {
+    let destination = smsc.encode_rp_address();
+    let mut rp = Vec::with_capacity(4 + destination.len() + tpdu.len());
+    // RP-Message-Type-Indicator 000 = RP-DATA, MS to network (table 8.4).
+    rp.push(0x00);
+    rp.push(rp_mr);
+    // RP-Originator-Address: length 0 in the MS→network direction.
+    rp.push(0x00);
+    rp.extend_from_slice(&destination);
+    // RP-User-Data: length, then the TPDU (at most 232 octets, §8.2.5.3; an
+    // SMS-SUBMIT is at most 164).
+    rp.push(tpdu.len() as u8);
+    rp.extend_from_slice(tpdu);
+    rp
 }
 
 struct SmsDeliverTpdu {
@@ -484,7 +645,7 @@ fn decode_user_data(
 
     let text = match alphabet {
         Alphabet::Gsm7 => {
-            let fill_septets = (udh_octets * 8).div_ceil(7);
+            let fill_septets = udh_fill_septets(udh_octets);
             let septets = unpack_septets(ud, udl);
             let text_septets = septets.get(fill_septets..).unwrap_or(&[]);
             let (unpacked, bad_escape) = decode_gsm7_reporting_escapes(text_septets);
@@ -530,246 +691,24 @@ fn decode_user_data(
     Ok((part, text))
 }
 
-/// Recognises the two concatenation IEIs (TS 23.040 §9.2.3.24.1): `0x00`
-/// (8-bit reference) and `0x08` (16-bit reference). Any other IE
-/// (national-language shift tables, port addressing, ...) is skipped —
-/// this only exists to label multi-part messages, not to act on every IE.
-///
-/// specs/047-offerless-invite-sms-reassembly (SMS-05): the reference
-/// (`ie[0]` for the 8-bit IEI, `ie[0..2]` big-endian for the 16-bit one) is
-/// now kept, not discarded — reassembly needs it to tell apart two
-/// concurrent multi-part messages from the same sender with the same total
-/// part count.
-fn parse_concatenation_udh(udh: &[u8]) -> Option<ConcatPart> {
-    let mut pos = 0;
-    while pos + 1 < udh.len() {
-        let iei = udh[pos];
-        let ie_len = udh[pos + 1] as usize;
-        let ie = udh.get(pos + 2..pos + 2 + ie_len)?;
-        match iei {
-            0x00 if ie.len() >= 3 => {
-                return Some(ConcatPart {
-                    reference: ie[0] as u16,
-                    total: ie[1],
-                    sequence: ie[2],
-                })
-            }
-            0x08 if ie.len() >= 4 => {
-                return Some(ConcatPart {
-                    reference: u16::from_be_bytes([ie[0], ie[1]]),
-                    total: ie[2],
-                    sequence: ie[3],
-                })
-            }
-            _ => {}
-        }
-        pos += 2 + ie_len;
-    }
-    None
-}
-
-/// TS 23.040 §9.1.2.5: bits 6-4 of the type-of-address octet name the
-/// numbering scheme; `0b001` is "international", which is the one case
-/// worth a display convention (a leading `+`) since everything else is
-/// scheme-specific and not safe to assume a format for.
-fn decode_address(type_of_address: u8, digit_count: usize, bytes: &[u8]) -> String {
-    // Alphanumeric originator (a service name instead of a number): TP-OA is
-    // GSM7-packed text, and `digit_count` is a *semi-octet* count that
-    // doubles as a septet-count-in-nibbles for this encoding — halve it for
-    // the septet count TS 23.040 §9.1.2.5 actually intends.
-    if (type_of_address >> 4) & 0x07 == 0b101 {
-        let septets = unpack_septets(bytes, digit_count * 4 / 7);
-        return decode_gsm7(&septets);
-    }
-
-    let mut digits = String::with_capacity(digit_count + 1);
-    if (type_of_address >> 4) & 0x07 == 0b001 {
-        digits.push('+');
-    }
-    'outer: for &byte in bytes {
-        for nibble in [byte & 0x0F, byte >> 4] {
-            if digits.len() >= digit_count + usize::from(digits.starts_with('+')) {
-                break 'outer;
-            }
-            match nibble {
-                0..=9 => digits.push((b'0' + nibble) as char),
-                0xF => break 'outer,   // fill nibble on an odd digit count
-                _ => digits.push('?'), // *, #, a/b/c — not a phone digit
-            }
-        }
-    }
-    digits
-}
-
-/// TS 23.038 §6.1.2.1: unpack `count` 7-bit septets from octet-packed `data`.
-/// A septet's bits can straddle two octets, so each is read as a 7-bit
-/// window at bit offset `k * 7` rather than assumed to align to octets.
-fn unpack_septets(data: &[u8], count: usize) -> Vec<u8> {
-    let mut septets = Vec::with_capacity(count);
-    for k in 0..count {
-        let bit_offset = k * 7;
-        let byte_index = bit_offset / 8;
-        let bit_index = bit_offset % 8;
-        let Some(&low_byte) = data.get(byte_index) else {
-            break;
-        };
-        let low = u16::from(low_byte) >> bit_index;
-        let high = match data.get(byte_index + 1) {
-            Some(&b) if bit_index > 0 => u16::from(b) << (8 - bit_index),
-            _ => 0,
-        };
-        septets.push(((low | high) & 0x7F) as u8);
-    }
-    septets
-}
-
-/// TS 23.038 §6.2.1: the default alphabet, plus the handful of extension-table
-/// entries (escaped with `0x1B`) real text messages actually use. An escape
-/// this doesn't recognise decodes as a space rather than failing the whole
-/// message — a wrong character beats losing the rest of the text over it.
-fn decode_gsm7(septets: &[u8]) -> String {
-    decode_gsm7_reporting_escapes(septets).0
-}
-
-/// [`decode_gsm7`] plus whether it met an escape the alphabet does not define.
-///
-/// A well-formed GSM7 stream only ever escapes into the handful of extension
-/// entries below, so an undefined one is evidence the bytes were never really
-/// septet-packed — which is exactly what [`decode_user_data`] needs to tell a
-/// genuine 7-bit message from a gateway's unpacked-ASCII one, without
-/// resorting to guessing from the text's content.
-fn decode_gsm7_reporting_escapes(septets: &[u8]) -> (String, bool) {
-    const DEFAULT_ALPHABET: [char; 128] = [
-        '@', '£', '$', '¥', 'è', 'é', 'ù', 'ì', 'ò', 'Ç', '\n', 'Ø', 'ø', '\r', 'Å', 'å', 'Δ', '_',
-        'Φ', 'Γ', 'Λ', 'Ω', 'Π', 'Ψ', 'Σ', 'Θ', 'Ξ', '\u{1B}', 'Æ', 'æ', 'ß', 'É', ' ', '!', '"',
-        '#', '¤', '%', '&', '\'', '(', ')', '*', '+', ',', '-', '.', '/', '0', '1', '2', '3', '4',
-        '5', '6', '7', '8', '9', ':', ';', '<', '=', '>', '?', '¡', 'A', 'B', 'C', 'D', 'E', 'F',
-        'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X',
-        'Y', 'Z', 'Ä', 'Ö', 'Ñ', 'Ü', '§', '¿', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j',
-        'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', 'ä', 'ö',
-        'ñ', 'ü', 'à',
-    ];
-    let mut out = String::with_capacity(septets.len());
-    let mut bad_escape = false;
-    let mut chars = septets.iter();
-    while let Some(&sep) = chars.next() {
-        if sep == 0x1B {
-            let ext = chars.next().copied().unwrap_or(0);
-            out.push(match ext {
-                0x14 => '^',
-                0x28 => '{',
-                0x29 => '}',
-                0x2F => '\\',
-                0x3C => '[',
-                0x3D => '~',
-                0x3E => ']',
-                0x40 => '|',
-                0x65 => '€',
-                _ => {
-                    bad_escape = true;
-                    ' '
-                }
-            });
-        } else {
-            out.push(DEFAULT_ALPHABET[(sep & 0x7F) as usize]);
-        }
-    }
-    (out, bad_escape)
-}
-
-/// TS 23.038 §6.2.2: UCS-2, i.e. big-endian UTF-16 code units — but real
-/// handsets routinely send emoji outside the Basic Multilingual Plane as
-/// UTF-16 surrogate pairs over "UCS-2" SMS anyway, despite the strict spec
-/// predating surrogates (confirmed live 2026-08-26: every such emoji in a
-/// real inbound SMS came through as `U+FFFD` before this combined them). A
-/// high surrogate followed by a low surrogate is combined into the code point
-/// it encodes (RFC 2781 §2.2); anything else — an unpaired or lone surrogate
-/// — becomes `U+FFFD` rather than corrupting the rest of the string.
-fn decode_ucs2(bytes: &[u8]) -> String {
-    let units: Vec<u16> = bytes
-        .chunks(2)
-        .map(|pair| match pair {
-            [hi, lo] => u16::from_be_bytes([*hi, *lo]),
-            [hi] => u16::from(*hi) << 8,
-            _ => unreachable!(),
-        })
-        .collect();
-
-    let mut out = String::with_capacity(units.len());
-    let mut i = 0;
-    while i < units.len() {
-        let unit = units[i];
-        if (0xD800..=0xDBFF).contains(&unit) {
-            if let Some(&low) = units.get(i + 1) {
-                if (0xDC00..=0xDFFF).contains(&low) {
-                    let code =
-                        0x10000 + (u32::from(unit) - 0xD800) * 0x400 + (u32::from(low) - 0xDC00);
-                    out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
-                    i += 2;
-                    continue;
-                }
-            }
-            out.push('\u{FFFD}');
-        } else {
-            out.push(char::from_u32(u32::from(unit)).unwrap_or('\u{FFFD}'));
-        }
-        i += 1;
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Inverse of `unpack_septets`, kept test-only: production code never
-    /// needs to *encode* a PDU, only decode one a carrier sent, but a
-    /// synthetic PDU that round-trips through both is the only way to check
-    /// the unpacking bit arithmetic without a captured reference PDU for
-    /// every case (concatenation, UCS-2, ...).
+    /// The production encoders from `sms_codec`, under the short names these
+    /// hand-built PDUs have always used. A synthetic PDU that round-trips
+    /// through both directions checks the unpacking bit arithmetic without a
+    /// captured reference PDU for every case (concatenation, UCS-2, ...).
     fn pack_septets(septets: &[u8]) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        let mut acc: u16 = 0;
-        let mut acc_bits = 0u32;
-        for &sep in septets {
-            acc |= u16::from(sep) << acc_bits;
-            acc_bits += 7;
-            while acc_bits >= 8 {
-                bytes.push((acc & 0xFF) as u8);
-                acc >>= 8;
-                acc_bits -= 8;
-            }
-        }
-        if acc_bits > 0 {
-            bytes.push((acc & 0xFF) as u8);
-        }
-        bytes
+        crate::ims::sms_codec::pack_septets(septets, 0)
     }
 
     fn gsm7_encode(text: &str) -> Vec<u8> {
-        const DEFAULT_ALPHABET: &str = "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞ\u{1B}Ææß\
-             É !\"#¤%&'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿\
-             abcdefghijklmnopqrstuvwxyzäöñüà";
-        text.chars()
-            .map(|c| {
-                DEFAULT_ALPHABET
-                    .chars()
-                    .position(|a| a == c)
-                    .expect("test text must be in the default alphabet") as u8
-            })
-            .collect()
+        crate::ims::sms_codec::encode_gsm7(text).expect("test text must be in the default alphabet")
     }
 
     fn bcd_encode(digits: &str) -> Vec<u8> {
-        let nibbles: Vec<u8> = digits.bytes().map(|b| b - b'0').collect();
-        nibbles
-            .chunks(2)
-            .map(|pair| match pair {
-                [a, b] => b << 4 | a,
-                [a] => 0xF0 | a,
-                _ => unreachable!(),
-            })
-            .collect()
+        crate::ims::sms_codec::encode_semi_octets(digits)
     }
 
     /// A minimal, hand-built RP-DATA + SMS-DELIVER TPDU: no UDH, GSM7 text,
@@ -1080,27 +1019,10 @@ mod tests {
         assert_eq!(decoded.text, "Hello world! 😀 Welcome");
     }
 
-    /// Same packing algorithm as `pack_septets`, but starting `leading_zero_bits`
-    /// bits into the stream instead of at bit 0 — the shape a UDH's fill
-    /// padding actually takes on the wire: the UDH is whole raw octets, then
-    /// zero bits up to the next septet boundary, then the text septets.
+    /// `sms_codec::pack_septets` starting `leading_zero_bits` into the stream
+    /// — the shape a UDH's fill padding actually takes on the wire.
     fn pack_septets_with_offset(septets: &[u8], leading_zero_bits: u32) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        let mut acc: u16 = 0;
-        let mut acc_bits = leading_zero_bits;
-        for &sep in septets {
-            acc |= u16::from(sep) << acc_bits;
-            acc_bits += 7;
-            while acc_bits >= 8 {
-                bytes.push((acc & 0xFF) as u8);
-                acc >>= 8;
-                acc_bits -= 8;
-            }
-        }
-        if acc_bits > 0 {
-            bytes.push((acc & 0xFF) as u8);
-        }
-        bytes
+        crate::ims::sms_codec::pack_septets(septets, leading_zero_bits)
     }
 
     /// The fiddly case: a concatenation UDH followed by GSM7 text that does
@@ -1181,8 +1103,48 @@ mod tests {
             decode_vnd_3gpp_sms(&rp).unwrap(),
             DecodedRp::Error {
                 rp_mr: 0x07,
-                cause: Some(95)
+                cause: Some(95),
+                tp_fcs: None,
             }
+        );
+    }
+
+    /// An RP-ERROR that also carries the SC's SMS-SUBMIT-REPORT exposes its
+    /// TP-FCS — the one field that says a retransmission was a duplicate the
+    /// SC already holds rather than a fresh failure.
+    #[test]
+    fn an_rp_error_exposes_the_submit_reports_failure_cause() {
+        // RP-Cause length 1 (cause 41), then RP-User-Data IEI 0x41, length 2:
+        // SMS-SUBMIT-REPORT first octet (TP-MTI 01), TP-FCS 0xC5.
+        let rp = vec![0x05, 0x07, 0x01, 41, 0x41, 0x02, 0x01, 0xC5];
+        assert_eq!(
+            decode_vnd_3gpp_sms(&rp).unwrap(),
+            DecodedRp::Error {
+                rp_mr: 0x07,
+                cause: Some(41),
+                tp_fcs: Some(TP_FCS_DUPLICATE_SM),
+            }
+        );
+        // A user-data element that is not a submit report is not read as one.
+        let rp = vec![0x05, 0x07, 0x01, 41, 0x41, 0x02, 0x00, 0xC5];
+        assert!(matches!(
+            decode_vnd_3gpp_sms(&rp).unwrap(),
+            DecodedRp::Error { tp_fcs: None, .. }
+        ));
+    }
+
+    /// TS 24.011 §7.3.1.2: MTI 0, the reference, an empty originator, the
+    /// SC as destination, then the TPDU length-prefixed.
+    #[test]
+    fn builds_an_mo_rp_data_around_a_tpdu() {
+        let smsc = PhoneNumber::parse("+919000000001").unwrap();
+        let rp = build_rp_data_submit(0x2A, &smsc, &[0x01, 0x02, 0x03]);
+        assert_eq!(
+            rp,
+            vec![
+                0x00, 0x2A, 0x00, 0x07, 0x91, 0x19, 0x09, 0x00, 0x00, 0x00, 0x10, 0x03, 0x01, 0x02,
+                0x03
+            ]
         );
     }
 
@@ -1223,6 +1185,65 @@ mod tests {
                 kind: TpduMessageType::StatusReport,
             }
         );
+    }
+
+    /// An SMS-STATUS-REPORT as a service centre sends one: TP-SRQ clear,
+    /// TP-MR, the recipient, TP-SCTS, TP-DT, TP-ST, then TP-PI with nothing
+    /// after it.
+    fn status_report_tpdu(tp_mr: u8, tp_status: u8) -> Vec<u8> {
+        let mut tpdu = vec![0x06, tp_mr, 0x0C, 0x91];
+        tpdu.extend(bcd_encode("919000000001"));
+        // 2026-11-22 10:15:30 at UTC+05:30 (22 quarter hours).
+        tpdu.extend([0x62, 0x11, 0x22, 0x01, 0x51, 0x03, 0x22]);
+        // Delivered a minute later.
+        tpdu.extend([0x62, 0x11, 0x22, 0x01, 0x61, 0x03, 0x22]);
+        tpdu.push(tp_status);
+        tpdu.push(0x00);
+        tpdu
+    }
+
+    #[test]
+    fn a_status_report_is_decoded_with_what_matches_it_to_its_part() {
+        let rp = rp_data(0x21, &status_report_tpdu(0x37, 0x00));
+        let DecodedRp::StatusReport { rp_mr, report } = decode_vnd_3gpp_sms(&rp).unwrap() else {
+            panic!("not decoded as a status report");
+        };
+        assert_eq!(rp_mr, 0x21);
+        assert_eq!(report.tp_mr, 0x37);
+        assert_eq!(report.recipient, "+919000000001");
+        assert_eq!(report.tp_status, 0x00);
+        assert!(!report.for_command);
+        let expected = "2026-11-22T04:45:30Z".parse::<jiff::Timestamp>().unwrap();
+        assert_eq!(sc_timestamp_unix(&report.scts), Some(expected.as_second()));
+        assert_eq!(
+            sc_timestamp_unix(&report.discharge_time),
+            Some(expected.as_second() + 60)
+        );
+    }
+
+    #[test]
+    fn a_status_report_cut_short_stays_unsupported_and_is_still_acknowledged() {
+        let mut tpdu = status_report_tpdu(0x37, 0x00);
+        tpdu.truncate(tpdu.len() - 3);
+        assert_eq!(
+            decode_vnd_3gpp_sms(&rp_data(0x22, &tpdu)).unwrap(),
+            DecodedRp::UnsupportedTpdu {
+                rp_mr: 0x22,
+                kind: TpduMessageType::StatusReport,
+            }
+        );
+    }
+
+    #[test]
+    fn a_service_centre_timestamp_west_of_utc_or_invalid() {
+        // 2026-01-02 03:04:05 at UTC-04:00: the sign is bit 3 of the TZ octet.
+        let west = [0x62, 0x10, 0x20, 0x30, 0x40, 0x50, 0x69];
+        let expected = "2026-01-02T07:04:05Z".parse::<jiff::Timestamp>().unwrap();
+        assert_eq!(sc_timestamp_unix(&west), Some(expected.as_second()));
+        let month_13 = [0x62, 0x31, 0x20, 0x30, 0x40, 0x50, 0x00];
+        assert_eq!(sc_timestamp_unix(&month_13), None);
+        let not_bcd = [0x6A, 0x10, 0x20, 0x30, 0x40, 0x50, 0x00];
+        assert_eq!(sc_timestamp_unix(&not_bcd), None);
     }
 
     /// A submit-report TPDU gets the same treatment.

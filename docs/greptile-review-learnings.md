@@ -441,8 +441,30 @@ time (reply ordering, failure policy, what a repair may close).
   the ringing call was invisible to `busy()`, so a failure that is deferred
   during a call was raised during the ring. Extend the predicate, not the caller.
 - Read queued replies **before** judging timers, in every place that does both.
+- Do it on every pass, not after the handlers known to block. The loop drained
+  its queue only after an `INVITE`, but relaying a received SMS blocks too, so
+  a queued RP-ACK lost to a due resend and the text was sent twice (#246).
+  Look for a waiting message without moving the whole queue where a nested
+  wait cannot see it.
+- "Retries off" must not switch off a first attempt. A notification left for
+  "the line, else the retry sweep" had no sender at all with retries off for a
+  line that never came back (#246). For each state a row can be left in, name
+  who acts on it under every setting.
 - Before pushing, ask of each action the new place can take: what else is using
   what it touches? (A rebuild of a silent connection can cut a call's INVITE.)
+- A wait's "ignore everything else" branch is a second place too. When the loop
+  starts serving a new request, check every wait that parks it: SMS sending
+  (specs/166) made the network's RP-ACK, a `MESSAGE`, the only confirmation of
+  a sent part, and the ring wait still dropped every `MESSAGE`, so a part
+  confirmed while a call rang was sent again. The waits now hand requests outside
+  the ringing call's dialog to the loop's own entry point
+  (`RingService::serve`, which calls `LoopState::dispatch_request`).
+- A key that wraps (a one-octet TP-MR) and rows deleted once their item is
+  done: a repeat of the message that completed an item falls through to the
+  next holder of the key. Test the matcher against a repeat after the deletion,
+  not only against two live holders. A time window is no fix when the key can
+  wrap faster than the window (a busy line wraps its TP-MR in minutes):
+  recognise the repeat itself, by what it carries that a new message cannot.
 
 ### Work that must not block the loop (#163, background re-authentication)
 

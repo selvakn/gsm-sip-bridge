@@ -1025,6 +1025,20 @@ fn test_sms_retry_defaults() {
     assert_eq!(cfg.sms.retry_max_age_sec, 604_800);
 }
 
+/// Delivery reports of sent SMS are off by default; once asked for, each part
+/// waits up to 7 days for its final one.
+#[test]
+fn test_sms_delivery_report_defaults() {
+    let f = write_config(&sms_config_with(""));
+    let cfg = load_config(f.path()).expect("config must load");
+    assert!(!cfg.sms.request_status_reports);
+    assert_eq!(cfg.sms.status_report_timeout_sec, 604_800);
+
+    let f = write_config(&sms_config_with("request_status_reports = true"));
+    let cfg = load_config(f.path()).expect("config must load");
+    assert!(cfg.sms.request_status_reports);
+}
+
 #[test]
 fn test_sms_retry_overrides() {
     let f = write_config(&sms_config_with(
@@ -1047,6 +1061,26 @@ fn test_sms_retry_out_of_range_is_rejected() {
         let f = write_config(&sms_config_with(line));
         let err = load_config(f.path()).expect_err(line);
         assert!(err.to_string().contains(key), "{line}: {err}");
+    }
+}
+
+/// `[sms].outbox_capacity`: how many SMS each line's IMS agent holds at once.
+#[test]
+fn test_sms_outbox_capacity_defaults_to_32_and_is_range_checked() {
+    let f = write_config(&sms_config_with(""));
+    let cfg = load_config(f.path()).expect("config must load");
+    assert_eq!(cfg.sms.outbox_capacity, 32);
+
+    for value in [1, 1024] {
+        let f = write_config(&sms_config_with(&format!("outbox_capacity = {value}")));
+        let cfg = load_config(f.path()).expect("in range");
+        assert_eq!(cfg.sms.outbox_capacity, value);
+    }
+    for value in [0, 1025] {
+        let f = write_config(&sms_config_with(&format!("outbox_capacity = {value}")));
+        let err = load_config(f.path()).expect_err("out of range").to_string();
+        assert!(err.contains("sms.outbox_capacity"), "{value}: {err}");
+        assert!(err.contains("1..=1024"), "{value}: {err}");
     }
 }
 

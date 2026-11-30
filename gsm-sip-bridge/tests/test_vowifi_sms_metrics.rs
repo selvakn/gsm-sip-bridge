@@ -85,7 +85,7 @@ async fn test_vowifi_sms_received_and_forwarded_metrics_and_history() {
         || {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             conn.query_row(
-                "SELECT COUNT(*) FROM sms WHERE transport = 'vowifi'",
+                "SELECT COUNT(*) FROM sms_inbox WHERE transport = 'vowifi'",
                 [],
                 |r| r.get::<_, i64>(0),
             )

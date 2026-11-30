@@ -1216,6 +1216,9 @@ fn relay_modem_message(control_addr: SocketAddr, sender: &str, body: &str) -> bo
         sender: sender.to_string(),
         body: body.to_string(),
         received_at: jiff::Timestamp::now().to_string(),
+        // Not known on this route; Agent B falls back to the number the line
+        // last sent it.
+        line_phone: None,
     };
     match TcpStream::connect_timeout(&control_addr, CONTROL_TIMEOUT) {
         Ok(mut control) => match write_msg(&mut control, &msg) {

@@ -58,7 +58,7 @@ body {
 
 a { color: var(--accent); }
 
-button, input, select {
+button, input, select, textarea {
   font: inherit;
   color: inherit;
 }
@@ -124,6 +124,26 @@ h2 { font-size: .8rem; margin: 22px 0 8px; font-weight: 600; text-transform: upp
 .login input { width: 100%; padding: 8px 10px; margin: 6px 0 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); }
 .login .btn { width: 100%; }
 .form-error { color: var(--bad); min-height: 1.4em; margin: 0 0 8px; font-size: .9rem; }
+
+/* ---- send SMS (IMS line cards) ---- */
+
+.send-sms { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; padding-top: 10px; border-top: 1px solid var(--line); }
+.send-sms .k { color: var(--muted); }
+.send-sms input, .send-sms textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+.send-sms textarea { resize: vertical; min-height: 3.2em; }
+.send-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.btn.small { padding: 4px 10px; }
+.btn:disabled { opacity: .6; cursor: default; }
+.form-status { margin: 0; min-height: 1.2em; color: var(--muted); }
+.form-status.ok { color: var(--ok); }
+.form-status.bad { color: var(--bad); }
 
 /* ---- cards and header ---- */
 
@@ -219,6 +239,8 @@ tr:last-child td { border-bottom: 0; }
 .sms-head .from { color: var(--text); font-weight: 600; }
 .sms-body { white-space: pre-wrap; overflow-wrap: anywhere; }
 .sms.failed { border-left: 4px solid var(--bad); }
+.sms-head .parts { font-variant-numeric: tabular-nums; }
+.sms-error { color: var(--bad); overflow-wrap: anywhere; }
 
 /* ---- events ---- */
 

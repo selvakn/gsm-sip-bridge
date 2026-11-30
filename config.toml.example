@@ -55,6 +55,9 @@ sip_dial_timeout_sec = 30      # range: 5-120
 # Optional features
 # ============================================================================
 [sms]
+# false switches SMS off: received SMS are not monitored or forwarded, and
+# nothing can be sent (the web UI hides its send box, POST
+# /api/lines/{id}/sms answers 403, and IMS agents refuse send requests).
 enabled = true
 discord_webhook_url = "env:DISCORD_WEBHOOK_URL"
 db_path = "/data/store.db"
@@ -64,6 +67,18 @@ db_path = "/data/store.db"
 retry_enabled = true
 retry_interval_sec = 3600       # range: 60-86400
 retry_max_age_sec = 604800      # range: 3600-2592000; older texts are abandoned
+# How many SMS each VoWiFi/VoLTE line holds at once while sending them, queued
+# or being sent; one more is refused, not queued.
+outbox_capacity = 32            # range: 1-1024
+# Ask the service centre for a delivery report on every part of an SMS sent
+# from the web UI (off by default); the SMS Outbox then shows In delivery, and
+# at the end Delivered, Partially delivered n/N, Undelivered or Unknown (no
+# final report before each part's status_report_timeout_sec ran out; an
+# interim report restarts its part's wait). The end result is posted to
+# discord_webhook_url. Set true to ask.
+# Not [vowifi]/[volte] sms_delivery_report, which acknowledges received SMS.
+request_status_reports = false
+status_report_timeout_sec = 604800   # range: 3600-2592000
 
 # Discord alerts for critical operational events (specs/022-discord-critical-
 # alerts). SMS forwarding above continues to work unchanged even if this
@@ -360,6 +375,13 @@ respect_caller_privacy = true
 # restart the agent. 60..=86400; overridable per [[vowifi.line]]. [volte]
 # inherits this value when its own key is unset.
 # reg_rejected_cooldown_sec = 1800
+# How long (seconds) an SMS part this line sends waits for the service
+# centre's RP-ACK once the network has accepted its MESSAGE (2xx), before the
+# part is sent again. Longer than TR1M (45 s) on purpose: the service centre
+# already has the part, and a copy resent after it delivered the first
+# reaches the recipient twice (TP-RD only stops a duplicate it still holds).
+# 30..=3600. [volte] inherits this value when its own key is unset.
+# sms_rp_ack_timeout_sec = 180
 # Call waiting (specs/166): while a line has one answered call, a second call
 # from the carrier rings the phone/PBX as a separate, waiting call (its 180
 # carries Alert-Info: <urn:alert:service:call-waiting>), and a dial-out may
@@ -614,6 +636,9 @@ respect_caller_privacy = true
 # Same meaning as [vowifi]'s field of the same name above; inherits its value
 # when unset. Overridable per [[volte.line]].
 # reg_rejected_cooldown_sec = 1800
+# Same meaning as [vowifi]'s field of the same name above; inherits its value
+# when unset.
+# sms_rp_ack_timeout_sec = 180
 # Same meaning as [vowifi]'s fields of the same names above; each inherits its
 # value when unset. Overridable per [[volte.line]].
 # call_waiting = false

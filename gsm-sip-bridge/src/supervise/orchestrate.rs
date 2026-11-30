@@ -705,6 +705,38 @@ fn spawn_discover_retry(
     });
 }
 
+/// Fails every SMS the previous run left unfinished, `queued` or `sending`
+/// (`sms_outbox`): its parts
+/// lived in an IMS agent that is gone, and none has started yet. Each line's
+/// agent posts the notification when it starts; the retry sweep posts it for
+/// a line that does not come back. A store that cannot be reached leaves
+/// them to the agents (`OutboxRecorder::fail_interrupted`).
+fn fail_unfinished_sms(sms: &crate::config::SmsConfig) {
+    let now = jiff::Timestamp::now();
+    let result = rusqlite::Connection::open(&sms.db_path)
+        .and_then(|conn| {
+            conn.busy_timeout(crate::store::BUSY_TIMEOUT)?;
+            Ok(conn)
+        })
+        .map_err(|e| e.to_string())
+        .and_then(|conn| {
+            crate::store::sms_outbox::fail_unfinished(
+                &conn,
+                &now.to_string(),
+                crate::store::sms_outbox::Forwarding::from_config(sms),
+                now.as_second(),
+            )
+            .map_err(|e| e.to_string())
+        });
+    match result {
+        Ok(0) => {}
+        Ok(n) => println!(
+            "[supervise] {n} SMS were still queued or being sent when the bridge last stopped; marked them failed"
+        ),
+        Err(e) => eprintln!("[supervise] could not settle SMS left unsent by the last run: {e}"),
+    }
+}
+
 /// Entry point for `gsm-sip-bridge supervise`.
 pub fn run(config_path: &Path) -> std::process::ExitCode {
     use std::process::ExitCode;
@@ -767,6 +799,15 @@ pub fn run(config_path: &Path) -> std::process::ExitCode {
                 None
             }
         };
+    if _events_store.is_some() {
+        fail_unfinished_sms(&config.sms);
+        // Delivery reports of sent SMS: settles overdue ones on every line,
+        // and posts the settled outcomes to Discord.
+        crate::sms::delivery::spawn(
+            &config,
+            _alerts_runtime.as_ref().ok().map(|rt| rt.handle().clone()),
+        );
+    }
 
     let started = Arc::new(Mutex::new(StartedState::default()));
     // Greptile P1 (x2): build_shutdown_plan snapshots StartedState exactly

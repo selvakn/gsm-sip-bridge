@@ -149,6 +149,9 @@ section! {
         pub retry_enabled: bool,
         pub retry_interval_sec: u64,
         pub retry_max_age_sec: u64,
+        pub outbox_capacity: usize,
+        pub request_status_reports: bool,
+        pub status_report_timeout_sec: u64,
     }
 }
 
@@ -161,6 +164,9 @@ impl Default for RawSms {
             retry_enabled: true,
             retry_interval_sec: 3600,
             retry_max_age_sec: 604_800,
+            outbox_capacity: super::DEFAULT_SMS_OUTBOX_CAPACITY,
+            request_status_reports: false,
+            status_report_timeout_sec: super::DEFAULT_STATUS_REPORT_TIMEOUT_SEC,
         }
     }
 }
@@ -495,6 +501,9 @@ section! {
         /// How long a reg-event `rejected` holds registration off. See
         /// `VowifiConfig::reg_rejected_cooldown_sec`.
         pub reg_rejected_cooldown_sec: u64,
+        /// How long a sent SMS part waits for its RP-ACK. See
+        /// `VowifiConfig::sms_rp_ack_timeout_sec`.
+        pub sms_rp_ack_timeout_sec: u64,
         /// Whether a line may carry a second, waiting call. See
         /// `VowifiConfig::call_waiting`.
         pub call_waiting: bool,
@@ -551,6 +560,7 @@ impl Default for RawVowifi {
             dpd_delay_sec: crate::config::DEFAULT_DPD_DELAY_SEC,
             underlay_guard: true,
             reg_rejected_cooldown_sec: crate::config::DEFAULT_REG_REJECTED_COOLDOWN_SEC,
+            sms_rp_ack_timeout_sec: crate::config::DEFAULT_SMS_RP_ACK_TIMEOUT_SEC,
             call_waiting: false,
             propagate_hold: true,
             tunnel_engine: "strongswan".to_string(),
@@ -620,6 +630,9 @@ section! {
         /// Same meaning as `RawVowifi::reg_rejected_cooldown_sec`. `None`
         /// inherits `[vowifi]`'s value, like `sms_delivery_report` above.
         pub reg_rejected_cooldown_sec: Option<u64>,
+        /// Same meaning as `RawVowifi::sms_rp_ack_timeout_sec`. `None`
+        /// inherits `[vowifi]`'s value, like `sms_delivery_report` above.
+        pub sms_rp_ack_timeout_sec: Option<u64>,
         /// Same meaning as `RawVowifi::call_waiting`. `None` inherits
         /// `[vowifi]`'s value, like `sms_delivery_report` above.
         pub call_waiting: Option<bool>,
@@ -649,6 +662,7 @@ impl Default for RawVolte {
             sms_report_pcscf_route: None,
             respect_caller_privacy: None,
             reg_rejected_cooldown_sec: None,
+            sms_rp_ack_timeout_sec: None,
             call_waiting: None,
             propagate_hold: None,
             line: Vec::new(),

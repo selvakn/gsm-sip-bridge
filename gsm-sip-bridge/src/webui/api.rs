@@ -5,7 +5,7 @@ use super::queries::{CallFilter, EventFilter, Page, SmsFilter};
 use super::WebuiState;
 use crate::control::protocol::AgentKind;
 use crate::metrics;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -139,6 +139,9 @@ pub async fn overview(State(state): State<WebuiState>) -> Json<Value> {
             "uptime_seconds": crate::metrics::server::uptime().map(|d| d.as_secs()),
             "pbx_registered": pbx,
             "grafana_url": (!grafana.is_empty()).then_some(grafana.as_str()),
+            // `[sms].enabled`: when false the UI offers no box to send an SMS,
+            // and `POST /api/lines/{id}/sms` refuses (`send_sms`).
+            "sms_enabled": config.sms.enabled,
         },
         "active_alerts": active_alerts,
         "discovery_note": lines.is_empty().then_some("no_lines"),
@@ -185,6 +188,105 @@ pub async fn sms(State(state): State<WebuiState>, Query(params): Query<SmsParams
     match blocking(move || store.list_sms(&filter, page)).await {
         Ok(rows) => Json(rows).into_response(),
         Err(()) => store_unavailable(),
+    }
+}
+
+/// `GET /api/sms/outbox`: the SMS sent from IMS lines, newest first, with the
+/// same filters and paging as `GET /api/sms`.
+pub async fn sms_outbox(
+    State(state): State<WebuiState>,
+    Query(params): Query<SmsParams>,
+) -> Response {
+    let filter = SmsFilter {
+        line: params.line,
+        q: params.q,
+    };
+    let page = Page::new(params.page, params.per_page);
+    let store = state.store.clone();
+    match blocking(move || store.list_sms_outbox(&filter, page)).await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(()) => store_unavailable(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SendSmsBody {
+    to: String,
+    text: String,
+}
+
+/// `POST /api/lines/{id}/sms`: hands one SMS to the line's IMS agent
+/// ([`super::sms_send`]). `202` once the agent has stored and queued it, with
+/// `id` its `sms_outbox` row (it is then sent and retried until every part is
+/// confirmed, and the row shows how that ends), `422` with the agent's reason
+/// when it refused, `404` for a line that is not an IMS line, `502` when the
+/// agent could not be asked. With `[sms].enabled = false`, `403
+/// sms_disabled` before anything else, the body included, is looked at.
+pub async fn send_sms(
+    State(state): State<WebuiState>,
+    Path(line_id): Path<String>,
+    body: Result<Json<SendSmsBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    use super::sms_send::{find_agent, submit, AgentLookup, SubmitOutcome, MAX_TEXT_CHARS};
+    if !state.loaded.config.sms.enabled {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "sms_disabled",
+                "detail": "SMS is switched off on this bridge ([sms].enabled = false)",
+            })),
+        )
+            .into_response();
+    }
+    let Json(body) = match body {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
+    if body.to.trim().is_empty() {
+        return bad_request("to is required");
+    }
+    if body.text.is_empty() {
+        return bad_request("text is required");
+    }
+    if body.text.chars().count() > MAX_TEXT_CHARS {
+        return bad_request("text is too long");
+    }
+    let outcome = tokio::task::spawn_blocking(move || match find_agent(&line_id) {
+        AgentLookup::NotAnImsLine => None,
+        AgentLookup::Found(addr) => {
+            let outcome = submit(addr, &line_id, body.to.trim(), &body.text);
+            tracing::info!(line = %line_id, outcome = ?outcome, "web UI SMS submission");
+            Some(outcome)
+        }
+    })
+    .await;
+    match outcome {
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "not_an_ims_line", "detail": "SMS can only be sent from a VoWiFi or VoLTE line" })),
+        )
+            .into_response(),
+        Ok(Some(SubmitOutcome::Accepted { id, parts })) => (
+            StatusCode::ACCEPTED,
+            Json(json!({ "id": id, "parts": parts })),
+        )
+            .into_response(),
+        Ok(Some(SubmitOutcome::Rejected(reason))) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "error": "rejected", "detail": reason })),
+        )
+            .into_response(),
+        Ok(Some(SubmitOutcome::Unreachable(reason))) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": "agent_unreachable", "detail": reason })),
+        )
+            .into_response(),
+        Ok(Some(SubmitOutcome::WrongLine(reason))) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": "wrong_line_agent", "detail": reason })),
+        )
+            .into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 

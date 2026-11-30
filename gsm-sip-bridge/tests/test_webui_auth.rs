@@ -13,6 +13,7 @@ const API_ROUTES: &[&str] = &[
     "/api/calls/summary",
     "/api/calls",
     "/api/sms",
+    "/api/sms/outbox",
     "/api/events",
     "/api/config",
 ];
