@@ -441,6 +441,15 @@ time (reply ordering, failure policy, what a repair may close).
   the ringing call was invisible to `busy()`, so a failure that is deferred
   during a call was raised during the ring. Extend the predicate, not the caller.
 - Read queued replies **before** judging timers, in every place that does both.
+- Do it on every pass, not after the handlers known to block. The loop drained
+  its queue only after an `INVITE`, but relaying a received SMS blocks too, so
+  a queued RP-ACK lost to a due resend and the text was sent twice (#246).
+  Look for a waiting message without moving the whole queue where a nested
+  wait cannot see it.
+- "Retries off" must not switch off a first attempt. A notification left for
+  "the line, else the retry sweep" had no sender at all with retries off for a
+  line that never came back (#246). For each state a row can be left in, name
+  who acts on it under every setting.
 - Before pushing, ask of each action the new place can take: what else is using
   what it touches? (A rebuild of a silent connection can cut a call's INVITE.)
 - A wait's "ignore everything else" branch is a second place too. When the loop

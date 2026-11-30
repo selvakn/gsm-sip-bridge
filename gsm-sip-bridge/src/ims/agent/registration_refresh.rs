@@ -733,6 +733,10 @@ pub(super) struct RefreshCtx<'a> {
 /// revisited after live testing.
 pub(super) const REJECTIONS_BEFORE_FALLBACK: u32 = 2;
 
+/// Passes in a row a waiting message may put the timers off. Far above what a
+/// line's signalling queues up behind one blocking handler.
+pub(super) const MAX_TIMER_DEFERRALS: u32 = 64;
+
 /// Statuses that mean an in-place refresh cannot work and the UE must perform
 /// the initial registration procedure (TS 24.229 §5.1.1.4.1 for 403, 408, 500
 /// and 504). A 401 to the refresh is a fresh authentication challenge and is
@@ -766,24 +770,38 @@ impl LoopState {
         !lapsed || self.busy()
     }
 
-    /// The start of a dispatch pass: after a handler that parked the loop,
-    /// takes everything that queued up meanwhile so it is handled before any
-    /// timer is judged, then drives the refresh unless messages are waiting.
+    /// Whether a message is waiting to be served, in which case no timer may
+    /// be judged yet: it can be the very answer a timer is waiting for, queued
+    /// while a handler kept the loop busy. Takes the oldest queued message
+    /// into `held` to find out, and no more than that one: a wait that parks
+    /// the loop reads the queue, so a `CANCEL` moved off it would be missed.
+    pub(super) fn message_waiting(&mut self, link: &mut dyn GmLink) -> bool {
+        if self.held.is_empty() {
+            if let Ok(message) = link.queue().try_recv() {
+                self.held.push_back(message);
+            }
+        }
+        !self.held.is_empty()
+    }
+
+    /// The start of a dispatch pass: drives the refresh unless a message is
+    /// waiting. A queue that stays busy cannot put the timers off for ever:
+    /// after [`MAX_TIMER_DEFERRALS`] passes in a row they run regardless, and
+    /// `true` says so, for the pass's other timers.
     pub(super) fn begin_pass(
         &mut self,
         session: &mut RegisteredSession,
         p: &RefreshCtx,
         link: &mut dyn GmLink,
-    ) -> BridgeResult<()> {
-        if std::mem::take(&mut self.after_blocking_handler) {
-            while let Ok(message) = link.queue().try_recv() {
-                self.held.push_back(message);
-            }
+    ) -> BridgeResult<bool> {
+        let waiting = self.message_waiting(link);
+        if waiting && self.timer_deferrals < MAX_TIMER_DEFERRALS {
+            self.timer_deferrals += 1;
+            return Ok(false);
         }
-        if self.held.is_empty() {
-            self.drive_registration_refresh(session, p, link)?;
-        }
-        Ok(())
+        self.timer_deferrals = 0;
+        self.drive_registration_refresh(session, p, link)?;
+        Ok(waiting)
     }
 
     /// Runs once per dispatch pass: retransmits or times out the refresh in

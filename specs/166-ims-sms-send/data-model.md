@@ -231,7 +231,7 @@ Shown status (`webui::queries::outbox_status`, computed on read):
 
 | Notification | Columns | Posted by | When | Retry / give up |
 |---|---|---|---|---|
-| Send outcome (`c754d64`) | `forwarding_status` … | Agent B, handed `SmsSendReport` by the agent; after a bridge restart the returning agent (`claim_unreported`) or the retry sweep | Once the message is `sent` or `failed` | Sweep every `retry_interval_sec`, `[Late]`; `abandoned` after `retry_max_age_sec` from `first_seen_at`, only if `retry_eligible` |
+| Send outcome (`c754d64`) | `forwarding_status` … | Agent B, handed `SmsSendReport` by the agent; after a bridge restart the returning agent (`claim_unreported`) or the retry sweep. A first post the sweep will not make (retries off) and nobody has recorded 2 min after sending ended: the supervisor's pass (`unposted`, D31) | Once the message is `sent` or `failed` | Sweep every `retry_interval_sec`, `[Late]`; `abandoned` after `retry_max_age_sec` from `first_seen_at`, only if `retry_eligible` |
 | Delivery outcome (`0103d82`) | `delivery_notice_*` | Agent B, handed `SmsDeliveryReport` with the claim taken in the settling write (`Notice::Claim`); else the supervisor's pass (`Notice::Queue`, every 60 s) | Once settled | Pass, after `retry_interval_sec`, `[Late]`; `abandoned` after `retry_max_age_sec` from `delivery_settled_at`, only while `retry_enabled` |
 
 `Notice::Skip` (no `[sms]` or no webhook) writes `skipped` in the settling write. Claims last 120 s (`FIRST_ATTEMPT_LEASE_SECS`, `NOTICE_LEASE_SECS`).

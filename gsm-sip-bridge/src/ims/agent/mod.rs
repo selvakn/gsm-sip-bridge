@@ -2638,14 +2638,14 @@ struct LoopState {
     refresh_repaired: bool,
     /// The latest refresh outcome, for the status snapshot.
     last_refresh: Option<(SystemTime, String)>,
-    /// Messages taken off the queue after a handler that blocked the loop (an
-    /// inbound call ringing) and not yet handled. They are handled before any
-    /// timer is judged, so an answer that arrived in time is not discarded by
-    /// a deadline that passed while the loop was parked.
+    /// The message taken off the queue to learn whether one was waiting
+    /// ([`LoopState::message_waiting`]) and not yet handled. It is handled
+    /// before any timer is judged, so an answer that arrived in time is not
+    /// discarded by a deadline that passed while a handler blocked the loop.
     held: std::collections::VecDeque<(SipMessage, SipSink)>,
-    /// Set when a handler that parks the loop returns, so the next pass
-    /// drains the queue first. See [`Self::held`].
-    after_blocking_handler: bool,
+    /// Passes in a row whose timers a waiting message put off
+    /// ([`LoopState::begin_pass`]).
+    timer_deferrals: u32,
     /// An incoming call is ringing and the loop is parked in its wait. The
     /// line is occupied from then on, so failures met meanwhile are deferred
     /// like those of a connected call. Set by [`registration_refresh::RingLoop`].
@@ -2698,7 +2698,7 @@ impl LoopState {
             refresh_repaired: false,
             last_refresh: None,
             held: std::collections::VecDeque::new(),
-            after_blocking_handler: false,
+            timer_deferrals: 0,
             ringing: false,
             ring_stop: None,
             gm_conn: crate::ims::GmConnectionState::Up,
@@ -3308,14 +3308,7 @@ fn dispatch_loop(
         }
         // Every pass, not only idle ones: continuous call traffic must not
         // starve a refresh's retransmission or its Timer F.
-        st.begin_pass(session, &p.refresh_ctx(), &mut *inbound)?;
-        // Outgoing SMS, on the same terms as the refresh: not while messages
-        // taken off the queue after a blocking handler are still unhandled,
-        // so an RP-ACK that arrived in time is not overtaken by a timeout
-        // that passed while the loop was parked.
-        if st.held.is_empty() {
-            drive_outbox(session, p);
-        }
+        st.drive_queued_timers(session, p, &mut *inbound)?;
         send_recorded_report_acks(session, p, &mut st.reports);
 
         // Poll fast enough to notice a PBX-side hangup promptly while a call is
@@ -3408,6 +3401,26 @@ impl LoopState {
         ended
     }
 
+    /// The pass's timers that wait for an answer from the network: the
+    /// registration refresh's and the SMS outbox's. Neither is judged while a
+    /// message is waiting ([`LoopState::message_waiting`]), so an RP-ACK that
+    /// arrived in time is not overtaken by a resend or a timeout that fell due
+    /// while the loop was busy.
+    fn drive_queued_timers(
+        &mut self,
+        session: &mut crate::ims::RegisteredSession,
+        p: &DispatchParams,
+        link: &mut dyn registration_refresh::GmLink,
+    ) -> BridgeResult<()> {
+        let overdue = self.begin_pass(session, &p.refresh_ctx(), link)?;
+        // Asked again: driving the refresh can itself block (an AKA run on
+        // the SIM), and answers queue up meanwhile.
+        if overdue || !self.message_waiting(link) {
+            drive_outbox(session, p);
+        }
+        Ok(())
+    }
+
     /// Serves one request from the network: the loop's own entry point for
     /// every method, used by the loop and by any wait that parks it, so a
     /// request is handled the same way wherever it arrives (learnings: code
@@ -3425,9 +3438,6 @@ impl LoopState {
             "INVITE" => {
                 let _phase = p.progress.phase_guard(watchdog::Phase::InboundCall);
                 self.handle_inbound_invite(session, inbound, p, req, sink);
-                // The call may have rung for up to a minute with the loop
-                // parked; whatever arrived meanwhile is handled before timers.
-                self.after_blocking_handler = true;
             }
             "BYE" => self.handle_carrier_bye(p, req, sink),
             "CANCEL" => self.handle_carrier_cancel(req, sink),

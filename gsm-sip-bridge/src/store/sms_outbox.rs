@@ -17,8 +17,9 @@
 //! When the bridge starts, before any agent, every message still `queued` or
 //! `sending` is failed ([`fail_unfinished`]), whether or not its line comes back; the
 //! line's agent then posts the notification when it starts
-//! ([`claim_unreported`]), and the retry sweep posts it for a line that does
-//! not. An agent restarted on its own fails its line's messages itself
+//! ([`claim_unreported`]). For a line that does not, the retry sweep posts
+//! it, or with retries off the supervisor's pass makes its one post
+//! ([`unposted`]). An agent restarted on its own fails its line's messages itself
 //! ([`fail_interrupted`]).
 //!
 //! Delivery reports, when a message was queued asking for them, are tracked
@@ -351,8 +352,9 @@ pub fn report(conn: &Connection, id: i64) -> BridgeResult<Option<OutboxReport>> 
 ///
 /// Unlike [`finish`], the notification is left unattempted and unclaimed:
 /// the bridge has no Discord client of its own here. The line's agent claims
-/// and relays it when it starts ([`claim_unreported`]), and the retry sweep
-/// posts it if that line does not start. Returns how many were failed.
+/// and relays it when it starts ([`claim_unreported`]); if that line does not
+/// start, the retry sweep posts it, or with retries off the supervisor's pass
+/// makes its one post ([`unposted`]). Returns how many were failed.
 pub fn fail_unfinished(
     conn: &Connection,
     completed_at: &str,
@@ -418,6 +420,66 @@ pub fn claim_unreported(
         }
     }
     Ok(reports)
+}
+
+/// The notifications still owed a first post that the retry sweep will not
+/// make: no outcome is recorded for them (`pending`), and they are not the
+/// sweep's, because the row was finished with retries off or they are off now
+/// (`retry_enabled`). The line's agent has had [`FIRST_ATTEMPT_LEASE_SECS`]
+/// from the end of sending to post; one whose line does not come back, or
+/// whose relay was lost, is the supervisor's (`sms::delivery`).
+const UNPOSTED: &str = "send_status NOT IN ('queued','sending') AND forwarding_status = 'pending' \
+     AND (retry_eligible = 0 OR NOT ?2) AND first_seen_at <= ?3 \
+     AND (claimed_until IS NULL OR claimed_until <= ?1)";
+
+/// Oldest-first [`UNPOSTED`] notifications. Only a list: [`claim_unposted`]
+/// decides who posts.
+pub fn unposted(
+    conn: &Connection,
+    now: i64,
+    retry_enabled: bool,
+    limit: usize,
+) -> BridgeResult<Vec<OutboxReport>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {REPORT_COLUMNS} FROM sms_outbox WHERE {UNPOSTED} ORDER BY id ASC LIMIT ?4"
+    ))?;
+    let rows = stmt
+        .query_map(
+            rusqlite::params![
+                now,
+                retry_enabled,
+                now - FIRST_ATTEMPT_LEASE_SECS,
+                limit as i64
+            ],
+            report_row,
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Takes the first-attempt lease on one [`UNPOSTED`] notification, so that a
+/// returning agent ([`claim_unreported`]) does not post it too. `true` only
+/// for the caller that took it.
+pub fn claim_unposted(
+    conn: &Connection,
+    id: i64,
+    now: i64,
+    retry_enabled: bool,
+) -> BridgeResult<bool> {
+    Ok(conn.execute(
+        &format!(
+            "UPDATE sms_outbox SET attempt_count = MAX(attempt_count, 1), last_attempt_at = ?1, \
+                                   claimed_until = ?4 \
+             WHERE id = ?5 AND {UNPOSTED}"
+        ),
+        rusqlite::params![
+            now,
+            retry_enabled,
+            now - FIRST_ATTEMPT_LEASE_SECS,
+            now + FIRST_ATTEMPT_LEASE_SECS,
+            id
+        ],
+    )? == 1)
 }
 
 /// Records the outcome of a notification's first attempt. Matches only a

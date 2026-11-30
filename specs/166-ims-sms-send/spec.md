@@ -397,7 +397,7 @@ Each settled delivery outcome is posted to the `[sms]` webhook as a second notif
 
 - **FR-033**: A finished message MUST be relayed to Agent B (`ControlMessage::SmsSendReport`) and posted to the `[sms]` webhook as `SMS to … sent` or `SMS to … not sent`, under `[sms]`'s switches, with the received-SMS table's first-attempt lease. Nothing MUST be posted while the message is `queued` or `sending`.
 - **FR-034**: The send notification MUST carry `Parts sent` and `Parts total` as whole numbers on every message, and the error when it failed.
-- **FR-035**: The retry sweep MUST serve both tables: a failed post is retried as `[Late]` with `Originally finished`, and `abandoned` `retry_max_age_sec` after the message finished, only while `retry_enabled` (snapshotted as `retry_eligible` when the message finished). Without a webhook the notification MUST be `skipped` from the start.
+- **FR-035**: The retry sweep MUST serve both tables: a failed post is retried as `[Late]` with `Originally finished`, and `abandoned` `retry_max_age_sec` after the message finished, only while `retry_enabled` (snapshotted as `retry_eligible` when the message finished). Without a webhook the notification MUST be `skipped` from the start. With retries off the first post MUST still be made, once, including for a line that does not start again.
 - **FR-036**: `sms-status`, `sms_undelivered`, `sms_abandoned`, the oldest-undelivered age and `sms_forwarded_total` MUST include sent-SMS outcomes. `sms_forwarded_total` and `sms_undelivered` MUST gain a `direction` label (`inbound`, `outbound`).
 - **FR-037**: A Discord description MUST be cut on a character boundary, so a long non-Latin text cannot panic the post.
 

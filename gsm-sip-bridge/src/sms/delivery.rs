@@ -9,6 +9,9 @@
 //! - outcomes settled by timeout, and those it settles after a bridge restart;
 //! - outcomes Agent B was handed but never posted: their claim ran out
 //!   (the relay or Agent B failed);
+//! - the first post of a send outcome the retry sweep will not make (retries
+//!   off), when the line's agent has not posted it in time
+//!   ([`post_unposted_outcomes`]);
 //! - late retries of a failed post, every `retry_interval_sec` while
 //!   `retry_enabled`, titled `[Late]`, until `retry_max_age_sec` after the
 //!   message settled, when it is `abandoned`. With `retry_enabled` off a
@@ -30,6 +33,7 @@ use super::discord::{DiscordClient, PostError};
 use crate::config::{AppConfig, SmsConfig};
 use crate::error::BridgeResult;
 use crate::store::sms_delivery::{self, DeliveryNotice, Settled};
+use crate::store::sms_outbox::{self, FirstAttempt, OutboxReport};
 use rusqlite::Connection;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -123,6 +127,57 @@ pub fn pass(
     Ok(out)
 }
 
+/// What [`post_unposted_outcomes`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SendOutcomePosts {
+    pub posted: Vec<i64>,
+    pub failed: Vec<(i64, String)>,
+}
+
+/// Makes the first post of every send outcome nobody else will
+/// (`store::sms_outbox::unposted`). Turning retries off stops later attempts,
+/// not this one. A failed post is recorded `failed`.
+pub fn post_unposted_outcomes(
+    conn: &Connection,
+    now: i64,
+    settings: &PassSettings,
+    post: &mut dyn FnMut(&OutboxReport) -> Result<u16, PostError>,
+) -> BridgeResult<SendOutcomePosts> {
+    let mut out = SendOutcomePosts::default();
+    if !settings.notify {
+        return Ok(out);
+    }
+    for report in sms_outbox::unposted(conn, now, settings.retry_enabled, NOTICE_BATCH)? {
+        if !sms_outbox::claim_unposted(conn, report.id, now, settings.retry_enabled)? {
+            continue;
+        }
+        let result = post(&report);
+        sms_outbox::update_first_attempt(
+            conn,
+            &FirstAttempt {
+                id: report.id,
+                forwarding_status: if result.is_ok() { "sent" } else { "failed" }.to_string(),
+                forwarded_at: Some(jiff::Timestamp::now().to_string()),
+                discord_status_code: match &result {
+                    Ok(code) => Some(i32::from(*code)),
+                    Err(e) => e.status_code().map(i32::from),
+                },
+                last_error: result.as_ref().err().map(PostError::category),
+            },
+        )?;
+        match result {
+            Ok(_) => out.posted.push(report.id),
+            Err(e) => {
+                out.failed.push((report.id, e.category()));
+                if matches!(e, PostError::RateLimited { .. }) {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Starts the pass on a thread of its own: at once, then every
 /// [`PASS_INTERVAL`]. `runtime` runs the Discord posts; without it, or
 /// without a client, notifications are left for a later start.
@@ -193,6 +248,30 @@ fn run_once(
         return;
     }
     let now = jiff::Timestamp::now().as_second();
+    // Send outcomes before delivery outcomes, the order they happened in.
+    let mut post_outcome = |report: &OutboxReport| -> Result<u16, PostError> {
+        let Some((client, runtime)) = poster else {
+            return Err(PostError::Unreachable("no Discord client".into()));
+        };
+        let phone = phones
+            .get(&report.module_id)
+            .map(String::as_str)
+            .or(report.line_phone.as_deref());
+        runtime.block_on(client.forward_sms_report(report, phone, false))
+    };
+    match post_unposted_outcomes(&conn, now, settings, &mut post_outcome) {
+        Ok(out) => {
+            for id in &out.posted {
+                println!("[supervise] sent SMS {id}: send outcome posted to Discord");
+            }
+            for (id, error) in &out.failed {
+                eprintln!(
+                    "[supervise] sent SMS {id}: posting the send outcome to Discord failed ({error})"
+                );
+            }
+        }
+        Err(e) => eprintln!("[supervise] could not post unsent SMS outcomes: {e}"),
+    }
     let mut post = |notice: &DeliveryNotice, late: bool| -> Result<u16, PostError> {
         let Some((client, runtime)) = poster else {
             return Err(PostError::Unreachable("no Discord client".into()));
@@ -248,7 +327,7 @@ fn log(out: &PassOutcome) {
 mod tests {
     use super::*;
     use crate::store::schema::init_schema;
-    use crate::store::sms_outbox::{self, Completion, Forwarding, NewOutboxSms, SendStatus};
+    use crate::store::sms_outbox::{Completion, Forwarding, NewOutboxSms, SendStatus};
     use crate::store::Transport;
 
     const T0: i64 = 1_800_000_000;
@@ -436,6 +515,139 @@ mod tests {
                 assert_eq!(status, "failed", "a failed post is kept with retries off");
             }
         }
+    }
+
+    /// A message left unfinished by a bridge restart, for a line that does
+    /// not start again.
+    fn interrupted_message(conn: &Connection, retry_eligible: bool) -> i64 {
+        let forwarding = Forwarding {
+            forward: true,
+            retry_eligible,
+        };
+        let id = sms_outbox::insert(
+            conn,
+            &NewOutboxSms {
+                module_id: "line-a".into(),
+                destination: "+919000000001".into(),
+                body: "Hello".into(),
+                created_at: "2027-01-15T08:00:00Z".into(), // T0
+                transport: Transport::Volte,
+                parts_total: 1,
+                forwarding,
+                status_reports: false,
+                line_phone: None,
+            },
+        )
+        .unwrap();
+        sms_outbox::fail_unfinished(conn, "2027-01-15T08:00:00Z", forwarding, T0).unwrap();
+        id
+    }
+
+    fn forwarding_status(conn: &Connection, id: i64) -> String {
+        conn.query_row(
+            "SELECT forwarding_status FROM sms_outbox WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    const GRACE: i64 = crate::store::sms::FIRST_ATTEMPT_LEASE_SECS;
+
+    /// The review finding: with retries off the retry sweep never runs, so
+    /// the first post of an interrupted message's outcome is made here, once,
+    /// after the line has had its chance.
+    #[test]
+    fn with_retries_off_an_interrupted_message_is_still_posted_once() {
+        let conn = db();
+        let id = interrupted_message(&conn, false);
+        let off = PassSettings {
+            retry_enabled: false,
+            ..settings(true)
+        };
+        let early = post_unposted_outcomes(&conn, T0 + GRACE - 1, &off, &mut |_| {
+            panic!("the line's agent still has its chance")
+        })
+        .unwrap();
+        assert!(early.posted.is_empty());
+        let out = post_unposted_outcomes(&conn, T0 + GRACE, &off, &mut |_| Ok(204)).unwrap();
+        assert_eq!(out.posted, vec![id]);
+        assert_eq!(forwarding_status(&conn, id), "sent");
+        let again = post_unposted_outcomes(&conn, T0 + 10 * GRACE, &off, &mut |_| {
+            panic!("posted twice")
+        })
+        .unwrap();
+        assert!(again.posted.is_empty());
+    }
+
+    #[test]
+    fn with_retries_off_a_failed_first_post_is_not_tried_again() {
+        let conn = db();
+        let id = interrupted_message(&conn, false);
+        let off = PassSettings {
+            retry_enabled: false,
+            ..settings(true)
+        };
+        let out = post_unposted_outcomes(&conn, T0 + GRACE, &off, &mut |_| {
+            Err(PostError::ServerError(500))
+        })
+        .unwrap();
+        assert_eq!(out.failed, vec![(id, "server_error:500".to_string())]);
+        assert_eq!(forwarding_status(&conn, id), "failed");
+        post_unposted_outcomes(&conn, T0 + 10 * GRACE, &off, &mut |_| {
+            panic!("retried with retries off")
+        })
+        .unwrap();
+    }
+
+    /// A send that ended normally and whose relay to Agent B was lost is owed
+    /// the same first post.
+    #[test]
+    fn with_retries_off_a_lost_relay_of_a_finished_send_is_posted() {
+        let conn = db();
+        let id = interrupted_message(&conn, false);
+        // As `finish` leaves it with retries off: no lease to run out.
+        conn.execute(
+            "UPDATE sms_outbox SET attempt_count = 1, send_status = 'sent' WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+        let off = PassSettings {
+            retry_enabled: false,
+            ..settings(true)
+        };
+        let out = post_unposted_outcomes(&conn, T0 + GRACE, &off, &mut |_| Ok(204)).unwrap();
+        assert_eq!(out.posted, vec![id]);
+    }
+
+    /// The agent and this pass never both post one, and the retry sweep's
+    /// rows stay the sweep's.
+    #[test]
+    fn unposted_outcomes_leave_claimed_and_retried_rows_alone() {
+        let conn = db();
+        interrupted_message(&conn, false);
+        let claimed =
+            sms_outbox::claim_unreported(&conn, "line-a", Transport::Volte, T0 + GRACE - 1)
+                .unwrap();
+        assert_eq!(claimed.len(), 1);
+        let off = PassSettings {
+            retry_enabled: false,
+            ..settings(true)
+        };
+        post_unposted_outcomes(&conn, T0 + GRACE, &off, &mut |_| {
+            panic!("the agent holds it")
+        })
+        .unwrap();
+
+        let conn = db();
+        let swept = interrupted_message(&conn, true);
+        post_unposted_outcomes(&conn, T0 + GRACE, &settings(true), &mut |_| {
+            panic!("the retry sweep's")
+        })
+        .unwrap();
+        // Retries turned off since it finished: no sweep will run for it.
+        let out = post_unposted_outcomes(&conn, T0 + GRACE, &off, &mut |_| Ok(204)).unwrap();
+        assert_eq!(out.posted, vec![swept]);
     }
 
     #[test]

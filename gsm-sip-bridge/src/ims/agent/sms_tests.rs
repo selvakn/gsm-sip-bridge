@@ -931,6 +931,127 @@ fn a_ring_wait_sends_the_rp_acks_owed_for_recorded_reports() {
     assert_rp_ack(&rp_ack, &report, 0x44);
 }
 
+/// Sends a one-part SMS, then has the network refuse its `MESSAGE` long enough
+/// ago that the resend is due now. Returns the RP-MR of the attempt sent.
+fn send_part_with_a_resend_due(h: &mut SmsHarness) -> u8 {
+    let smsc = h.session.smsc().cloned().unwrap();
+    h.outbox.lock().unwrap().set_smsc(Some(&smsc));
+    accept_sms(&h.outbox, &h.outbox_record, "+919000000001", "Hello").unwrap();
+    let control_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    h.with_dispatch_params(control_addr, |session, params, _, _| {
+        drive_outbox(session, params);
+    });
+    let mut buf = [0u8; 4096];
+    let n = h
+        .peer
+        .recv(&mut buf)
+        .expect("expected the SMS-SUBMIT MESSAGE");
+    let (submit, _) = SipRequest::try_parse(&buf[..n]).unwrap().unwrap();
+    let call_id = submit.header("Call-ID").unwrap().to_string();
+    assert!(h.outbox.lock().unwrap().on_sip_response(
+        &call_id,
+        500,
+        "Server Internal Error",
+        Instant::now() - Duration::from_secs(600),
+    ));
+    submit.body_bytes[1]
+}
+
+/// The review finding: an RP-ACK that arrived while the loop was busy (relaying
+/// a received SMS, say) is still queued when the part's resend falls due. The
+/// resend waits for it, so the recipient does not get the text twice.
+#[test]
+fn a_queued_rp_ack_is_served_before_a_due_resend_goes_out() {
+    let mut h = SmsHarness::new();
+    let rp_mr = send_part_with_a_resend_due(&mut h);
+    let ack = rp_answer_request(&[0x03, rp_mr]);
+    let mut state = LoopState::new();
+    let inbound = Inbound::detached();
+    inbound
+        .tx
+        .send((SipMessage::Request(ack.clone()), h.sink.clone()))
+        .unwrap();
+
+    let control_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    h.with_dispatch_params(control_addr, |session, params, reports, _| {
+        state
+            .drive_queued_timers(session, params, &mut &inbound)
+            .unwrap();
+        let (message, sink) = state.held.pop_front().expect("the RP-ACK is next");
+        let SipMessage::Request(req) = message else {
+            panic!("expected the queued request");
+        };
+        handle_message(session, params, reports, &req, &sink);
+        state
+            .drive_queued_timers(session, params, &mut &inbound)
+            .unwrap();
+    });
+
+    // Its `200 OK` is the only thing sent: no second copy of the part.
+    h.expect_ok(&ack);
+    h.peer
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    assert!(h.peer.recv(&mut [0u8; 4096]).is_err(), "nothing was resent");
+    assert_eq!(h.outbox.lock().unwrap().len(), 0, "the part is confirmed");
+}
+
+/// Only the oldest waiting message leaves the queue: a wait that parks the loop
+/// reads the queue itself, so what is behind an `INVITE` must stay there.
+#[test]
+fn looking_for_a_waiting_message_takes_no_more_than_one() {
+    let h = SmsHarness::new();
+    let mut state = LoopState::new();
+    let inbound = Inbound::detached();
+    for rp_mr in [1, 2] {
+        let ack = rp_answer_request(&[0x03, rp_mr]);
+        inbound
+            .tx
+            .send((SipMessage::Request(ack), h.sink.clone()))
+            .unwrap();
+    }
+    assert!(state.message_waiting(&mut &inbound));
+    assert!(state.message_waiting(&mut &inbound));
+    assert_eq!(state.held.len(), 1);
+    assert!(inbound.rx.try_recv().is_ok(), "the second is still queued");
+}
+
+/// A queue that is never found empty does not put the timers off for ever.
+#[test]
+fn a_busy_queue_puts_the_timers_off_only_so_long() {
+    let mut h = SmsHarness::new();
+    send_part_with_a_resend_due(&mut h);
+    let mut state = LoopState::new();
+    let inbound = Inbound::detached();
+    let other = rp_answer_request(&[0x03, 0]);
+    inbound
+        .tx
+        .send((SipMessage::Request(other), h.sink.clone()))
+        .unwrap();
+    h.peer
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let control_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    h.with_dispatch_params(control_addr, |session, params, _, _| {
+        for _ in 0..registration_refresh::MAX_TIMER_DEFERRALS {
+            state
+                .drive_queued_timers(session, params, &mut &inbound)
+                .unwrap();
+        }
+    });
+    let mut buf = [0u8; 4096];
+    assert!(h.peer.recv(&mut buf).is_err(), "put off while it waits");
+
+    h.with_dispatch_params(control_addr, |session, params, _, _| {
+        state
+            .drive_queued_timers(session, params, &mut &inbound)
+            .unwrap();
+    });
+    let n = h.peer.recv(&mut buf).expect("then the resend goes out");
+    let (submit, _) = SipRequest::try_parse(&buf[..n]).unwrap().unwrap();
+    assert_eq!(submit.method, "MESSAGE");
+}
+
 /// With delivery reports asked for, the part goes out with TP-SRR, the RP-ACK
 /// records it with its TP-MR, and the service centre's SMS-STATUS-REPORT, a
 /// `MESSAGE` of its own, is answered `200 OK` at once and RP-ACK only once

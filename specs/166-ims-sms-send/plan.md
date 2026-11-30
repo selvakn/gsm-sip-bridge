@@ -44,6 +44,11 @@ A line's IMS agent gains an **outbox**. The rest of the work wires submitters in
 Review fixes (2026-11-29), one commit on top of the four:
 
 16. **Ring wait.** As merged with `main` (2026-11-30, after #248): `registration_refresh::RingLoop::serve` hands every request outside the ringing call's dialog to `LoopState::dispatch_request`, so a `MESSAGE` reaches `handle_message`, and the SIP answers to submitted parts reach `handle_carrier_response`. `RingLoop::tick` also sends the RP-ACKs owed for recorded reports. The outbox itself is not driven while a call rings. This replaces the branch's own `serve_request`/`RingDispatch`; the Blast Radius rows below that name them describe the branch before the merge.
+Review fixes (2026-11-30), after the merge:
+
+- **Queue before timers.** `begin_pass` and the outbox ask `message_waiting`, which takes at most the oldest queued message into `held`; it replaces the drain after an `INVITE` handler (`after_blocking_handler`). Only one, because a ring wait reads the queue itself and would miss a `CANCEL` moved off it. After `MAX_TIMER_DEFERRALS` (64) passes in a row the timers run anyway. Checked: the refresh and the outbox. `service_calls` (session timer, refresh `ACK`, hold Timer B) and `advance_origination` run earlier in the pass, as on `main`, and are unchanged.
+- **First post with retries off** → D31.
+
 17. **Report matching.** Schema v9 adds `sms_report_fingerprints` and `sms_outbox_parts.sent_at`. `record_report` takes a report matching the fingerprint of a final report already recorded (line, TP-MR, recipient, TP-SCTS) for a repeat and matches it to nothing; each final report leaves one, and `expire` forgets them after `status_report_timeout_sec`. For a first report long after its message settled, it also drops a candidate first sent more than `REPORT_CLOCK_SLACK_SECS` (2 h) after the report's TP-SCTS.
 18. **Docs.** `sms_rp_ack_timeout_sec` documented under `[vowifi]` and `[volte]`, no longer in `[[vowifi.line]]`.
 19. **Web UI.** The part count fills parts with whole characters (`smsSplit`).
@@ -139,7 +144,7 @@ New strings: one log line (`a delivery report from before this part was sent is 
   - `Arc<Mutex<Outbox>>`, shared by the status-listener thread (`submit`) and the dispatch loop (`service`, `on_sip_response`, `on_rp_answer`, `on_registration_replaced`).
   - The mutex is held only for bookkeeping and the non-blocking writes of one pass.
   - The dispatch loop is the only one that sends.
-  - `drive_outbox` runs only when `st.held` is empty, so an RP-ACK already taken off the queue is handled before a timeout can fire on its part.
+  - `drive_outbox` runs only when no message is waiting, held or still queued (`LoopState::drive_queued_timers`, T058), so an RP-ACK that has arrived is handled before a timeout or a resend can act on its part.
 - **Status listener.** The existing thread, which also takes `SmsIntake` (line, enabled, outbox). It answers `SendSms` inline and closes the connection.
 - **`TpMrWriter`.**
   - One background thread per agent, created only when the counter was asked for. Its state is behind a `Condvar`.
