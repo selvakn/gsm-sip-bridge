@@ -3428,16 +3428,19 @@ impl LoopState {
                 .iter()
                 .map(|(name, value)| (*name, value.as_str())),
         );
-        let answer = modification
-            .as_ref()
-            .map_or(media.local_sdp(), |modification| modification.answer());
+        // Unchanged SDP is resent as agreed, versioned above any offer of
+        // ours the carrier may have applied unanswered (RFC 3264 §8).
+        let answer = match &modification {
+            Some(modification) => modification.answer().to_string(),
+            None => media.sdp_to_resend().to_string(),
+        };
         let response = build_uas_response_with_headers(
             200,
             "OK",
             req,
             Some(&call.to_tag),
             Some(contact),
-            Some(answer),
+            Some(&answer),
             &headers,
         );
         if let Err(e) = sink.send(&response) {

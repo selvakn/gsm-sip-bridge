@@ -202,6 +202,14 @@ pub(super) struct EstablishedMedia {
     /// side builds next is versioned above it (RFC 3264 §8: a version never
     /// goes back); `local_sdp` itself stays what was agreed.
     offered_version: u64,
+    /// How many carrier re-INVITEs this side has answered `200 OK` since
+    /// setup, offerless ones included: each is a completed offer/answer
+    /// exchange. A late answer to an offer of ours sent before one of them
+    /// is stale: the carrier answered it before starting that re-INVITE
+    /// (RFC 3261 §14.1 lets neither side start an INVITE while one is open),
+    /// so it must not undo it (specs/166). This side's own exchanges are
+    /// ordered by `CSeq` instead (`hold::PhoneHoldState`).
+    carrier_exchanges: u64,
 }
 
 /// What to do with a re-INVITE naming the active call.
@@ -304,6 +312,7 @@ impl EstablishedMedia {
             carrier_leg: None,
             awaiting_ack: None,
             offered_version: 0,
+            carrier_exchanges: 0,
         })
     }
 
@@ -320,6 +329,7 @@ impl EstablishedMedia {
         self.carrier_leg.as_ref()
     }
 
+    #[cfg(test)]
     pub(super) fn local_sdp(&self) -> &str {
         &self.local_sdp
     }
@@ -347,16 +357,30 @@ impl EstablishedMedia {
         }
     }
 
-    /// Whether `offer`, an offer this side sent earlier, is newer than the
-    /// SDP this side last had accepted: nothing has been agreed since.
-    pub(super) fn is_newer_than_agreed(&self, offer: &str) -> bool {
-        match (
-            sdp::origin_version(offer),
-            sdp::origin_version(&self.local_sdp),
-        ) {
-            (Some(offered), Some(agreed)) => offered > agreed,
-            _ => false,
+    /// How many carrier re-INVITEs this side has answered `200 OK` (see
+    /// [`Self::carrier_exchanges`]): a late answer to an offer of ours sent
+    /// when this was lower is older than the latest of them.
+    pub(super) fn carrier_exchanges(&self) -> u64 {
+        self.carrier_exchanges
+    }
+
+    /// The SDP to send unchanged — the answer to a carrier refresh, or the
+    /// offer in the `200 OK` to an offerless one. When this side has since
+    /// offered a higher version the carrier may have applied (a hold
+    /// re-INVITE refused or never answered), it is first given a version
+    /// above that, so no version goes back (RFC 3264 §8); the content is
+    /// what was agreed.
+    pub(super) fn sdp_to_resend(&mut self) -> &str {
+        if let Some(agreed) = sdp::origin_version(&self.local_sdp) {
+            if self.offered_version > agreed {
+                if let Some(above) =
+                    sdp::with_origin_version(&self.local_sdp, self.offered_version + 1)
+                {
+                    self.local_sdp = above;
+                }
+            }
         }
+        &self.local_sdp
     }
 
     /// [`Self::classify_for`] with the phone/PBX not holding the call.
@@ -559,14 +583,21 @@ impl EstablishedMedia {
     /// replaces it; a retransmission of the same one does not extend the
     /// wait. A request with no readable `CSeq` has no `ACK` that could be
     /// matched to it, so none is awaited.
+    ///
+    /// Each re-INVITE answered `200 OK` is a completed exchange
+    /// ([`Self::carrier_exchanges`]): the carrier finished any transaction
+    /// of this side's before starting it (RFC 3261 §14.1), whether or not
+    /// its `ACK` ever comes.
     pub(super) fn await_ack(&mut self, cseq: Option<u32>, brings_answer: bool, now: Instant) {
         let Some(cseq) = cseq else {
+            self.carrier_exchanges += 1;
             self.awaiting_ack = None;
             return;
         };
         if self.awaiting_ack.is_some_and(|ack| ack.cseq == cseq) {
             return;
         }
+        self.carrier_exchanges += 1;
         self.awaiting_ack = Some(AwaitedAck {
             cseq,
             brings_answer,
@@ -583,8 +614,6 @@ impl EstablishedMedia {
         Some(ack.brings_answer)
     }
 
-    /// Whether the `ACK` of a refresh re-INVITE answered `200 OK` is still
-    /// missing at `now`, past its deadline.
     /// Whether a carrier re-INVITE answered `200 OK` still awaits its `ACK`:
     /// an INVITE transaction on the dialog is open, so this side starts none
     /// of its own (RFC 3261 §14.1, specs/166 hold driver).
@@ -618,6 +647,8 @@ impl EstablishedMedia {
         outcome
     }
 
+    /// Whether the `ACK` of a refresh re-INVITE answered `200 OK` is still
+    /// missing at `now`, past its deadline.
     pub(super) fn ack_overdue(&self, now: Instant) -> bool {
         self.awaiting_ack.is_some_and(|ack| now >= ack.deadline)
     }
@@ -1170,11 +1201,57 @@ pub(super) mod tests {
         let agreed = sdp::origin_version(media.local_sdp()).unwrap();
         let unanswered = sdp::with_origin_version(media.local_sdp(), agreed + 1).unwrap();
         media.note_offer_sent(&unanswered);
-        assert!(media.is_newer_than_agreed(&unanswered));
         let hold = modification(media.classify(Some(LIVE_HOLD_OFFER)));
         assert_eq!(sdp::origin_version(hold.answer()), Some(agreed + 2));
-        media.apply(&hold);
-        assert!(!media.is_newer_than_agreed(&unanswered), "agreed past it");
+    }
+
+    /// specs/166: the SDP resent unchanged (a refresh's answer, an offerless
+    /// refresh's offer) after an offer of ours the carrier never answered is
+    /// versioned above that offer, with the agreed content, and keeps that
+    /// version when resent again. With no such offer it is resent verbatim.
+    #[test]
+    fn the_sdp_resent_after_an_unanswered_offer_of_ours_is_versioned_above_it() {
+        let (mut media, _leg) = live_established(Relabel::Any);
+        assert_eq!(media.sdp_to_resend(), LIVE_OUR_OFFER, "verbatim");
+        let agreed = sdp::origin_version(LIVE_OUR_OFFER).unwrap();
+        let unanswered = sdp::build_hold_reoffer(LIVE_OUR_OFFER, MediaDirection::SendOnly).unwrap();
+        assert_eq!(sdp::origin_version(&unanswered), Some(agreed + 1));
+        media.note_offer_sent(&unanswered);
+        let resent = media.sdp_to_resend().to_string();
+        assert_eq!(sdp::origin_version(&resent), Some(agreed + 2));
+        assert_eq!(
+            sdp::with_origin_version(&resent, agreed).unwrap(),
+            LIVE_OUR_OFFER,
+            "only the version changes"
+        );
+        assert_eq!(media.sdp_to_resend(), resent, "stable once raised");
+    }
+
+    /// specs/166: every carrier re-INVITE answered `200 OK` counts as one
+    /// completed exchange; a retransmission of it does not, and neither
+    /// does an answer to this side's own offer (ordered by `CSeq` instead).
+    #[test]
+    fn each_answered_carrier_reinvite_counts_as_one_exchange() {
+        let (mut media, _leg) = live_established(Relabel::Any);
+        let now = Instant::now();
+        assert_eq!(media.carrier_exchanges(), 0);
+        media.await_ack(Some(7), true, now);
+        media.await_ack(Some(7), true, now);
+        assert_eq!(
+            media.carrier_exchanges(),
+            1,
+            "the retransmission is the same one"
+        );
+        media.take_ack(Some(7));
+        media.await_ack(None, false, now);
+        assert_eq!(media.carrier_exchanges(), 2);
+        let offer = sdp::build_hold_reoffer(LIVE_OUR_OFFER, MediaDirection::SendOnly).unwrap();
+        let answer = format!(
+            "{}a=recvonly\r\n",
+            LIVE_SETUP_ANSWER.replace("73193688 73193688", "73193688 73193689")
+        );
+        assert_eq!(media.take_own_answer(&offer, &answer), Ok(()));
+        assert_eq!(media.carrier_exchanges(), 2, "not the carrier's own");
     }
 
     /// The live resume after the hold: `sendrecv` again, still 102, the

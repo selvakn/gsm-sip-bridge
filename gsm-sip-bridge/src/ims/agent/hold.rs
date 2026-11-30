@@ -22,12 +22,13 @@
 //!   it was, with the local suppression kept. Every final answer is ACKed,
 //!   a refusal on the re-INVITE's own branch (§17.1.1.3), including one that
 //!   arrives after Timer B gave up. A `2xx` that late is the call's state
-//!   only if nothing newer has happened (no re-INVITE open, nothing agreed
-//!   after its offer); otherwise it is ACKed at its own `Contact` and
-//!   changes nothing. Because the carrier may have applied an offer it
-//!   refused to confirm, every SDP this side builds next is versioned above
-//!   it (RFC 3264 §8). A refused direction is offered again only once the phone asks
-//!   for something else first. A hold and resume before the first answer
+//!   only if no offer/answer exchange has completed since it was sent (a
+//!   carrier re-INVITE answered `200 OK`, offerless or not, or a newer
+//!   re-INVITE of ours accepted); otherwise it is ACKed at its own
+//!   `Contact` and changes nothing. Because the carrier may have applied an
+//!   offer it never confirmed, every SDP this side sends next, a resent one
+//!   included, is versioned above it (RFC 3264 §8). A refused direction is
+//!   offered again only once the phone asks for something else first. A hold and resume before the first answer
 //!   coalesce: once a transaction ends, the phone's latest direction is
 //!   compared with what the carrier accepted, and only a difference starts
 //!   another.
@@ -68,6 +69,10 @@ pub(super) struct HoldTransaction {
     /// Its Via branch: the `ACK` of a non-2xx answer reuses it
     /// (RFC 3261 §17.1.1.3).
     branch: String,
+    /// The carrier re-INVITEs answered `200 OK` on the call when it was sent
+    /// ([`EstablishedMedia::carrier_exchanges`](super::reinvite::EstablishedMedia::carrier_exchanges)):
+    /// a late answer is the call's state only while none has been since.
+    carrier_exchanges: u64,
     pub(super) sent_at: Instant,
     /// When to resend it (UDP only; `None` over TCP, which retransmits for
     /// us), and the interval after that.
@@ -90,13 +95,19 @@ pub(super) struct PhoneHoldState {
     /// this side cannot follow, or never answered. Not offered again until
     /// the phone asks for something else, so a refusal does not loop.
     refused: Option<MediaDirection>,
-    /// The re-INVITE Timer B gave up on. Its final answer can still come,
-    /// and is ACKed when it does (a `2xx` left unACKed makes the carrier end
-    /// the call, RFC 3261 §13.3.1.4). A late `2xx` is taken as the call's
-    /// state only when nothing newer has happened since: no re-INVITE open,
-    /// and nothing agreed after its offer
-    /// ([`EstablishedMedia::is_newer_than_agreed`](super::reinvite::EstablishedMedia::is_newer_than_agreed)).
-    expired: Option<HoldTransaction>,
+    /// The latest re-INVITEs Timer B gave up on. A final answer can still
+    /// come, and is ACKed when it does (a `2xx` left unACKed makes the
+    /// carrier end the call, RFC 3261 §13.3.1.4). A late `2xx` is taken as
+    /// the call's state only when no offer/answer exchange has completed
+    /// since it was sent: no carrier re-INVITE answered
+    /// ([`HoldTransaction::carrier_exchanges`]), and no newer re-INVITE of
+    /// ours accepted ([`Self::applied_cseq`]).
+    expired: std::collections::VecDeque<HoldTransaction>,
+    /// The `CSeq` number of the latest of this side's re-INVITEs whose `2xx`
+    /// was taken as the call's state (0 for none). The carrier answers this
+    /// side's re-INVITEs in `CSeq` order, so a late `2xx` to an older one
+    /// must not undo it.
+    applied_cseq: u32,
     /// The latest re-INVITEs whose final answer this side ACKed, by `CSeq`
     /// number, with that `ACK`, resent when the answer is retransmitted
     /// (RFC 3261 §13.2.2.4 for a `2xx`, §17.1.1.2 for any other). A few, as
@@ -104,7 +115,8 @@ pub(super) struct PhoneHoldState {
     settled: std::collections::VecDeque<(u32, String)>,
 }
 
-/// How many settled re-INVITEs' ACKs [`PhoneHoldState::settled`] keeps.
+/// How many settled re-INVITEs' ACKs [`PhoneHoldState::settled`] keeps, and
+/// how many timed-out ones [`PhoneHoldState::expired`] does.
 const SETTLED_KEPT: usize = 4;
 
 impl Default for PhoneHoldState {
@@ -115,7 +127,8 @@ impl Default for PhoneHoldState {
             in_flight: None,
             retry_at: None,
             refused: None,
-            expired: None,
+            expired: std::collections::VecDeque::new(),
+            applied_cseq: 0,
             settled: std::collections::VecDeque::new(),
         }
     }
@@ -237,7 +250,10 @@ impl LoopState {
                     );
                     hold.refused = Some(tx.offered);
                     // Kept, so a final answer that still comes is ACKed.
-                    hold.expired = hold.in_flight.take();
+                    if hold.expired.len() == SETTLED_KEPT {
+                        hold.expired.pop_front();
+                    }
+                    hold.expired.extend(hold.in_flight.take());
                 } else if let Some((at, interval)) = tx.retransmit {
                     if now >= at {
                         let _ = session.transport_mut().and_then(|t| t.send(&tx.request));
@@ -279,6 +295,7 @@ impl LoopState {
                     continue;
                 }
             };
+            let carrier_exchanges = media.carrier_exchanges();
             let session_expires = call
                 .session_refresh
                 .as_ref()
@@ -307,6 +324,7 @@ impl LoopState {
                         offer_sdp,
                         request,
                         branch,
+                        carrier_exchanges,
                         sent_at: now,
                         retransmit: (!call.dialog.use_tcp)
                             .then_some((now + HOLD_RETRANSMIT_INITIAL, HOLD_RETRANSMIT_INITIAL)),
@@ -343,8 +361,8 @@ impl LoopState {
         let now = Instant::now();
         let hold = &mut call.phone_hold;
         let in_flight = hold.in_flight.as_ref().is_some_and(|tx| tx.cseq == cseq);
-        let expired = hold.expired.as_ref().is_some_and(|tx| tx.cseq == cseq);
-        if !in_flight && !expired {
+        let expired = hold.expired.iter().position(|tx| tx.cseq == cseq);
+        if !in_flight && expired.is_none() {
             // A retransmitted final answer to a re-INVITE already settled
             // gets the same ACK again; anything else is not ours.
             if let Some((_, ack)) = hold
@@ -365,25 +383,28 @@ impl LoopState {
             }
             return true;
         }
-        let tx = if in_flight {
-            hold.in_flight.take()
-        } else {
-            hold.expired.take()
+        let tx = match expired {
+            Some(at) if !in_flight => hold.expired.remove(at),
+            _ => hold.in_flight.take(),
         }
         .expect("matched above");
+        let expired = expired.is_some() && !in_flight;
         // Every final answer is ACKed (RFC 3261 §13.2.2.4, §17.1.1.3).
         let success = (200..300).contains(&resp.status);
         // An answer to the re-INVITE still open is the call's state. A late
-        // one, after Timer B, is only when nothing newer has happened: no
-        // re-INVITE open, and nothing agreed since its offer. Otherwise the
-        // carrier has since moved on, and applying it would undo that.
+        // one, after Timer B, is only while no offer/answer exchange has
+        // completed since it was sent: neither side starts an INVITE while
+        // one is open (RFC 3261 §14.1), so the carrier answered it before
+        // any later carrier re-INVITE, and before any newer re-INVITE of
+        // ours, and applying it would undo those. A newer re-INVITE of ours
+        // still open does not count: its answer decides after this one.
         let applies = in_flight
             || (success
-                && call.phone_hold.in_flight.is_none()
+                && cseq > call.phone_hold.applied_cseq
                 && call
                     .established_media
                     .as_ref()
-                    .is_some_and(|media| media.is_newer_than_agreed(&tx.offer_sdp)));
+                    .is_some_and(|media| media.carrier_exchanges() == tx.carrier_exchanges));
         let contact = resp.header("Contact").and_then(super::call::contact_uri);
         let ack = match (success, applies, contact) {
             (true, true, contact) => {
@@ -411,7 +432,8 @@ impl LoopState {
         settled.push_back((cseq, ack));
         if expired && !applies {
             // Timer B already gave up on it: a refusal changes nothing, and
-            // a late 2xx that something newer has overtaken is not applied.
+            // a late 2xx that a completed exchange has overtaken is not
+            // applied.
             tracing::info!(
                 call_id = %call_id,
                 status = resp.status,
@@ -432,6 +454,7 @@ impl LoopState {
                 };
                 match judged {
                     Ok(()) => {
+                        call.phone_hold.applied_cseq = call.phone_hold.applied_cseq.max(cseq);
                         call.phone_hold.confirmed = tx.offered;
                         call.phone_hold.refused = None;
                         if let Some(refresh) = &mut call.session_refresh {
@@ -1386,9 +1409,11 @@ mod tests {
         assert_eq!(rig.received().expect("B's ACK again"), b_ack);
     }
 
-    /// A's late 2xx while the newer B is still open is ACKed and left to B.
+    /// A's late 2xx while the newer B is still open: the carrier answered A
+    /// before B (RFC 3261 §14.1), so A is the call's state until B's own
+    /// answer, which then decides.
     #[test]
-    fn a_late_2xx_while_a_newer_reinvite_is_open_is_acked_but_not_applied() {
+    fn a_late_2xx_while_a_newer_reinvite_is_open_applies_until_the_newer_answer() {
         let mut rig = Rig::new();
         rig.phone_hold("sendonly");
         let start = Instant::now();
@@ -1404,16 +1429,220 @@ mod tests {
             Some(&carrier_answer("a=recvonly", 73193689))
         ));
         assert!(rig.received().unwrap().starts_with("ACK "));
-        assert_eq!(
-            rig.hold().confirmed,
-            MediaDirection::SendRecv,
-            "not applied"
-        );
+        assert_eq!(rig.hold().confirmed, MediaDirection::SendOnly, "A's");
         assert_eq!(
             rig.hold().in_flight.as_ref().map(|tx| tx.cseq),
             Some(cseq_of_request(&b)),
             "B is still the open one"
         );
+        assert!(rig.respond(
+            200,
+            cseq_of_request(&b),
+            Some(&carrier_answer("a=inactive", 73193690))
+        ));
+        assert!(rig.received().unwrap().starts_with("ACK "));
+        assert_eq!(rig.hold().confirmed, MediaDirection::Inactive, "then B's");
+    }
+
+    /// The carrier's in-dialog re-INVITE to call `c1` with `CSeq` `cseq` and
+    /// `body` (`None`: offerless), answered by the loop; the answer it sent.
+    fn carrier_reinvite(rig: &mut Rig, cseq: u32, body: Option<&str>) -> String {
+        let body_headers = body.map_or_else(
+            || "Content-Length: 0\r\n\r\n".to_string(),
+            |b| {
+                format!(
+                    "Content-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{b}",
+                    b.len()
+                )
+            },
+        );
+        let raw = format!(
+            "INVITE sip:me@ims.example SIP/2.0\r\n\
+             Via: SIP/2.0/UDP 198.51.100.48:5060;branch=z9hG4bKcarrier{cseq}\r\n\
+             From: {CALLER_FROM}\r\n\
+             To: <sip:me@ims.example>;tag={OUR_TAG}\r\n\
+             Call-ID: c1\r\nCSeq: {cseq} INVITE\r\n{body_headers}"
+        );
+        let req = SipRequest::try_parse(raw.as_bytes()).unwrap().unwrap().0;
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let sink = SipTransport::connect(peer.local_addr().unwrap(), false)
+            .unwrap()
+            .sink()
+            .unwrap();
+        rig.st
+            .answer_reinvite(&req, &sink, "<sip:me@x>", "x", "IEEE-802.11");
+        let mut buf = [0u8; 8192];
+        let n = peer.recv(&mut buf).unwrap();
+        String::from_utf8_lossy(&buf[..n]).to_string()
+    }
+
+    /// The carrier's `ACK` of its re-INVITE `cseq` to call `c1`, carrying
+    /// `answer`, as the loop takes it.
+    fn carrier_ack(rig: &mut Rig, cseq: u32, answer: &str) {
+        let raw = format!(
+            "ACK sip:me@ims.example SIP/2.0\r\n\
+             Via: SIP/2.0/UDP 198.51.100.48:5060;branch=z9hG4bKack{cseq}\r\n\
+             From: {CALLER_FROM}\r\n\
+             To: <sip:me@ims.example>;tag={OUR_TAG}\r\n\
+             Call-ID: c1\r\nCSeq: {cseq} ACK\r\n\
+             Content-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{answer}",
+            answer.len()
+        );
+        let req = SipRequest::try_parse(raw.as_bytes()).unwrap().unwrap().0;
+        assert_eq!(rig.st.take_refresh_answer(&req), Some(Ok(())));
+    }
+
+    /// Greptile on PR #248: A timed out, then the carrier refreshed the call
+    /// with an offerless re-INVITE, which this side answered with the SDP
+    /// agreed before A and the carrier's ACK completed. A's late 2xx is
+    /// ACKed but does not undo that exchange: the direction, the SDP and the
+    /// dialog's target stay as it left them. The offer in that 200 is
+    /// versioned above A's (RFC 3264 §8).
+    #[test]
+    fn a_late_2xx_after_an_offerless_carrier_refresh_is_acked_but_not_applied() {
+        let mut rig = Rig::new();
+        rig.phone_hold("sendonly");
+        let start = Instant::now();
+        rig.drive_at(start);
+        let a = rig.received().unwrap();
+        rig.drive_at(start + HOLD_TIMER_B);
+
+        let ok = carrier_reinvite(&mut rig, 20, None);
+        assert!(ok.starts_with("SIP/2.0 200 OK\r\n"), "{ok}");
+        let offer = ok.split("\r\n\r\n").nth(1).unwrap();
+        assert_eq!(version_of(offer), version_of(&a) + 1, "above A's");
+        assert_eq!(
+            sdp::parse_offer(offer).unwrap().direction,
+            MediaDirection::SendRecv,
+            "the content agreed before A"
+        );
+        carrier_ack(&mut rig, 20, &carrier_answer("a=sendrecv", 73193689));
+        let after_refresh = rig
+            .st
+            .calls
+            .get("c1")
+            .unwrap()
+            .established_media
+            .as_ref()
+            .unwrap()
+            .local_sdp()
+            .to_string();
+        assert_eq!(after_refresh, offer);
+        let target = rig.st.calls.get("c1").unwrap().dialog.remote_target.clone();
+
+        assert!(respond_with_contact(
+            &mut rig,
+            cseq_of_request(&a),
+            "<sip:old@198.51.100.99:5060>",
+            &carrier_answer("a=recvonly", 73193690)
+        ));
+        let a_ack = rig.received().expect("A's late 2xx is ACKed");
+        assert!(
+            a_ack.starts_with("ACK sip:old@198.51.100.99:5060 SIP/2.0\r\n"),
+            "{a_ack}"
+        );
+        let call = rig.st.calls.get("c1").unwrap();
+        assert_eq!(call.phone_hold.confirmed, MediaDirection::SendRecv);
+        assert_eq!(call.dialog.remote_target, target, "the target stays");
+        assert_eq!(
+            call.established_media.as_ref().unwrap().local_sdp(),
+            after_refresh,
+            "the refresh's SDP stays"
+        );
+        assert!(rig.leg.state().sending, "the carrier leg is not held");
+    }
+
+    /// A carrier refresh with an unchanged offer, answered 200 after A timed
+    /// out, also completes an exchange A's late 2xx must not undo; its
+    /// answer is versioned above A's.
+    #[test]
+    fn a_late_2xx_after_a_carrier_refresh_with_an_offer_is_not_applied() {
+        let mut rig = Rig::new();
+        rig.phone_hold("sendonly");
+        let start = Instant::now();
+        rig.drive_at(start);
+        let a = rig.received().unwrap();
+        rig.drive_at(start + HOLD_TIMER_B);
+        let ok = carrier_reinvite(&mut rig, 20, Some(LIVE_SETUP_ANSWER));
+        assert!(ok.starts_with("SIP/2.0 200 OK\r\n"), "{ok}");
+        let answer = ok.split("\r\n\r\n").nth(1).unwrap();
+        assert!(version_of(answer) > version_of(&a), "{answer}");
+        assert!(rig.respond(
+            200,
+            cseq_of_request(&a),
+            Some(&carrier_answer("a=recvonly", 73193690))
+        ));
+        assert!(rig.received().unwrap().starts_with("ACK "));
+        assert_eq!(rig.hold().confirmed, MediaDirection::SendRecv);
+    }
+
+    /// Two re-INVITEs time out in turn: a late final answer to either is
+    /// ACKed, not only to the latest.
+    #[test]
+    fn late_answers_to_two_timed_out_reinvites_are_both_acked() {
+        let mut rig = Rig::new();
+        rig.phone_hold("sendonly");
+        let start = Instant::now();
+        rig.drive_at(start);
+        let a = rig.received().unwrap();
+        rig.drive_at(start + HOLD_TIMER_B);
+        rig.phone_hold("inactive");
+        rig.drive_at(start + HOLD_TIMER_B);
+        let b = rig.received().unwrap();
+        rig.drive_at(start + HOLD_TIMER_B * 2);
+        assert!(rig.hold().in_flight.is_none(), "both timed out");
+        assert!(rig.respond(488, cseq_of_request(&a), None));
+        assert_non2xx_ack(
+            &rig.received().expect("A's refusal is ACKed"),
+            cseq_of_request(&a),
+        );
+        assert!(rig.respond(
+            200,
+            cseq_of_request(&b),
+            Some(&carrier_answer("a=inactive", 73193689))
+        ));
+        assert!(rig
+            .received()
+            .expect("B's 2xx is ACKed")
+            .starts_with("ACK "));
+        assert_eq!(rig.hold().confirmed, MediaDirection::Inactive);
+    }
+
+    /// A and then B time out, and two late 2xx come in, either order: the
+    /// carrier answered A before B, so B's is the call's state either way.
+    #[test]
+    fn of_two_late_2xx_the_newer_reinvites_wins_whichever_arrives_first() {
+        for a_first in [true, false] {
+            let mut rig = Rig::new();
+            rig.phone_hold("sendonly");
+            let start = Instant::now();
+            rig.drive_at(start);
+            let a = cseq_of_request(&rig.received().unwrap());
+            rig.drive_at(start + HOLD_TIMER_B);
+            rig.phone_hold("inactive");
+            rig.drive_at(start + HOLD_TIMER_B);
+            let b = cseq_of_request(&rig.received().unwrap());
+            rig.drive_at(start + HOLD_TIMER_B * 2);
+            let a_answer = carrier_answer("a=recvonly", 73193689);
+            let b_answer = carrier_answer("a=inactive", 73193690);
+            let order = if a_first {
+                [(a, &a_answer), (b, &b_answer)]
+            } else {
+                [(b, &b_answer), (a, &a_answer)]
+            };
+            for (cseq, answer) in order {
+                assert!(rig.respond(200, cseq, Some(answer)));
+                let ack = rig.received().expect("every late 2xx is ACKed");
+                assert!(ack.contains(&format!("CSeq: {cseq} ACK\r\n")), "{ack}");
+            }
+            assert_eq!(
+                rig.hold().confirmed,
+                MediaDirection::Inactive,
+                "B's (A first: {a_first})"
+            );
+            assert!(!rig.leg.state().sending, "{a_first}");
+        }
     }
 
     /// A timed out, and the newer B was refused: nothing has been agreed

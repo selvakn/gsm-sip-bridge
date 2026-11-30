@@ -110,11 +110,16 @@ Greptile has *actually* found here, at least once, and usually more.
       A transaction this side gave up on (Timer B) still ACKs the answer
       that arrives late. specs/166's hold re-INVITE ACKed only `2xx` (#248).
 - [ ] An answer to a transaction this side gave up on changes state only if
-      nothing newer happened since; otherwise it is ACKed and ignored, the
-      dialog's target included. And the carrier may have applied an offer
-      it never confirmed, so the next SDP is versioned above every offer
-      sent, not above the last one agreed (RFC 3264 §8). Applying a late
-      `2xx` unconditionally undid a newer swap (#248).
+      no exchange has completed since; otherwise it is ACKed and ignored,
+      the dialog's target included. Order exchanges rather than comparing
+      SDP versions (an offerless refresh resends the agreed SDP and moves no
+      version): count the peer's re-INVITEs answered, offerless ones
+      included, and order this side's own by CSeq, so that of two late
+      answers the newer request's wins whichever arrives first. And the carrier may have applied an offer
+      it never confirmed, so *every* SDP sent next, a resent one included,
+      is versioned above every offer sent, not above the last one agreed
+      (RFC 3264 §8). Applying a late `2xx` undid a newer swap, and then,
+      after a version check, still undid an offerless refresh (#248).
 - [ ] When a wait parks the loop and hands requests to the loop's own
       functions, anything those functions end "for every call" must also
       reach the call being set up inside the wait, which is not among them
