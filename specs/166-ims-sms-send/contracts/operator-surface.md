@@ -163,7 +163,7 @@ Delivery outcome (`0103d82`). Title `SMS to <to> delivered`, `partially delivere
 
 ```toml
 [sms]
-# request_status_reports = true        # ask for a delivery report on every part
+# request_status_reports = false       # true asks for a delivery report on every part
 # status_report_timeout_sec = 604800   # 3600..=2592000; each taken part's wait
 ```
 

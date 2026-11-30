@@ -1025,18 +1025,18 @@ fn test_sms_retry_defaults() {
     assert_eq!(cfg.sms.retry_max_age_sec, 604_800);
 }
 
-/// Delivery reports of sent SMS are asked for by default, each part waiting
-/// up to 7 days for its final one.
+/// Delivery reports of sent SMS are off by default; once asked for, each part
+/// waits up to 7 days for its final one.
 #[test]
 fn test_sms_delivery_report_defaults() {
     let f = write_config(&sms_config_with(""));
     let cfg = load_config(f.path()).expect("config must load");
-    assert!(cfg.sms.request_status_reports);
+    assert!(!cfg.sms.request_status_reports);
     assert_eq!(cfg.sms.status_report_timeout_sec, 604_800);
 
-    let f = write_config(&sms_config_with("request_status_reports = false"));
+    let f = write_config(&sms_config_with("request_status_reports = true"));
     let cfg = load_config(f.path()).expect("config must load");
-    assert!(!cfg.sms.request_status_reports);
+    assert!(cfg.sms.request_status_reports);
 }
 
 #[test]

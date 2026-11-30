@@ -50,7 +50,7 @@ The bridge reads a single TOML configuration file specified via `--config`.
 | `retry_interval_sec` | integer | 3600 | Interval of the background retry sweep, per process that owns an SMS Discord client (range 60-86400) |
 | `retry_max_age_sec` | integer | 604800 | A notification still undelivered this long is marked `abandoned` and never posted: a received text counted from when it was received, a sent SMS's outcome from when its sending ended, its delivery outcome from when it settled. With `retry_enabled = false` nothing is abandoned: a failed post stays `failed` (range 3600-2592000) |
 | `outbox_capacity` | integer | 32 | How many SMS each VoWiFi or VoLTE line holds at once while sending them, queued or being sent. One more is refused, not queued: `POST /api/lines/{id}/sms` answers `422` with `<N> messages are already waiting to be confirmed on this line; try again later`. Each line's IMS agent has its own, so it is a limit per line, not for the whole bridge; however many messages wait, a line sends at most 4 parts at once (range 1-1024) |
-| `request_status_reports` | boolean | true | Ask the service centre for a delivery report (SMS-STATUS-REPORT, TS 23.040) on every part of an SMS the bridge sends, show the outcome in the SMS Outbox, and post it to `discord_webhook_url`. Not the same as `[vowifi]`/`[volte]` `sms_delivery_report`, which acknowledges an SMS the line *receives* |
+| `request_status_reports` | boolean | false | Ask the service centre for a delivery report (SMS-STATUS-REPORT, TS 23.040) on every part of an SMS the bridge sends, show the outcome in the SMS Outbox, and post it to `discord_webhook_url`. Not the same as `[vowifi]`/`[volte]` `sms_delivery_report`, which acknowledges an SMS the line *receives* |
 | `status_report_timeout_sec` | integer | 604800 | How long each part of a sent SMS waits for its final delivery report, restarted by every interim report on it; once every part still without one has waited this long, the message settles with what arrived (range 3600-2592000) |
 
 **Retry behaviour.** A text whose Discord post fails stays in the store as
@@ -89,7 +89,7 @@ modem's own storage, where no number is known, gets the one the line last
 gave.
 
 **Delivery reports.** "Sent" means the service centre took every part, not
-that the recipient got them. With `request_status_reports` on (the default),
+that the recipient got them. With `request_status_reports` on (it is off by default),
 every part of a message asks the service centre for a report once it is delivered or
 given up on. Each part of a long message is a short message of its own to the
 network and gets its own report. A report is acknowledged to the service

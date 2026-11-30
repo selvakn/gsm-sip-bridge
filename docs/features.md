@@ -92,7 +92,7 @@ re-bridging audio the modem has already decoded.
   sending off along with the rest of SMS. Each message is one row in the
   store's `sms_outbox` table, with its outcome and how many parts were
   confirmed, and the outcome is posted to the SMS Discord webhook like a
-  received text. With `[sms].request_status_reports` (on by default) the service centre's
+  received text. With `[sms].request_status_reports` (off by default) the service centre's
   delivery reports are collected per part, apart from the send status; once
   every part is sent and a report has arrived, the SMS Outbox shows the
   message in delivery, then delivered, partially delivered

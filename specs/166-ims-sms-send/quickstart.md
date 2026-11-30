@@ -84,7 +84,7 @@ Review fixes (2026-11-29):
 
 ## 6. Live: delivery reports
 
-1. With `[sms].request_status_reports` on (the default), send to a phone you control.
+1. With `[sms].request_status_reports = true`, send to a phone you control.
 2. Expect in the agent log (`grep -a`): an SMS-STATUS-REPORT per part, matched (`sms_id`, `part`), the RP-ACK sent back (the operator may answer it `400 … scb list`, research F11), then the outcome.
 3. Expect in SMS Outbox: `Sent`, `In delivery`, then `Delivered`, and a second badge `Report forwarded`.
 4. Expect a second Discord post `SMS to … delivered` with the same `SMS ID`, `Category` = `sms_delivery`, `Status` = `delivered`, `Parts delivered` = `Parts total`.

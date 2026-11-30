@@ -140,9 +140,9 @@ With SMS or the webhook off, the settling write itself stores `skipped` (`Notice
 
 `abandon_expired_in` (texts and send outcomes) honoured it through `retry_eligible`; `abandon_notices` (delivery outcomes) did not. Now the supervisor calls `abandon_notices` only while `retry_enabled`. With retries off a failed post stays `failed`. The docs' `retry_max_age_sec` row names all three starting points.
 
-### D24. Reports on by default (clarification 2026-11-25)
+### D24. Reports off by default (clarification 2026-11-30)
 
-First off by default (untested live, a second notification per SMS, new inbound traffic). Once checked live (F15), the maintainer turned it on; the release note says an upgraded bridge changes behaviour and how to turn it off. The request is per message, and reports are handled whatever the option says now (clarification 2026-11-22).
+First off by default (untested live, a second notification per SMS, new inbound traffic). Once checked live (F15), the maintainer turned it on (clarification 2026-11-25). Before the merge the maintainer turned it off again (2026-11-30): an operator opts in, and an upgraded bridge sends as before. The request is per message, and reports are handled whatever the option says now (clarification 2026-11-22).
 
 ### D25. Machine-readable notifications (clarifications 2026-11-22 and 2026-11-26)
 
@@ -190,7 +190,7 @@ No answer at all is taken by the network as a delivery that did not complete, an
 - **Buffering an unmatched report for a part sent later.** The operator resends reports anyway (F12), and writing the row at the first send removes the gap (D19).
 - **A separate `submitted_at` column** (D19).
 - **Posting the delivery outcome only from the supervisor, or polling every 5 s** (D21).
-- **Reports off by default** (D24).
+- **Reports on by default** (D24).
 - **A grace window, or revising a settled outcome, for parts in flight at a restart** (D29).
 
 ## Learnings classes checked

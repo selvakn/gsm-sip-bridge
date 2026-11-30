@@ -118,7 +118,7 @@ All four answer `None` from `call_id()`.
 
 | Key | Type | Default | Range | Meaning |
 |---|---|---|---|---|
-| `request_status_reports` | boolean | `true` | - | Set TP-SRR on every part of a message queued while on |
+| `request_status_reports` | boolean | `false` | - | Set TP-SRR on every part of a message queued while on |
 | `status_report_timeout_sec` | integer | 604800 (7 days) | `3600..=2592000` | Each taken part's wait for its final report |
 | `retry_enabled`, `retry_interval_sec`, `retry_max_age_sec` (existing) | | | | Now govern the send and delivery notifications too: retry as `[Late]` every interval, `abandoned` after the max age, only while `retry_enabled` |
 

@@ -3,7 +3,7 @@
 **Feature Branch**: `166-ims-sms-send`
 **Created**: 2026-11-28 (written after the fact; the work landed in three commits: `c35afb5` sending, `c754d64` storing sent SMS, `0103d82` delivery reports)
 **Status**: Implemented
-**Input**: Let an operator send an SMS from a chosen VoWiFi or VoLTE line. The line's IMS agent submits it as SMS-over-IP (TS 24.341 §5.3.1) through the SMS service centre read from the SIM, keeps every part until the service centre confirms it, and resends what was not confirmed without ever delivering a text twice. The first way in is the management web UI. `[sms].enabled = false` switches sending off. Every sent message is stored as one row, shown in a new SMS Outbox section of the web UI, and its outcome is posted to the `[sms]` Discord webhook like a received text. With `[sms].request_status_reports` (on by default) every part asks the service centre for a delivery report, and the message's delivery outcome is stored, shown and posted as well.
+**Input**: Let an operator send an SMS from a chosen VoWiFi or VoLTE line. The line's IMS agent submits it as SMS-over-IP (TS 24.341 §5.3.1) through the SMS service centre read from the SIM, keeps every part until the service centre confirms it, and resends what was not confirmed without ever delivering a text twice. The first way in is the management web UI. `[sms].enabled = false` switches sending off. Every sent message is stored as one row, shown in a new SMS Outbox section of the web UI, and its outcome is posted to the `[sms]` Discord webhook like a received text. With `[sms].request_status_reports` on (off by default) every part asks the service centre for a delivery report, and the message's delivery outcome is stored, shown and posted as well.
 
 > This specification is retrospective. It records what the three commits of this branch do and why, from the commits and the conversations in which they were built and reviewed:
 >
@@ -85,7 +85,7 @@ Sending alone left nothing behind. A message lived only in the agent's memory, s
 ### Session 2026-11-25
 
 - Q: What do the badges show with no webhook? → A: Nothing misleading: the delivery notification is `skipped` in the write that settles the message, not `pending` for up to a minute.
-- Q: Should delivery reports be on by default? → A: Yes. The release note says an upgraded bridge changes behaviour.
+- Q: Should delivery reports be on by default? → A: Yes. The release note says an upgraded bridge changes behaviour. (Reversed 2026-11-30.)
 
 ### Session 2026-11-26
 
@@ -100,6 +100,10 @@ Sending alone left nothing behind. A message lived only in the agent's memory, s
 ### Session 2026-11-29 (delivery reports)
 
 - Q: When does a delivery report get its RP-ACK? → A: Only once it is processed, its store record included. The `MESSAGE`'s SIP `200 OK` goes at once; the RP-ACK, with `In-Reply-To` naming that `MESSAGE`, goes once the store has recorded the report, matched or not. A report the store could not record gets no RP-ACK, so the service centre sends it again.
+
+### Session 2026-11-30
+
+- Q: Should delivery reports stay on by default? → A: No. `[sms].request_status_reports` defaults to `false`, so an upgraded bridge asks for no report and posts no second notification until the operator turns it on. This replaces the 2026-11-25 answer.
 
 ## User Scenarios & Testing *(mandatory)*
 
@@ -261,7 +265,7 @@ The bridge or a line's agent stops while a message is being sent. The parts it h
 
 ### User Story 10 - Delivery reports show whether a sent SMS arrived (Priority: P2)
 
-With `[sms].request_status_reports` on, the default, every part asks the service centre for a delivery report. The operator sees each message move from its send outcome to `In delivery` and then to `Delivered`, `Undelivered`, `Partially delivered n/N` or `Unknown`.
+With `[sms].request_status_reports` on (it is off by default), every part asks the service centre for a delivery report. The operator sees each message move from its send outcome to `In delivery` and then to `Delivered`, `Undelivered`, `Partially delivered n/N` or `Unknown`.
 
 **Why this priority**: `sent` only says the service centre took the message. Whether the recipient got it is what the operator wants to know.
 
@@ -406,7 +410,7 @@ Each settled delivery outcome is posted to the `[sms]` webhook as a second notif
 
 **K. Delivery reports (`0103d82`)**
 
-- **FR-042**: `[sms].request_status_reports` (boolean, default `true`) MUST set TP-SRR on every part of a message queued while it is on. The choice MUST be made per message when it is queued.
+- **FR-042**: `[sms].request_status_reports` (boolean, default `false`) MUST set TP-SRR on every part of a message queued while it is on. The choice MUST be made per message when it is queued.
 - **FR-043**: An SMS-STATUS-REPORT in an RP-DATA MUST be decoded (TP-MR, TP-RA, TP-SCTS, TP-Status) and acknowledged with an RP-ACK, whether or not it matches anything, once it is recorded (FR-043a). A report cut short, or one on an SMS-COMMAND, has nothing to record and MUST be acknowledged at once.
 - **FR-043a**: The RP-ACK for a report on a sent SMS MUST go only after the store has recorded the report, and MUST name the report's `MESSAGE` in `In-Reply-To`; the `MESSAGE`'s SIP `200 OK` MUST NOT wait for it. A report the store could not record, or one received with no store, MUST NOT be acknowledged, so the service centre sends it again.
 - **FR-044**: Each part of a message awaiting reports MUST get a part row with its TP-MR when it is first sent. Its RP-ACK, or a report on it, MUST mark it taken, and only a taken part MUST be waited for.
