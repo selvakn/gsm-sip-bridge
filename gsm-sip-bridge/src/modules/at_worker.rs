@@ -1405,9 +1405,49 @@ pub(crate) mod test_log {
         }
     }
 
+    /// A global subscriber that wants every event and does nothing with it.
+    ///
+    /// `tracing` caches, per log statement, whether any subscriber wants it.
+    /// With only per-thread subscribers, a statement first reached on a
+    /// thread with none (another test running in parallel) can be cached as
+    /// wanted by no one while a capturing thread's subscriber is being
+    /// registered, and that thread then never sees it. This one makes every
+    /// statement "always" wanted, so the cache can never drop one; events
+    /// still go to the current thread's subscriber when it has one.
+    struct WantsEverything;
+
+    impl tracing::Subscriber for WantsEverything {
+        fn register_callsite(
+            &self,
+            _: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::always()
+        }
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+            Some(tracing::level_filters::LevelFilter::TRACE)
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, _: &tracing::Event<'_>) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
     /// Run `f` with every event on this thread, down to `TRACE`, written to
     /// a buffer, and return its result with the text logged.
     pub(crate) fn capture<T>(f: impl FnOnce() -> T) -> (T, String) {
+        static GLOBAL: std::sync::Once = std::sync::Once::new();
+        GLOBAL.call_once(|| {
+            // Only `main` sets a global subscriber, never a test, so this
+            // succeeds; if it ever did not, a subscriber is already there.
+            let _ = tracing::subscriber::set_global_default(WantsEverything);
+        });
         let buffer = Buffer::default();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(buffer.clone())
