@@ -714,7 +714,8 @@ pub(super) fn cseq_number(req: &SipRequest) -> Option<u32> {
 /// The extra headers the session-timer terms put on a `200 OK`.
 pub(super) type TimerHeaders = Vec<(&'static str, String)>;
 
-/// The `Session-Expires` terms for answering a refresh re-INVITE `req`, and
+/// The `Session-Expires` terms for answering a refresh re-INVITE or `UPDATE`
+/// `req` (specs/167), and
 /// the extra headers they put on the `200 OK`. `Err` when the request asks for
 /// an interval below the minimum, which is refused `422` instead.
 pub(super) fn refresh_terms(

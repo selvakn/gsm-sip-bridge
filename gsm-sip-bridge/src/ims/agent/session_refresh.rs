@@ -12,7 +12,9 @@
 //! unchanged by this feature — spec.md User Story 3) — everything here
 //! reacts only to what the carrier says: its own `200 OK`, per RFC 4028
 //! §7.2, and (on any active call) the `Session-Expires` on a session-refresh
-//! re-INVITE it sends, per §9 ([`terms_for_peer_refresh`], `agent::reinvite`).
+//! re-INVITE or `UPDATE` it sends, per §9 ([`terms_for_peer_refresh`],
+//! `agent::reinvite`, and `agent::mod`'s `handle_carrier_update`, specs/167).
+//! Either can start a timer on a call that had none, such as an inbound call.
 
 use std::time::{Duration, Instant};
 
@@ -52,7 +54,7 @@ const MAX_SESSION_REFRESH_ATTEMPTS: u8 = 3;
 ///
 /// Named for the outbound INVITE's roles, where the duty is first set: `Uac`
 /// is always **this bridge** and `Uas` always **the carrier**, including on a
-/// call whose refresh duty was later set by a carrier's re-INVITE
+/// call whose refresh duty was later set by a carrier's re-INVITE or `UPDATE`
 /// ([`terms_for_peer_refresh`]), where the wire roles are the other way round.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Refresher {
@@ -381,8 +383,8 @@ impl SessionIntervalTooSmall {
 }
 
 /// What this bridge states in the `2xx` to a carrier's session-refresh
-/// re-INVITE, and the refresh state the call carries afterwards (RFC 4028
-/// §9, the UAS side — `agent::reinvite`).
+/// re-INVITE or `UPDATE`, and the refresh state the call carries afterwards
+/// (RFC 4028 §9, the UAS side — `agent::reinvite`, specs/167).
 #[derive(Debug, Clone)]
 pub(super) struct PeerRefreshTerms {
     /// The `Session-Expires` value for the `2xx`; `None` when the request
@@ -401,12 +403,13 @@ pub(super) struct PeerRefreshTerms {
     pub(super) state: Option<SessionRefreshState>,
 }
 
-/// The terms for answering a re-INVITE from the carrier that carries
-/// `session_expires` (the raw header value, if any); `carrier_supports_timer`
-/// is whether the request listed `timer` in `Supported`.
+/// The terms for answering a re-INVITE or an `UPDATE` from the carrier that
+/// carries `session_expires` (the raw header value, if any);
+/// `carrier_supports_timer` is whether the request listed `timer` in
+/// `Supported`.
 ///
 /// The `refresher` parameter on that request is relative to the
-/// **re-INVITE's** roles, where the carrier is the UAC: `uac` names the
+/// **request's** roles, where the carrier is the UAC: `uac` names the
 /// carrier and `uas` names this bridge. [`Refresher`] is relative to the
 /// dialog's own refresh duty instead, where `Uac` is always this bridge (it
 /// started as the role of the outbound INVITE's sender) — so the mapping
@@ -448,7 +451,7 @@ pub(super) fn terms_for_peer_refresh(
     if interval < MIN_SESSION_INTERVAL {
         return Err(SessionIntervalTooSmall { requested: delta });
     }
-    // `requested` is in the re-INVITE's roles; see the doc comment above.
+    // `requested` is in the request's roles; see the doc comment above.
     let bridge_refreshes = !carrier_supports_timer || requested == Some(Refresher::Uas);
     let (wire, duty) = if bridge_refreshes {
         ("uas", Refresher::Uac)

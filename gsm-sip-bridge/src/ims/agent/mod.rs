@@ -485,7 +485,11 @@ fn run_inner(
 /// One string for both so the claim and the behaviour cannot drift: each of
 /// these has an arm in [`dispatch_loop`], and anything absent from it is
 /// answered `405 Method Not Allowed` by [`unserved_method_response`] — which
-/// states this same list back, as RFC 3261 §21.4.6 requires.
+/// states this same list back, as RFC 3261 §21.4.6 requires. `UPDATE` is the
+/// one exception: it is served on an answered call's dialog only, where the
+/// `2xx` that set the dialog up claimed it ([`crate::ims::UAS_INVITE_ALLOW`]),
+/// and is answered `405` with this list only on an outbound call still being
+/// set up (specs/167).
 ///
 /// Shorter than what a real UE sends, deliberately. `Allow` is how the network
 /// decides what it may send us, so listing `UPDATE`, `PRACK`, `INFO` and
@@ -3633,8 +3637,9 @@ impl LoopState {
     /// call if a refresh cycle fails in either direction (every resend
     /// exhausted with no valid response, or the carrier's own refresh
     /// never arriving in time). A call with no `session_refresh` at all (no
-    /// `Session-Expires` on its `200 OK`, or an inbound-answered call) is
-    /// untouched — the common case today.
+    /// `Session-Expires` on its `200 OK`, and no carrier re-INVITE or `UPDATE`
+    /// that started a timer since) is untouched. An inbound call gets one only
+    /// that way, as Vodafone's session-refresh `UPDATE` gives it (specs/167).
     fn handle_session_refresh(
         &mut self,
         session: &mut crate::ims::RegisteredSession,

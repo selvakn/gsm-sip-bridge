@@ -4010,7 +4010,8 @@ mod tests {
     /// specs/088 T018 golden: T2's offer is answered with exactly RFC 3312
     /// §13.2 SDP2's shape — our segment met, the offerer's mirrored, its
     /// desired status inverted at the same strength, and no `a=conf:qos`
-    /// (which would invite an `UPDATE` this bridge answers `405`).
+    /// (which would invite an `UPDATE` with an offer, which this bridge
+    /// refuses `488`).
     #[test]
     fn the_t2_offer_gets_the_rfc_3312_answer() {
         use crate::ims::body::fixtures::T2_SDP;

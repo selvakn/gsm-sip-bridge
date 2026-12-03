@@ -137,10 +137,12 @@ pub(super) struct InviteContext<'a> {
 /// from happening a third time; building the header list by hand at any one
 /// site is the mistake this exists to rule out.
 ///
-/// Every header here is carrier-interop boilerplate rather than a promise:
-/// `Supported: timer` without session-refresh (RFC 4028 §9 permits it), and
-/// [`crate::ims::UAS_INVITE_ALLOW`]'s `UPDATE` without an implementation. See
-/// that constant for the measurement that made it necessary.
+/// The headers started as carrier-interop boilerplate rather than a promise:
+/// `Supported: timer` and [`crate::ims::UAS_INVITE_ALLOW`]'s `UPDATE`, claimed
+/// before anything served them. See that constant for the measurement that
+/// made it necessary. Both are honoured now on an answered call: a carrier's
+/// session-refresh re-INVITE or body-less `UPDATE` is answered with a session
+/// timer (specs/167); an `UPDATE` carrying an offer is still refused `488`.
 pub(super) fn uas_answer_headers(access_network_info: &str) -> [(&str, &str); 3] {
     [
         ("Allow", crate::ims::UAS_INVITE_ALLOW),

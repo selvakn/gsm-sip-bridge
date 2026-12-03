@@ -130,9 +130,13 @@ pub(crate) const UAS_ALLOW: &str = "INVITE, ACK, CANCEL, BYE, OPTIONS, MESSAGE, 
 ///
 /// So it is `UPDATE` specifically, not the list's length and not MMTel methods
 /// in general. Jio never actually *sends* an `UPDATE` — the whole capture
-/// contains only INVITE/ACK/BYE — so nothing behind the claim is exercised;
-/// one arriving anyway still draws the honest `405` (with [`UAS_ALLOW`]) that
-/// `agent::method_not_allowed` has always sent.
+/// contains only INVITE/ACK/BYE. Vodafone does: a body-less session-refresh
+/// `UPDATE` about a minute into an answered call, which drew the honest `405`
+/// (with [`UAS_ALLOW`]) until specs/167 (#250). An `UPDATE` on an answered call
+/// is now served on a session-refresh re-INVITE's terms (`agent::mod`'s
+/// `handle_carrier_update`): `200 OK`, or `488` for one with a body, `422`
+/// below the minimum interval, `481` for no such dialog. Only one on an
+/// outbound call still being set up still gets that `405`.
 ///
 /// **Do not "clean this up" to match what the dispatch loop serves.** That is
 /// exactly what `5277765` did to the `Supported` header on RFC-purism grounds,
