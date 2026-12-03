@@ -111,7 +111,7 @@ use super::registration_refresh;
 use super::session_refresh::{self, PeerRefreshTerms, SessionIntervalTooSmall};
 use crate::ims::carrier_leg::{CarrierLabels, CarrierLeg, CarrierLegState};
 use crate::ims::sdp::{self, MediaDirection};
-use crate::ims::sip_client::SipRequest;
+use crate::ims::sip_client::{build_uas_response_with_headers, SipRequest};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -739,6 +739,44 @@ pub(super) fn refresh_terms(
         headers.push(("Require", "timer".to_string()));
     }
     Ok((terms, headers))
+}
+
+/// The extra headers on the `200 OK` to a carrier's session refresh, re-INVITE
+/// or `UPDATE`: the ones every `2xx` this UAS sends carries
+/// ([`inbound::uas_answer_headers`](super::inbound::uas_answer_headers)), then
+/// the session-timer terms. Both paths build their answer from this one list,
+/// so they cannot state different capabilities or terms (specs/167 FR-002).
+pub(super) fn refresh_answer_headers<'a>(
+    access_network_info: &'a str,
+    timer_headers: &'a TimerHeaders,
+) -> Vec<(&'a str, &'a str)> {
+    let mut headers: Vec<(&str, &str)> =
+        super::inbound::uas_answer_headers(access_network_info).to_vec();
+    headers.extend(
+        timer_headers
+            .iter()
+            .map(|(name, value)| (*name, value.as_str())),
+    );
+    headers
+}
+
+/// The `422 Session Interval Too Small` refusing a session refresh, re-INVITE
+/// or `UPDATE`, whose `Session-Expires` is below the minimum (RFC 4028 §9),
+/// with the minimum in `Min-SE` for the carrier to retry with.
+pub(super) fn build_422_too_small(
+    req: &SipRequest,
+    to_tag: &str,
+    too_small: &SessionIntervalTooSmall,
+) -> String {
+    build_uas_response_with_headers(
+        422,
+        "Session Interval Too Small",
+        req,
+        Some(to_tag),
+        None,
+        None,
+        &[("Min-SE", &too_small.min_se())],
+    )
 }
 
 #[cfg(test)]

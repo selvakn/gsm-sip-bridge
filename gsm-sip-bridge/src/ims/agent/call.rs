@@ -374,6 +374,28 @@ impl DialogInfo {
         }
     }
 
+    /// RFC 3261 §12.2.2: a re-INVITE or an `UPDATE` (RFC 3311 §5.2) is a
+    /// target refresh request, so once it is answered `2xx` the dialog's
+    /// remote target is its `Contact`, and the next BYE, UPDATE or re-INVITE
+    /// goes there. A request without one leaves the target as it was. The
+    /// route set never changes after the dialog is established (§12.2), so it
+    /// is left alone.
+    ///
+    /// Called only after the `2xx` is sent. A `2xx` to this side's own hold
+    /// re-INVITE that applies (`hold.rs`) may overwrite the target later: if
+    /// the carrier's `UPDATE` arrived while that re-INVITE was open, the
+    /// re-INVITE's answer wins. Both are the carrier's own Contact for the
+    /// same dialog, and RFC 3311 lets an `UPDATE` cross an INVITE transaction
+    /// without ordering their targets. A body-less `UPDATE` deliberately does
+    /// not bump `EstablishedMedia::carrier_exchanges`: that counts offer/answer
+    /// exchanges, and counting one that carried no SDP would make the hold
+    /// path reject a valid late answer (specs/167 research R4).
+    pub(super) fn apply_target_refresh(&mut self, req: &SipRequest) {
+        if let Some(target) = req.header("Contact").and_then(contact_uri) {
+            self.remote_target = target;
+        }
+    }
+
     /// The `BYE` that ends this dialog. Every teardown path builds it the same
     /// way, with a fresh branch — it was written out four times before.
     pub(super) fn build_bye_for(&self, call_id: &str) -> String {

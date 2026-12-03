@@ -3814,32 +3814,21 @@ impl LoopState {
         let (terms, timer_headers) = match reinvite::refresh_terms(req, Instant::now()) {
             Ok(terms) => terms,
             Err(too_small) => {
-                let min_se = too_small.min_se();
                 tracing::info!(
                     call_id = %call.call_id,
                     requested = too_small.requested,
-                    min_se = %min_se,
+                    min_se = %too_small.min_se(),
                     "declining re-INVITE: its Session-Expires is below the minimum session interval"
                 );
-                let _ = sink.send(&build_uas_response_with_headers(
-                    422,
-                    "Session Interval Too Small",
+                let _ = sink.send(&reinvite::build_422_too_small(
                     req,
-                    Some(&call.to_tag),
-                    None,
-                    None,
-                    &[("Min-SE", &min_se)],
+                    &call.to_tag,
+                    &too_small,
                 ));
                 return;
             }
         };
-        let mut headers: Vec<(&str, &str)> =
-            inbound::uas_answer_headers(access_network_info).to_vec();
-        headers.extend(
-            timer_headers
-                .iter()
-                .map(|(name, value)| (*name, value.as_str())),
-        );
+        let headers = reinvite::refresh_answer_headers(access_network_info, &timer_headers);
         // Unchanged SDP is resent as agreed, versioned above any offer of
         // ours the carrier may have applied unanswered (RFC 3264 §8).
         let answer = match &modification {
@@ -3893,13 +3882,7 @@ impl LoopState {
             ),
         }
         call.session_refresh = terms.state;
-        // RFC 3261 §12.2.2: a re-INVITE is a target refresh request — once it
-        // is answered `2xx`, the dialog's remote target is its `Contact`, and
-        // the next BYE or UPDATE goes there. The route set never changes
-        // after the dialog is established (§12.2), so it is left alone.
-        if let Some(target) = req.header("Contact").and_then(call::contact_uri) {
-            call.dialog.remote_target = target;
-        }
+        call.dialog.apply_target_refresh(req);
     }
 
     /// Advance an outbound origination that is mid-flight (specs/029): watch
