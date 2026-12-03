@@ -361,13 +361,6 @@ impl SessionRefreshState {
             };
         }
     }
-
-    /// The carrier's own in-dialog refresh arrived (`refresher == Uas`).
-    pub(super) fn on_peer_refresh(&mut self, now: Instant) {
-        self.phase = RefreshPhase::WaitingForPeer {
-            deadline: now + peer_deadline_margin(self.interval),
-        };
-    }
 }
 
 /// A carrier's re-INVITE asked for a session interval below RFC 4028's
@@ -879,20 +872,6 @@ mod tests {
         assert_eq!(
             state.verdict(now + Duration::from_secs(60)),
             RefreshVerdict::Overdue
-        );
-    }
-
-    #[test]
-    fn on_peer_refresh_re_arms_the_waiting_for_peer_deadline() {
-        let now = Instant::now();
-        let mut state = SessionRefreshState::from_2xx(Some("300;refresher=uas"), now).unwrap();
-        let later = now + Duration::from_secs(200);
-        state.on_peer_refresh(later);
-        assert_eq!(
-            state.phase,
-            RefreshPhase::WaitingForPeer {
-                deadline: later + Duration::from_secs(268)
-            }
         );
     }
 

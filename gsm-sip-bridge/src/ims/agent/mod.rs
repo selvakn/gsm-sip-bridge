@@ -784,6 +784,19 @@ fn bye_response_if_unmatched<'a>(
     }
 }
 
+/// What a served `UPDATE` did to the call's session timer, for its log line
+/// (specs/167 FR-011), from who refreshed before and after.
+fn update_outcome(before: Option<Refresher>, after: Option<Refresher>) -> &'static str {
+    match (before, after) {
+        (None, None) => "no-timer",
+        (Some(_), None) => "timer-dropped",
+        (None, Some(_)) => "started",
+        (Some(before), Some(after)) if before == after => "re-armed",
+        (Some(_), Some(Refresher::Uas)) => "refresher-to-carrier",
+        (Some(_), Some(Refresher::Uac)) => "refresher-to-bridge",
+    }
+}
+
 fn unserved_method_response(req: &SipRequest, to_tag: &str) -> String {
     if req.method == "CANCEL" {
         return build_uas_response(
@@ -3393,7 +3406,7 @@ impl LoopState {
     ) -> bool {
         let ended = self.handle_pbx_hangup(session, inbound, p)
             || self.handle_attachment_loss(session, p)
-            || self.handle_session_refresh(session, inbound, p)
+            || self.handle_session_refresh(session, inbound, p, Instant::now())
             || self.handle_refresh_ack_timeout(session, inbound, p);
         // Every pass, after the handlers that can end a call: a hold
         // re-INVITE is never started for a call just torn down (specs/166).
@@ -3444,7 +3457,13 @@ impl LoopState {
             "ACK" => self.handle_ack(session, inbound, p, req),
             "NOTIFY" => self.handle_reg_notify(session, p, req, sink)?,
             "MESSAGE" => handle_message(session, p, &mut self.reports, req, sink),
-            "UPDATE" => self.handle_carrier_update(req, sink),
+            "UPDATE" => self.handle_carrier_update(
+                req,
+                sink,
+                &inbound::session_uas_contact(session),
+                &format_sip_addr(session.contact_addr),
+                &p.reg_cfg.access_network_info,
+            ),
             "OPTIONS" => {
                 tracing::debug!("received OPTIONS keepalive; answering 200 OK");
                 respond(
@@ -3621,8 +3640,8 @@ impl LoopState {
         session: &mut crate::ims::RegisteredSession,
         inbound: &Inbound,
         p: &DispatchParams,
+        now: Instant,
     ) -> bool {
-        let now = Instant::now();
         let mut overdue = None;
         for call in self.calls.iter_mut() {
             let Some(refresh) = &mut call.session_refresh else {
@@ -3670,54 +3689,127 @@ impl LoopState {
         }
     }
 
-    /// specs/049, User Story 2: accept the carrier's own in-dialog session
-    /// refresh instead of rejecting it — the only case `UPDATE` is served
-    /// at all today. Anything else (no active call, a different dialog, a
-    /// body carrying an SDP offer, or arriving while this bridge itself
-    /// holds the refresher role) falls through to the same decline this
-    /// bridge has always sent an `UPDATE` (FR-007). A refresh that arrives
-    /// as a re-INVITE instead is `answer_reinvite`'s, which also follows a
-    /// hold or a resume; one sent as an `UPDATE` with an offer is still
-    /// declined here.
-    fn handle_carrier_update(&mut self, req: &SipRequest, sink: &SipSink) {
-        // Call-ID alone does not establish dialog membership (greptile PR
-        // #74 review) — `names_active_dialog` additionally requires both
-        // dialog tags, the same check `bye_response_if_unmatched` already
-        // applies to a `BYE`, so a stale, cross-dialog, or unrelated
-        // body-less `UPDATE` sharing this call's Call-ID cannot reset the
-        // refresh deadline.
-        let accepts = call_in_dialog(req, self.calls.iter())
-            .filter(|call| {
-                req.body.trim().is_empty()
-                    && call
-                        .session_refresh
-                        .as_ref()
-                        .is_some_and(|r| r.refresher() == Refresher::Uas)
-            })
-            .map(|call| call.call_id.clone());
-        if let Some(call_id) = accepts {
-            let call = self
-                .calls
-                .get_mut(&call_id)
-                .expect("just matched in `accepts`");
-            call.session_refresh
-                .as_mut()
-                .expect("just matched Some in `accepts`")
-                .on_peer_refresh(Instant::now());
-            let _ = sink.send(&build_uas_response_with_headers(
-                200,
-                "OK",
-                req,
-                Some(&call.to_tag),
-                None,
-                None,
-                &[("Supported", "timer")],
-            ));
-            tracing::info!(call_id = %call.call_id, "accepted the carrier's own session-timer refresh");
+    /// A carrier's in-dialog `UPDATE` (RFC 3311), served on the terms a
+    /// session-refresh re-INVITE is (specs/167, #250). Vodafone sends a
+    /// body-less one about a minute into an answered call to put it on a
+    /// session timer (`Session-Expires: 7200;refresher=uac`); this bridge
+    /// used to refuse it `405`, contradicting the `Allow` its own `200 OK`
+    /// had claimed.
+    ///
+    /// In order:
+    ///
+    /// - an `UPDATE` naming no answered call's exact dialog (Call-ID and both
+    ///   tags, the #74 check) gets `481`, as an unmatched `BYE` does, except
+    ///   one naming the outbound call still being set up, which keeps the
+    ///   `405` it always got (FR-013);
+    /// - one with a body is an offer this bridge does not take over `UPDATE`,
+    ///   refused `488` as a re-INVITE modification it cannot follow is;
+    /// - a `Session-Expires` below the minimum gets `422` with `Min-SE`;
+    /// - anything else is answered `200 OK` with the same headers and terms a
+    ///   refresh re-INVITE gets (`reinvite::refresh_terms`,
+    ///   `reinvite::refresh_answer_headers`): the call's session timer starts,
+    ///   re-arms, changes hands or is dropped, and the dialog's remote target
+    ///   becomes the `UPDATE`'s `Contact`.
+    ///
+    /// Nothing changes unless the `200 OK` was sent, and every refusal leaves
+    /// the call as it was. A refresh of this side's own still awaiting its
+    /// answer is superseded: the carrier's terms are newer, and the late
+    /// answer no longer matches (`is_awaiting_response`).
+    ///
+    /// `contact` is the `Contact` for the `200 OK`, and `agent` this side's
+    /// address for the `488`'s `Warning`.
+    fn handle_carrier_update(
+        &mut self,
+        req: &SipRequest,
+        sink: &SipSink,
+        contact: &str,
+        agent: &str,
+        access_network_info: &str,
+    ) {
+        let request_call_id = req.header("Call-ID").unwrap_or_default();
+        let Some(call_id) = call_in_dialog(req, self.calls.iter()).map(|call| call.call_id.clone())
+        else {
+            if self.origination.as_ref().is_some_and(|o| o.names(req)) {
+                tracing::info!(
+                    call_id = %request_call_id,
+                    "declining UPDATE: it names the outbound call still being set up"
+                );
+                respond(
+                    sink,
+                    "405 to an UPDATE on a call being set up",
+                    &unserved_method_response(req, &random_hex(4)),
+                );
+                return;
+            }
+            tracing::info!(
+                call_id = %request_call_id,
+                "declining UPDATE: it names no answered call's dialog"
+            );
+            if let Some(response) = bye_response_if_unmatched(req, self.calls.iter()) {
+                respond(sink, "481 to an UPDATE naming no dialog", &response);
+            }
+            return;
+        };
+        let call = self
+            .calls
+            .get_mut(&call_id)
+            .expect("just matched by call_in_dialog");
+        if !req.body.trim().is_empty() {
+            tracing::info!(
+                call_id = %call.call_id,
+                "declining UPDATE: it carries a body, an offer this bridge does not take over UPDATE; the call is unchanged"
+            );
+            respond(
+                sink,
+                "488 to an UPDATE with a body",
+                &build_488_not_acceptable(req, &call.to_tag, agent),
+            );
             return;
         }
-        tracing::debug!("declining UPDATE: not a matching in-dialog session refresh");
-        let _ = sink.send(&unserved_method_response(req, &random_hex(4)));
+        let (terms, timer_headers) = match reinvite::refresh_terms(req, Instant::now()) {
+            Ok(terms) => terms,
+            Err(too_small) => {
+                tracing::info!(
+                    call_id = %call.call_id,
+                    requested = too_small.requested,
+                    min_se = %too_small.min_se(),
+                    "declining UPDATE: its Session-Expires is below the minimum session interval"
+                );
+                respond(
+                    sink,
+                    "422 to an UPDATE",
+                    &reinvite::build_422_too_small(req, &call.to_tag, &too_small),
+                );
+                return;
+            }
+        };
+        let headers = reinvite::refresh_answer_headers(access_network_info, &timer_headers);
+        let response = build_uas_response_with_headers(
+            200,
+            "OK",
+            req,
+            Some(&call.to_tag),
+            Some(contact),
+            None,
+            &headers,
+        );
+        if let Err(e) = sink.send(&response) {
+            // Nothing changes: the carrier will retry or end the call itself.
+            tracing::warn!(call_id = %call.call_id, error = %e, "could not answer the carrier's UPDATE");
+            return;
+        }
+        let outcome = update_outcome(
+            call.session_refresh.as_ref().map(|r| r.refresher()),
+            terms.state.as_ref().map(|r| r.refresher()),
+        );
+        call.session_refresh = terms.state;
+        call.dialog.apply_target_refresh(req);
+        tracing::info!(
+            call_id = %call.call_id,
+            session_expires = terms.session_expires.as_deref().unwrap_or("none"),
+            outcome,
+            "accepted the carrier's session-refresh UPDATE"
+        );
     }
 
     /// A re-INVITE naming the active call (the caller tag already matched).
@@ -6508,134 +6600,748 @@ mod tests {
         call
     }
 
-    #[test]
-    fn handle_carrier_update_accepts_a_matching_body_less_refresh_when_carrier_is_the_refresher() {
-        let mut st = LoopState::new();
-        st.calls.push(active_call_with_refresh("uas"));
+    // ---- a carrier's UPDATE on an answered call (specs/167, #250) ----
+
+    /// The `Contact` on the live Vodafone `UPDATE`, at a documentation address.
+    const UPDATE_CONTACT: &str = "<sip:pcgw@198.51.100.7:6000>";
+
+    /// An `UPDATE` on the test call's dialog (`c1`, the caller's tag `abc`),
+    /// shaped like the live Vodafone one: body-less, `Supported: timer`,
+    /// `Session-Expires: 7200;refresher=uac`, unless the arguments say other.
+    fn update_request(
+        our_to_tag: &str,
+        session_expires: Option<&str>,
+        supported_timer: bool,
+        contact: Option<&str>,
+        body: Option<&str>,
+    ) -> SipRequest {
+        update_request_from(
+            REQUEST_HELPER_CALLER_FROM,
+            our_to_tag,
+            session_expires,
+            supported_timer,
+            contact,
+            body,
+        )
+    }
+
+    fn update_request_from(
+        caller_from: &str,
+        our_to_tag: &str,
+        session_expires: Option<&str>,
+        supported_timer: bool,
+        contact: Option<&str>,
+        body: Option<&str>,
+    ) -> SipRequest {
+        let mut raw = format!(
+            "UPDATE sip:+919000000000@192.0.2.67:50174;transport=TCP SIP/2.0\r\n\
+             Via: SIP/2.0/UDP 198.51.100.7:6000;branch=z9hG4bKupdate\r\n\
+             Max-Forwards: 69\r\n\
+             From: {caller_from}\r\n\
+             To: <sip:+919000000000@ims.example>;tag={our_to_tag}\r\n\
+             Call-ID: c1\r\n\
+             CSeq: 2 UPDATE\r\n"
+        );
+        if let Some(contact) = contact {
+            raw.push_str(&format!("Contact: {contact}\r\n"));
+        }
+        if supported_timer {
+            raw.push_str("Supported: timer\r\n");
+        }
+        if let Some(value) = session_expires {
+            raw.push_str(&format!("Session-Expires: {value}\r\n"));
+        }
+        match body {
+            Some(body) => raw.push_str(&format!(
+                "Content-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )),
+            None => raw.push_str("Content-Length: 0\r\n\r\n"),
+        }
+        SipRequest::try_parse(raw.as_bytes()).unwrap().unwrap().0
+    }
+
+    /// The live-shaped `UPDATE` (spec Background).
+    fn live_update() -> SipRequest {
+        update_request(
+            "our-to-tag",
+            Some("7200;refresher=uac"),
+            true,
+            Some(UPDATE_CONTACT),
+            None,
+        )
+    }
+
+    /// The answer `handle_carrier_update` sends to `req`, read off a real
+    /// socket.
+    fn serve_update(st: &mut LoopState, req: &SipRequest) -> String {
         let (sink, peer) = udp_sink_pair();
+        st.handle_carrier_update(
+            req,
+            &sink,
+            REINVITE_CONTACT,
+            "192.0.2.67:50174",
+            "IEEE-802.11",
+        );
+        recv_response(&peer)
+    }
 
-        st.handle_carrier_update(&in_dialog_request("UPDATE", "our-to-tag"), &sink);
+    /// An answered call with no session timer, as an inbound call is.
+    fn call_without_timer() -> ActiveCall {
+        let mut call = call_with_established_media();
+        call.session_refresh = None;
+        call
+    }
 
-        let resp = recv_response(&peer);
+    /// `(refresher, peer deadline, Session-Expires it would state)`: enough of
+    /// the session timer to tell whether anything changed.
+    fn timer_snapshot(call: &ActiveCall) -> Option<(Refresher, Option<Instant>, String)> {
+        call.session_refresh
+            .as_ref()
+            .map(|r| (r.refresher(), r.peer_deadline(), r.reinvite_header_value()))
+    }
+
+    /// The header lines of `resp` named `names`, in order.
+    fn header_lines(resp: &str, names: &[&str]) -> Vec<String> {
+        resp.split("\r\n")
+            .filter(|line| {
+                names
+                    .iter()
+                    .any(|name| line.starts_with(&format!("{name}: ")))
+            })
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// FR-001, FR-003, FR-003a: the live failure. Vodafone's `UPDATE` on a
+    /// call with no timer was refused `405`; it now starts the carrier's
+    /// session timer and moves the dialog's target to its `Contact`.
+    #[test]
+    fn an_update_starts_a_session_timer_on_a_call_without_one() {
+        let mut st = LoopState::new();
+        st.calls.push(call_without_timer());
+        let before = Instant::now();
+
+        let resp = serve_update(&mut st, &live_update());
+
+        assert!(resp.starts_with("SIP/2.0 200 OK\r\n"), "{resp}");
+        assert!(resp.contains("\r\nCSeq: 2 UPDATE\r\n"), "{resp}");
+        assert!(
+            resp.contains("\r\nSession-Expires: 7200;refresher=uac\r\n"),
+            "{resp}"
+        );
+        assert!(resp.contains("\r\nRequire: timer\r\n"), "{resp}");
+        assert!(
+            resp.contains(&format!("\r\nContact: {REINVITE_CONTACT}\r\n")),
+            "{resp}"
+        );
+        assert!(
+            resp.contains(
+                "\r\nAllow: INVITE, ACK, CANCEL, BYE, OPTIONS, UPDATE, MESSAGE, NOTIFY\r\n"
+            ),
+            "{resp}"
+        );
+        assert!(resp.contains("\r\nSupported: timer, 100rel"), "{resp}");
+        assert!(
+            resp.contains("\r\nTo: <sip:+919000000000@ims.example>;tag=our-to-tag\r\n"),
+            "{resp}"
+        );
+        let call = st.the_call().unwrap();
+        let refresh = call.session_refresh.as_ref().expect("a timer is running");
+        assert_eq!(refresh.refresher(), Refresher::Uas);
+        let deadline = refresh.peer_deadline().expect("waiting for the carrier");
+        assert!(
+            deadline >= before + Duration::from_secs(7200 - 32)
+                && deadline <= Instant::now() + Duration::from_secs(7200 - 32),
+            "{deadline:?}"
+        );
+        assert_eq!(call.dialog.remote_target, "sip:pcgw@198.51.100.7:6000");
+    }
+
+    /// Acceptance 1.2: an `UPDATE` that names this bridge as refresher, or
+    /// whose sender does not support the extension, leaves the duty here.
+    #[test]
+    fn an_update_naming_this_bridge_makes_it_the_refresher() {
+        for (session_expires, supported_timer) in
+            [("7200;refresher=uas", true), ("7200;refresher=uac", false)]
+        {
+            let mut st = LoopState::new();
+            st.calls.push(call_without_timer());
+            let now = Instant::now();
+
+            let resp = serve_update(
+                &mut st,
+                &update_request(
+                    "our-to-tag",
+                    Some(session_expires),
+                    supported_timer,
+                    Some(UPDATE_CONTACT),
+                    None,
+                ),
+            );
+
+            assert!(resp.starts_with("SIP/2.0 200 OK\r\n"), "{resp}");
+            assert!(
+                resp.contains("\r\nSession-Expires: 7200;refresher=uas\r\n"),
+                "{session_expires} {supported_timer}: {resp}"
+            );
+            assert!(!resp.contains("\r\nRequire:"), "{resp}");
+            let refresh = st.the_call().unwrap().session_refresh.as_ref().unwrap();
+            assert_eq!(refresh.refresher(), Refresher::Uac);
+            assert_eq!(
+                refresh.verdict(now + Duration::from_secs(3601)),
+                RefreshVerdict::SendNow
+            );
+        }
+    }
+
+    /// FR-004: an interval below the minimum is refused `422` with `Min-SE`,
+    /// and nothing about the call changes, timer or target.
+    #[test]
+    fn an_update_below_the_minimum_interval_gets_422_and_changes_nothing() {
+        for call in [call_without_timer(), call_with_established_media()] {
+            let mut st = LoopState::new();
+            st.calls.push(call);
+            let timer_before = timer_snapshot(st.the_call().unwrap());
+            let target_before = st.the_call().unwrap().dialog.remote_target.clone();
+
+            let resp = serve_update(
+                &mut st,
+                &update_request("our-to-tag", Some("60"), true, Some(UPDATE_CONTACT), None),
+            );
+
+            assert!(
+                resp.starts_with("SIP/2.0 422 Session Interval Too Small\r\n"),
+                "{resp}"
+            );
+            assert!(resp.contains("\r\nMin-SE: 90\r\n"), "{resp}");
+            let call = st.the_call().unwrap();
+            assert_eq!(timer_snapshot(call), timer_before);
+            assert_eq!(call.dialog.remote_target, target_before);
+        }
+    }
+
+    /// An offerless refresh re-INVITE with the given session-timer headers,
+    /// on the test call's dialog.
+    fn offerless_refresh_reinvite(
+        session_expires: Option<&str>,
+        supported_timer: bool,
+    ) -> SipRequest {
+        let mut raw = format!(
+            "INVITE sip:me@10.0.0.9:5060 SIP/2.0\r\n\
+             Via: SIP/2.0/UDP 10.1.1.1:5067;branch=z9hG4bKreinv\r\n\
+             From: {REQUEST_HELPER_CALLER_FROM}\r\n\
+             To: <sip:me@example.net>;tag=our-to-tag\r\n\
+             Call-ID: c1\r\nCSeq: 1 INVITE\r\n\
+             Contact: {UPDATE_CONTACT}\r\n"
+        );
+        if supported_timer {
+            raw.push_str("Supported: timer\r\n");
+        }
+        if let Some(value) = session_expires {
+            raw.push_str(&format!("Session-Expires: {value}\r\n"));
+        }
+        raw.push_str("Content-Length: 0\r\n\r\n");
+        SipRequest::try_parse(raw.as_bytes()).unwrap().unwrap().0
+    }
+
+    /// FR-002, acceptance 1.4: an `UPDATE` and a refresh re-INVITE with the
+    /// same session-timer headers are answered with the same capabilities and
+    /// terms, and leave the same session timer.
+    #[test]
+    fn update_and_reinvite_answer_the_same_session_timer_terms() {
+        for session_expires in [
+            None,
+            Some("600"),
+            Some("600;refresher=uac"),
+            Some("600;refresher=uas"),
+            Some("7200;refresher=uac"),
+        ] {
+            for supported_timer in [true, false] {
+                let mut by_update = LoopState::new();
+                by_update.calls.push(call_with_established_media());
+                let mut by_reinvite = LoopState::new();
+                by_reinvite.calls.push(call_with_established_media());
+
+                let update_resp = serve_update(
+                    &mut by_update,
+                    &update_request(
+                        "our-to-tag",
+                        session_expires,
+                        supported_timer,
+                        Some(UPDATE_CONTACT),
+                        None,
+                    ),
+                );
+                let reinvite_resp = answer(
+                    &mut by_reinvite,
+                    &offerless_refresh_reinvite(session_expires, supported_timer),
+                );
+
+                let case = format!("{session_expires:?} timer={supported_timer}");
+                assert!(
+                    update_resp.starts_with("SIP/2.0 200 OK\r\n"),
+                    "{case}: {update_resp}"
+                );
+                assert!(
+                    reinvite_resp.starts_with("SIP/2.0 200 OK\r\n"),
+                    "{case}: {reinvite_resp}"
+                );
+                let names = [
+                    "Session-Expires",
+                    "Require",
+                    "Allow",
+                    "Supported",
+                    "Contact",
+                ];
+                assert_eq!(
+                    header_lines(&update_resp, &names),
+                    header_lines(&reinvite_resp, &names),
+                    "{case}"
+                );
+                let state = |st: &LoopState| {
+                    st.the_call()
+                        .unwrap()
+                        .session_refresh
+                        .as_ref()
+                        .map(|r| (r.refresher(), r.reinvite_header_value()))
+                };
+                assert_eq!(state(&by_update), state(&by_reinvite), "{case}");
+            }
+        }
+    }
+
+    /// A transport on the rig's carrier socket, as a request arriving from it
+    /// would be answered on.
+    fn rig_sink(rig: &test_rig::Rig) -> SipSink {
+        crate::ims::sip_client::SipTransport::connect(rig.carrier.local_addr().unwrap(), false)
+            .unwrap()
+            .sink()
+            .unwrap()
+    }
+
+    /// Delivers `req` through the loop's own entry point, as the dispatch
+    /// loop or a parked wait would.
+    fn deliver(rig: &mut test_rig::Rig, req: &SipRequest) {
+        let sink = rig_sink(rig);
+        let inbound = Inbound::detached();
+        rig.with(|st, session, p| st.dispatch_request(session, &inbound, p, req, &sink))
+            .unwrap();
+    }
+
+    /// The live-shaped `UPDATE` on the rig's call.
+    fn rig_update(session_expires: Option<&str>) -> SipRequest {
+        update_request_from(
+            test_rig::CALLER_FROM,
+            test_rig::OUR_TAG,
+            session_expires,
+            true,
+            Some(UPDATE_CONTACT),
+            None,
+        )
+    }
+
+    /// FR-001 through the loop's dispatch: the carrier gets its `200 OK`.
+    #[test]
+    fn the_loop_answers_the_live_vodafone_update() {
+        let mut rig = test_rig::Rig::new();
+        deliver(&mut rig, &rig_update(Some("7200;refresher=uac")));
+        let resp = rig.received().expect("the carrier gets an answer");
+        assert!(resp.starts_with("SIP/2.0 200 OK\r\n"), "{resp}");
+        assert!(resp.contains("\r\nRequire: timer\r\n"), "{resp}");
+        assert_eq!(
+            rig.st
+                .calls
+                .get("c1")
+                .unwrap()
+                .session_refresh
+                .as_ref()
+                .unwrap()
+                .refresher(),
+            Refresher::Uas
+        );
+    }
+
+    /// Acceptance 2.1: each later `UPDATE` re-arms the carrier's timer for a
+    /// full interval again.
+    #[test]
+    fn a_later_update_re_arms_the_carriers_timer() {
+        let mut st = LoopState::new();
+        let mut call = call_without_timer();
+        // A carrier timer whose deadline is 8 s away.
+        let started = Instant::now() - Duration::from_secs(560);
+        call.session_refresh =
+            session_refresh::SessionRefreshState::from_2xx(Some("600;refresher=uas"), started);
+        st.calls.push(call);
+        let before = Instant::now();
+
+        let resp = serve_update(
+            &mut st,
+            &update_request(
+                "our-to-tag",
+                Some("600;refresher=uac"),
+                true,
+                Some(UPDATE_CONTACT),
+                None,
+            ),
+        );
+
         assert!(resp.starts_with("SIP/2.0 200 OK\r\n"), "{resp}");
         let refresh = st.the_call().unwrap().session_refresh.as_ref().unwrap();
-        // Re-armed for another full cycle, not left overdue.
-        assert_eq!(refresh.verdict(Instant::now()), RefreshVerdict::Idle);
-    }
-
-    #[test]
-    fn handle_carrier_update_declines_a_body_carrying_update() {
-        // FR-007: an UPDATE attempting real SDP renegotiation must not be
-        // accepted just because it names the active dialog.
-        let mut st = LoopState::new();
-        st.calls.push(active_call_with_refresh("uas"));
-        let (sink, peer) = udp_sink_pair();
-        let body = "v=0\r\nc=IN IP4 127.0.0.1\r\nm=audio 40000 RTP/AVP 0\r\n";
-        let raw = format!(
-            "UPDATE sip:me@10.0.0.9:5060 SIP/2.0\r\n\
-             Via: SIP/2.0/UDP 10.1.1.1:5067;branch=z9hG4bKone\r\n\
-             From: <sip:caller@example.net>;tag=abc\r\n\
-             To: <sip:me@example.net>;tag=our-to-tag\r\n\
-             Call-ID: c1\r\nCSeq: 3 UPDATE\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
-        let req = SipRequest::try_parse(raw.as_bytes()).unwrap().unwrap().0;
-
-        st.handle_carrier_update(&req, &sink);
-
-        let resp = recv_response(&peer);
+        assert_eq!(refresh.refresher(), Refresher::Uas);
+        let deadline = refresh.peer_deadline().unwrap();
         assert!(
-            resp.starts_with("SIP/2.0 405 Method Not Allowed\r\n"),
-            "{resp}"
+            deadline >= before + Duration::from_secs(600 - 32),
+            "{deadline:?}"
         );
     }
 
+    /// Acceptance 2.2, 2.3: the duty moves to the carrier and back.
     #[test]
-    fn handle_carrier_update_declines_a_different_call_id() {
+    fn an_update_moves_the_refresher_both_ways() {
         let mut st = LoopState::new();
-        st.calls.push(active_call_with_refresh("uas"));
-        let (sink, peer) = udp_sink_pair();
-        let mut req = in_dialog_request("UPDATE", "our-to-tag");
-        req.headers.retain(|(k, _)| k != "Call-ID");
-        req.headers
-            .push(("Call-ID".to_string(), "some-other-call".to_string()));
+        st.calls.push(active_call_with_refresh("uac"));
+        let now = Instant::now();
 
-        st.handle_carrier_update(&req, &sink);
-
-        let resp = recv_response(&peer);
-        assert!(
-            resp.starts_with("SIP/2.0 405 Method Not Allowed\r\n"),
-            "{resp}"
+        let resp = serve_update(
+            &mut st,
+            &update_request(
+                "our-to-tag",
+                Some("600;refresher=uac"),
+                true,
+                Some(UPDATE_CONTACT),
+                None,
+            ),
         );
-    }
+        assert!(resp.starts_with("SIP/2.0 200 OK\r\n"), "{resp}");
+        assert!(resp.contains("\r\nRequire: timer\r\n"), "{resp}");
+        let refresh = st.the_call().unwrap().session_refresh.as_ref().unwrap();
+        assert_eq!(refresh.refresher(), Refresher::Uas);
+        for secs in [0, 300, 567] {
+            assert_ne!(
+                refresh.verdict(now + Duration::from_secs(secs)),
+                RefreshVerdict::SendNow,
+                "the bridge no longer refreshes"
+            );
+        }
 
-    #[test]
-    fn handle_carrier_update_declines_a_matching_call_id_with_the_wrong_dialog_tags() {
-        // greptile PR #74 review: Call-ID alone does not establish dialog
-        // membership — a stale/unrelated UPDATE sharing this call's
-        // Call-ID but naming different dialog tags must not reset the
-        // refresh deadline.
-        let mut st = LoopState::new();
-        st.calls.push(active_call_with_refresh("uas"));
-        let original_deadline = st
-            .the_call()
-            .unwrap()
-            .session_refresh
-            .as_ref()
-            .unwrap()
-            .peer_deadline()
-            .unwrap();
-        let (sink, peer) = udp_sink_pair();
-
-        st.handle_carrier_update(&in_dialog_request("UPDATE", "some-other-to-tag"), &sink);
-
-        let resp = recv_response(&peer);
-        assert!(
-            resp.starts_with("SIP/2.0 405 Method Not Allowed\r\n"),
-            "{resp}"
+        let resp = serve_update(
+            &mut st,
+            &update_request(
+                "our-to-tag",
+                Some("600;refresher=uas"),
+                true,
+                Some(UPDATE_CONTACT),
+                None,
+            ),
         );
+        assert!(resp.starts_with("SIP/2.0 200 OK\r\n"), "{resp}");
+        assert!(!resp.contains("\r\nRequire:"), "{resp}");
         assert_eq!(
             st.the_call()
                 .unwrap()
                 .session_refresh
                 .as_ref()
                 .unwrap()
-                .peer_deadline()
-                .unwrap(),
-            original_deadline,
-            "an unmatched dialog must not reset the refresh deadline"
+                .refresher(),
+            Refresher::Uac
         );
     }
 
+    /// FR-005, acceptance 2.4, 2.5: no `Session-Expires` means no timer.
     #[test]
-    fn handle_carrier_update_declines_when_this_bridge_holds_the_refresher_role() {
-        // The carrier isn't on refresh duty in this case (refresher == Uac)
-        // — its own UPDATE here isn't a refresh this bridge is waiting on.
-        let mut st = LoopState::new();
-        st.calls.push(active_call_with_refresh("uac"));
-        let (sink, peer) = udp_sink_pair();
+    fn an_update_without_session_expires_drops_or_keeps_no_timer() {
+        for call in [call_with_established_media(), call_without_timer()] {
+            let mut st = LoopState::new();
+            st.calls.push(call);
 
-        st.handle_carrier_update(&in_dialog_request("UPDATE", "our-to-tag"), &sink);
+            let resp = serve_update(
+                &mut st,
+                &update_request("our-to-tag", None, true, Some(UPDATE_CONTACT), None),
+            );
 
-        let resp = recv_response(&peer);
+            assert!(resp.starts_with("SIP/2.0 200 OK\r\n"), "{resp}");
+            assert!(!resp.contains("\r\nSession-Expires:"), "{resp}");
+            assert!(!resp.contains("\r\nRequire:"), "{resp}");
+            assert!(st.the_call().unwrap().session_refresh.is_none());
+        }
+    }
+
+    /// Research R5: the carrier's `UPDATE` supersedes this side's own refresh
+    /// still awaiting its answer; the late answer, success or failure,
+    /// changes nothing and does not end the call.
+    #[test]
+    fn a_carriers_update_supersedes_a_refresh_of_ours_in_flight() {
+        for late_status in [200, 408] {
+            let mut rig = test_rig::Rig::new();
+            {
+                let call = rig.st.calls.get_mut("c1").unwrap();
+                let mut refresh = session_refresh::SessionRefreshState::from_2xx(
+                    Some("600;refresher=uac"),
+                    Instant::now(),
+                )
+                .unwrap();
+                refresh.on_sent(5, Instant::now());
+                assert!(refresh.is_awaiting_response(5));
+                call.session_refresh = Some(refresh);
+            }
+
+            deliver(&mut rig, &rig_update(Some("600;refresher=uac")));
+            let resp = rig.received().expect("answered");
+            assert!(resp.starts_with("SIP/2.0 200 OK\r\n"), "{resp}");
+
+            let late = SipResponse {
+                status: late_status,
+                reason: "x".into(),
+                headers: vec![
+                    ("Call-ID".to_string(), "c1".to_string()),
+                    ("CSeq".to_string(), "5 UPDATE".to_string()),
+                ],
+                body: String::new(),
+            };
+            rig.with(|st, session, p| st.handle_carrier_response(session, p, &late));
+
+            let call = rig.st.calls.get("c1").expect("the call is still up");
+            let refresh = call.session_refresh.as_ref().unwrap();
+            assert_eq!(refresh.refresher(), Refresher::Uas, "{late_status}");
+            assert!(refresh.peer_deadline().is_some(), "{late_status}");
+            assert_eq!(refresh.verdict(Instant::now()), RefreshVerdict::Idle);
+        }
+    }
+
+    /// FR-012, SC-002: a timer started by an `UPDATE` ends the call when the
+    /// carrier stops refreshing.
+    #[test]
+    fn the_carriers_missing_refresh_ends_a_call_whose_timer_an_update_started() {
+        let mut rig = test_rig::Rig::new();
+        rig.st.calls.get_mut("c1").unwrap().session_refresh = None;
+        deliver(&mut rig, &rig_update(Some("90;refresher=uac")));
+        let resp = rig.received().expect("answered");
+        assert!(resp.starts_with("SIP/2.0 200 OK\r\n"), "{resp}");
+        let inbound = Inbound::detached();
+
+        let early = Instant::now() + Duration::from_secs(30);
+        assert!(!rig.with(|st, session, p| st.handle_session_refresh(session, &inbound, p, early)));
+        assert!(rig.st.calls.get("c1").is_some());
+
+        let late = Instant::now() + Duration::from_secs(91);
+        assert!(rig.with(|st, session, p| st.handle_session_refresh(session, &inbound, p, late)));
+        assert!(rig.st.calls.get("c1").is_none(), "the call is ended");
+        let bye = rig.received().expect("the carrier gets a BYE");
+        assert!(bye.starts_with("BYE "), "{bye}");
+        // FR-003a: to the UPDATE's Contact.
         assert!(
-            resp.starts_with("SIP/2.0 405 Method Not Allowed\r\n"),
+            bye.starts_with("BYE sip:pcgw@198.51.100.7:6000 SIP/2.0\r\n"),
+            "{bye}"
+        );
+    }
+
+    /// FR-010: with two calls up, an `UPDATE` touches only the one it names.
+    #[test]
+    fn an_update_touches_only_the_call_it_names() {
+        let mut st = LoopState::new();
+        st.calls.push(call_with_established_media());
+        st.calls.push(test_active_call(
+            "c2",
+            "tag-two",
+            REQUEST_HELPER_CALLER_FROM,
+        ));
+        let c1_timer = timer_snapshot(st.calls.get("c1").unwrap());
+        let c1_target = st.calls.get("c1").unwrap().dialog.remote_target.clone();
+        let mut req = update_request(
+            "tag-two",
+            Some("600;refresher=uac"),
+            true,
+            Some(UPDATE_CONTACT),
+            None,
+        );
+        req.headers.retain(|(k, _)| k != "Call-ID");
+        req.headers.push(("Call-ID".to_string(), "c2".to_string()));
+
+        let resp = serve_update(&mut st, &req);
+
+        assert!(resp.starts_with("SIP/2.0 200 OK\r\n"), "{resp}");
+        let c2 = st.calls.get("c2").unwrap();
+        assert_eq!(
+            c2.session_refresh.as_ref().unwrap().refresher(),
+            Refresher::Uas
+        );
+        assert_eq!(c2.dialog.remote_target, "sip:pcgw@198.51.100.7:6000");
+        let c1 = st.calls.get("c1").unwrap();
+        assert_eq!(timer_snapshot(c1), c1_timer);
+        assert_eq!(c1.dialog.remote_target, c1_target);
+    }
+
+    /// FR-007: an `UPDATE` naming no answered call's dialog gets `481`, and
+    /// one sharing the call's Call-ID with the wrong tag changes nothing (the
+    /// #74 check).
+    #[test]
+    fn an_update_naming_no_answered_call_gets_481() {
+        // Another Call-ID.
+        let mut st = LoopState::new();
+        st.calls.push(call_with_established_media());
+        let mut other = live_update();
+        other.headers.retain(|(k, _)| k != "Call-ID");
+        other
+            .headers
+            .push(("Call-ID".to_string(), "some-other-call".to_string()));
+        let resp = serve_update(&mut st, &other);
+        assert!(
+            resp.starts_with("SIP/2.0 481 Call/Transaction Does Not Exist\r\n"),
+            "{resp}"
+        );
+
+        // This Call-ID, the wrong To tag.
+        let timer_before = timer_snapshot(st.the_call().unwrap());
+        let target_before = st.the_call().unwrap().dialog.remote_target.clone();
+        let resp = serve_update(
+            &mut st,
+            &update_request(
+                "some-other-to-tag",
+                Some("7200;refresher=uac"),
+                true,
+                Some(UPDATE_CONTACT),
+                None,
+            ),
+        );
+        assert!(
+            resp.starts_with("SIP/2.0 481 Call/Transaction Does Not Exist\r\n"),
+            "{resp}"
+        );
+        let call = st.the_call().unwrap();
+        assert_eq!(
+            timer_snapshot(call),
+            timer_before,
+            "the deadline is not reset"
+        );
+        assert_eq!(call.dialog.remote_target, target_before);
+
+        // No call up.
+        let resp = serve_update(&mut LoopState::new(), &live_update());
+        assert!(
+            resp.starts_with("SIP/2.0 481 Call/Transaction Does Not Exist\r\n"),
             "{resp}"
         );
     }
 
+    /// FR-006: an `UPDATE` with a body is an offer this bridge does not take,
+    /// refused `488` on the call's own tag; nothing about the call changes.
     #[test]
-    fn handle_carrier_update_declines_with_no_active_call() {
+    fn an_update_with_a_body_gets_488_and_changes_nothing() {
+        let offer = "v=0\r\nc=IN IP4 127.0.0.1\r\nm=audio 40000 RTP/AVP 0\r\n";
+        for body in [offer, reinvite::tests::SETUP_ANSWER] {
+            let mut st = LoopState::new();
+            st.calls.push(call_with_established_media());
+            let timer_before = timer_snapshot(st.the_call().unwrap());
+            let target_before = st.the_call().unwrap().dialog.remote_target.clone();
+
+            let resp = serve_update(
+                &mut st,
+                &update_request(
+                    "our-to-tag",
+                    Some("7200;refresher=uac"),
+                    true,
+                    Some(UPDATE_CONTACT),
+                    Some(body),
+                ),
+            );
+
+            assert!(
+                resp.starts_with("SIP/2.0 488 Not Acceptable Here\r\n"),
+                "{resp}"
+            );
+            assert!(resp.contains(";tag=our-to-tag\r\n"), "{resp}");
+            assert!(
+                resp.contains("\r\nWarning: 304 192.0.2.67:50174 "),
+                "{resp}"
+            );
+            let call = st.the_call().unwrap();
+            assert_eq!(timer_snapshot(call), timer_before);
+            assert_eq!(call.dialog.remote_target, target_before);
+            assert_eq!(call.phone_hold.desired, call.phone_hold.confirmed);
+            assert!(call.phone_hold.in_flight.is_none());
+            assert_eq!(
+                call.established_media.as_ref().unwrap().local_sdp(),
+                reinvite::tests::established().local_sdp()
+            );
+        }
+    }
+
+    /// FR-013: an `UPDATE` on the outbound call still being set up keeps the
+    /// `405` it always got, with the honest `Allow`.
+    #[test]
+    fn an_update_on_the_outbound_call_being_set_up_keeps_405() {
+        let (control, _server) = origination::tests::control_pair();
+        let (pending, _ctrl_tx) = origination::tests::test_pending("out-1", control);
         let mut st = LoopState::new();
-        let (sink, peer) = udp_sink_pair();
+        st.origination = Some(pending);
+        let mut req = live_update();
+        req.headers.retain(|(k, _)| k != "Call-ID");
+        req.headers
+            .push(("Call-ID".to_string(), "out-1".to_string()));
 
-        st.handle_carrier_update(&in_dialog_request("UPDATE", "our-to-tag"), &sink);
+        let resp = serve_update(&mut st, &req);
 
-        let resp = recv_response(&peer);
         assert!(
             resp.starts_with("SIP/2.0 405 Method Not Allowed\r\n"),
             "{resp}"
         );
+        assert!(resp.contains(&format!("\r\nAllow: {ALLOW}\r\n")), "{resp}");
+        assert!(!ALLOW.contains("UPDATE"));
+    }
+
+    /// FR-008, SC-005: no `UPDATE` on an answered call is answered `405`.
+    #[test]
+    fn no_update_on_an_answered_call_is_answered_405() {
+        let shapes = [
+            live_update(),
+            update_request(
+                "our-to-tag",
+                Some("7200;refresher=uas"),
+                true,
+                Some(UPDATE_CONTACT),
+                None,
+            ),
+            update_request("our-to-tag", Some("7200;refresher=uac"), false, None, None),
+            update_request("our-to-tag", Some("60"), true, Some(UPDATE_CONTACT), None),
+            update_request("our-to-tag", None, true, Some(UPDATE_CONTACT), None),
+            update_request("our-to-tag", None, false, None, None),
+            update_request(
+                "our-to-tag",
+                Some("7200;refresher=uac"),
+                true,
+                Some(UPDATE_CONTACT),
+                Some(reinvite::tests::SETUP_ANSWER),
+            ),
+            update_request(
+                "some-other-to-tag",
+                Some("7200;refresher=uac"),
+                true,
+                None,
+                None,
+            ),
+        ];
+        for call in [call_with_established_media, call_without_timer] {
+            for req in &shapes {
+                let mut st = LoopState::new();
+                st.calls.push(call());
+                let resp = serve_update(&mut st, req);
+                assert!(!resp.starts_with("SIP/2.0 405"), "{resp}");
+            }
+        }
+    }
+
+    /// FR-011: each served `UPDATE` names what it did to the timer.
+    #[test]
+    fn update_outcome_names_each_transition() {
+        use Refresher::{Uac, Uas};
+        assert_eq!(update_outcome(None, None), "no-timer");
+        assert_eq!(update_outcome(Some(Uas), None), "timer-dropped");
+        assert_eq!(update_outcome(None, Some(Uas)), "started");
+        assert_eq!(update_outcome(Some(Uas), Some(Uas)), "re-armed");
+        assert_eq!(update_outcome(Some(Uac), Some(Uac)), "re-armed");
+        assert_eq!(update_outcome(Some(Uac), Some(Uas)), "refresher-to-carrier");
+        assert_eq!(update_outcome(Some(Uas), Some(Uac)), "refresher-to-bridge");
     }
 
     // ---- a carrier's re-INVITE on the active call (`agent::reinvite`) -----
