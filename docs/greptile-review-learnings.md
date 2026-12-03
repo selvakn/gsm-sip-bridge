@@ -110,7 +110,11 @@ Greptile has *actually* found here, at least once, and usually more.
       got before, and an older `CSeq` gets `500`. Matching on `Call-ID` and
       tags alone let a UDP copy of an older `UPDATE` restore an old `Contact`
       and old timer terms. Re-INVITEs had the same gap, since only the
-      original INVITE's answer was cached (PR #253).
+      original INVITE's answer was cached (PR #253). Keep answers **per
+      transaction** for 64 × T1 and match retransmissions *before* the order
+      check, as the transaction layer would. A single "last answer" slot let a
+      crossing `UPDATE` turn a re-INVITE's retransmission into `500`, and the
+      `ACK` never came.
 - [ ] Every final response to an INVITE this side sent is ACKed: a `2xx`
       on a new branch, anything else on the INVITE's own branch
       (RFC 3261 §17.1.1.3), and a retransmission gets the same ACK again.

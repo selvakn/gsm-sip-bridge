@@ -802,7 +802,7 @@ fn answer_unless_new(
     req: &SipRequest,
     method: &'static str,
 ) -> bool {
-    match call.dialog.admit_peer_request(req) {
+    match call.dialog.admit_peer_request(req, Instant::now()) {
         PeerRequest::New => false,
         PeerRequest::Retransmitted(response) => {
             tracing::info!(
@@ -848,7 +848,7 @@ fn send_peer_answer(
     response: &str,
 ) -> crate::error::BridgeResult<()> {
     sink.send(response)?;
-    dialog.remember_peer_answer(req, response);
+    dialog.remember_peer_answer(req, response, Instant::now());
     Ok(())
 }
 
@@ -7527,6 +7527,45 @@ mod tests {
         let call = st.the_call().unwrap();
         assert!(call.session_refresh.is_none());
         assert_eq!(call.dialog.remote_target, "sip:sentinel@192.0.2.1");
+    }
+
+    /// PR #253 second review, through both handlers: the carrier's
+    /// re-INVITE is answered, its `200 OK` is lost over UDP, and a body-less
+    /// `UPDATE` crosses it (RFC 3311 §5.1). The re-INVITE's retransmission
+    /// still gets its `200 OK`, so the carrier can `ACK` it, and changes
+    /// nothing the `UPDATE` set.
+    #[test]
+    fn a_re_invite_retransmitted_after_a_crossing_update_still_gets_its_answer() {
+        let mut st = LoopState::new();
+        st.calls.push(call_with_established_media());
+        let reinvite = with_cseq(
+            offerless_refresh_reinvite(Some("600;refresher=uac"), true),
+            "2 INVITE",
+        );
+        let first = answer(&mut st, &reinvite);
+        assert!(first.starts_with("SIP/2.0 200 OK\r\n"), "{first}");
+        let update = with_cseq(
+            update_request(
+                "our-to-tag",
+                Some("600;refresher=uas"),
+                true,
+                Some(MOVED_CONTACT),
+                None,
+            ),
+            "3 UPDATE",
+        );
+        assert!(serve_update(&mut st, &update).starts_with("SIP/2.0 200 OK\r\n"));
+
+        let again = answer(&mut st, &reinvite);
+
+        assert_eq!(again, first);
+        let call = st.the_call().unwrap();
+        assert_eq!(call.dialog.remote_target, "sip:pcgw@198.51.100.8:6000");
+        assert_eq!(
+            call.session_refresh.as_ref().unwrap().refresher(),
+            Refresher::Uac,
+            "the UPDATE's terms stand"
+        );
     }
 
     /// RFC 3261 §12.2.2 on the re-INVITE path: a re-INVITE older than the

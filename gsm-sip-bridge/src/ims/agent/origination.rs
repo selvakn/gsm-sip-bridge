@@ -252,7 +252,8 @@ enum OriginationStep {
     /// The `VETH_INVITE_TIMEOUT` window, previously a blocking
     /// `veth_rx.recv_timeout`.
     AwaitingVeth {
-        dialog: DialogInfo,
+        /// Boxed: the dialog is by far the largest thing a step carries.
+        dialog: Box<DialogInfo>,
         /// `None` (specs/037-p-early-media) means the audio relay is
         /// already running — started once the early veth handshake
         /// resolved (`tick_pending_origination`) — so there is nothing left
@@ -1156,7 +1157,7 @@ impl PendingOrigination {
         }
 
         self.step = OriginationStep::AwaitingVeth {
-            dialog,
+            dialog: Box::new(dialog),
             veth_rx,
             answer_codec: answer.codec,
             answer_dtmf_payload_type: answer.dtmf_payload_type,
@@ -1769,7 +1770,7 @@ fn finish_origination(
         // `build_200_ok_bye` only falls back to it when the incoming request's
         // own To header lacks a tag, which a real in-dialog BYE never does.
         to_tag: from_tag,
-        dialog,
+        dialog: *dialog,
         call_id,
         caller: destination,
         answered_at: Timestamp::now(),
