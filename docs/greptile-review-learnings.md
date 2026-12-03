@@ -104,6 +104,13 @@ Greptile has *actually* found here, at least once, and usually more.
       "last used" after `build_update_for` pre-incremented it, so a BYE after
       a session-timer UPDATE reused its number (specs/166). Every builder now
       takes the number and then moves it on.
+- [ ] A carrier request that changes the dialog (a re-INVITE, an `UPDATE`)
+      is ordered against the dialog's remote sequence number (RFC 3261
+      §12.2.2) before it changes anything. A retransmission gets the answer it
+      got before, and an older `CSeq` gets `500`. Matching on `Call-ID` and
+      tags alone let a UDP copy of an older `UPDATE` restore an old `Contact`
+      and old timer terms. Re-INVITEs had the same gap, since only the
+      original INVITE's answer was cached (PR #253).
 - [ ] Every final response to an INVITE this side sent is ACKed: a `2xx`
       on a new branch, anything else on the INVITE's own branch
       (RFC 3261 §17.1.1.3), and a retransmission gets the same ACK again.

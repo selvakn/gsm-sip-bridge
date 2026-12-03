@@ -95,7 +95,7 @@ use std::time::{Duration, Instant, SystemTime};
 use call::test_active_call;
 use call::{
     classify_in_dialog_invite, handle_bye, hangup_carrier, report_answered_call_ended, ActiveCall,
-    InDialogInvite,
+    DialogInfo, InDialogInvite, PeerRequest,
 };
 use origination::{
     begin_origination, tick_pending_origination, OriginationStatus, PendingOrigination,
@@ -790,6 +790,82 @@ fn bye_response_if_unmatched<'a>(
 
 /// What a served `UPDATE` did to the call's session timer, for its log line
 /// (specs/167 FR-011), from who refreshed before and after.
+/// Answers a carrier re-INVITE or `UPDATE` (`method`) that is not new on
+/// `call`'s dialog, per [`DialogInfo::admit_peer_request`]: a retransmission
+/// gets the answer it got before, and an older request `500` (RFC 3261
+/// §12.2.2). Either way nothing about the call changes. `true` when `req` was
+/// answered here; `false` when it is new and the caller handles it, its
+/// `CSeq` now recorded.
+fn answer_unless_new(
+    sink: &SipSink,
+    call: &mut ActiveCall,
+    req: &SipRequest,
+    method: &'static str,
+) -> bool {
+    match call.dialog.admit_peer_request(req) {
+        PeerRequest::New => false,
+        PeerRequest::Retransmitted(response) => {
+            tracing::info!(
+                call_id = %call.call_id,
+                method,
+                "resending the answer to a retransmitted request; the call is unchanged"
+            );
+            respond(sink, "resent answer to a retransmission", &response);
+            true
+        }
+        PeerRequest::OutOfOrder { last } => {
+            tracing::info!(
+                call_id = %call.call_id,
+                method,
+                cseq = req.header("CSeq").unwrap_or_default(),
+                last_cseq = last,
+                "refusing an out-of-order request 500: a newer one was already processed; the call is unchanged"
+            );
+            respond(
+                sink,
+                "500 to an out-of-order request",
+                &build_uas_response(
+                    500,
+                    "Server Internal Error",
+                    req,
+                    Some(&call.to_tag),
+                    None,
+                    None,
+                ),
+            );
+            true
+        }
+    }
+}
+
+/// Sends `response` to the carrier's re-INVITE or `UPDATE` `req`, and on
+/// success remembers it on `dialog` to resend if `req` is retransmitted
+/// ([`answer_unless_new`]).
+fn send_peer_answer(
+    sink: &SipSink,
+    dialog: &mut DialogInfo,
+    req: &SipRequest,
+    response: &str,
+) -> crate::error::BridgeResult<()> {
+    sink.send(response)?;
+    dialog.remember_peer_answer(req, response);
+    Ok(())
+}
+
+/// [`send_peer_answer`] for a refusal, logging a send failure as
+/// [`respond`] does: a refusal changes nothing, so there is nothing to undo.
+fn send_peer_refusal(
+    sink: &SipSink,
+    dialog: &mut DialogInfo,
+    req: &SipRequest,
+    what: &str,
+    response: &str,
+) {
+    if let Err(e) = send_peer_answer(sink, dialog, req, response) {
+        tracing::warn!(error = %e, response = %what, "failed to send SIP response");
+    }
+}
+
 fn update_outcome(before: Option<Refresher>, after: Option<Refresher>) -> &'static str {
     match (before, after) {
         (None, None) => "no-timer",
@@ -3759,15 +3835,21 @@ impl LoopState {
             .calls
             .get_mut(&call_id)
             .expect("just matched by call_in_dialog");
+        if answer_unless_new(sink, call, req, "UPDATE") {
+            return;
+        }
         if !req.body.trim().is_empty() {
             tracing::info!(
                 call_id = %call.call_id,
                 "declining UPDATE: it carries a body, an offer this bridge does not take over UPDATE; the call is unchanged"
             );
-            respond(
+            let response = build_488_not_acceptable(req, &call.to_tag, agent);
+            send_peer_refusal(
                 sink,
+                &mut call.dialog,
+                req,
                 "488 to an UPDATE with a body",
-                &build_488_not_acceptable(req, &call.to_tag, agent),
+                &response,
             );
             return;
         }
@@ -3780,11 +3862,8 @@ impl LoopState {
                     min_se = %too_small.min_se(),
                     "declining UPDATE: its Session-Expires is below the minimum session interval"
                 );
-                respond(
-                    sink,
-                    "422 to an UPDATE",
-                    &reinvite::build_422_too_small(req, &call.to_tag, &too_small),
-                );
+                let response = reinvite::build_422_too_small(req, &call.to_tag, &too_small);
+                send_peer_refusal(sink, &mut call.dialog, req, "422 to an UPDATE", &response);
                 return;
             }
         };
@@ -3798,7 +3877,7 @@ impl LoopState {
             None,
             &headers,
         );
-        if let Err(e) = sink.send(&response) {
+        if let Err(e) = send_peer_answer(sink, &mut call.dialog, req, &response) {
             // Nothing changes: the carrier will retry or end the call itself.
             tracing::warn!(call_id = %call.call_id, error = %e, "could not answer the carrier's UPDATE");
             return;
@@ -3851,26 +3930,26 @@ impl LoopState {
         else {
             return;
         };
-        let decline = |why: &str| {
-            tracing::info!(call_id = %call.call_id, why, "declining re-INVITE; the session is unchanged");
-            let _ = sink.send(&build_488_not_acceptable(req, &call.to_tag, agent));
-        };
         if !names_active_dialog(req, &call.call_id, &call.to_tag, &call.dialog.to) {
-            decline("the request does not carry this call's dialog tags");
+            tracing::info!(call_id = %call.call_id, why = "the request does not carry this call's dialog tags", "declining re-INVITE; the session is unchanged");
+            let _ = sink.send(&build_488_not_acceptable(req, &call.to_tag, agent));
             return;
         }
+        if answer_unless_new(sink, call, req, "INVITE") {
+            return;
+        }
+        let decline = |dialog: &mut DialogInfo, why: &str| {
+            tracing::info!(call_id = %call.call_id, why, "declining re-INVITE; the session is unchanged");
+            let response = build_488_not_acceptable(req, &call.to_tag, agent);
+            send_peer_refusal(sink, dialog, req, "488 to a re-INVITE", &response);
+        };
         // RFC 3261 §14.2: this side's own hold re-INVITE is open on the
         // dialog, so the carrier's waits and retries (specs/166).
         if call.phone_hold.in_flight.is_some() {
             tracing::info!(call_id = %call.call_id, "answering the carrier's re-INVITE 491: this side's hold re-INVITE is still open");
-            let _ = sink.send(&build_uas_response(
-                491,
-                "Request Pending",
-                req,
-                Some(&call.to_tag),
-                None,
-                None,
-            ));
+            let response =
+                build_uas_response(491, "Request Pending", req, Some(&call.to_tag), None, None);
+            send_peer_refusal(sink, &mut call.dialog, req, "491 to a re-INVITE", &response);
             return;
         }
         // The phone/PBX's own hold narrows any answer (specs/166).
@@ -3886,12 +3965,21 @@ impl LoopState {
             inbound::InviteBody::Offerless => None,
             inbound::InviteBody::Refuse { response, reason } => {
                 tracing::info!(call_id = %call.call_id, reason = %reason, "declining re-INVITE: its body cannot be read as a session description; the call is unchanged");
-                let _ = sink.send(&response);
+                send_peer_refusal(
+                    sink,
+                    &mut call.dialog,
+                    req,
+                    "refusal of an unreadable re-INVITE body",
+                    &response,
+                );
                 return;
             }
         };
         let Some(media) = call.established_media.as_mut() else {
-            decline("no session description was recorded at setup");
+            decline(
+                &mut call.dialog,
+                "no session description was recorded at setup",
+            );
             return;
         };
         // An offerless refresh's answer is brought by its `ACK`.
@@ -3900,7 +3988,7 @@ impl LoopState {
             reinvite::ReinviteVerdict::OfferlessRefresh => (true, None),
             reinvite::ReinviteVerdict::Modify(modification) => (false, Some(modification)),
             reinvite::ReinviteVerdict::Decline(why) => {
-                decline(why);
+                decline(&mut call.dialog, why);
                 return;
             }
         };
@@ -3917,11 +4005,8 @@ impl LoopState {
                     min_se = %too_small.min_se(),
                     "declining re-INVITE: its Session-Expires is below the minimum session interval"
                 );
-                let _ = sink.send(&reinvite::build_422_too_small(
-                    req,
-                    &call.to_tag,
-                    &too_small,
-                ));
+                let response = reinvite::build_422_too_small(req, &call.to_tag, &too_small);
+                send_peer_refusal(sink, &mut call.dialog, req, "422 to a re-INVITE", &response);
                 return;
             }
         };
@@ -3941,7 +4026,7 @@ impl LoopState {
             Some(&answer),
             &headers,
         );
-        if let Err(e) = sink.send(&response) {
+        if let Err(e) = send_peer_answer(sink, &mut call.dialog, req, &response) {
             // Nothing changes: the carrier will retry or end the call itself.
             tracing::warn!(call_id = %call.call_id, error = %e, "could not answer the carrier's re-INVITE");
             return;
@@ -7032,12 +7117,15 @@ mod tests {
 
         let resp = serve_update(
             &mut st,
-            &update_request(
-                "our-to-tag",
-                Some("600;refresher=uas"),
-                true,
-                Some(UPDATE_CONTACT),
-                None,
+            &with_cseq(
+                update_request(
+                    "our-to-tag",
+                    Some("600;refresher=uas"),
+                    true,
+                    Some(UPDATE_CONTACT),
+                    None,
+                ),
+                "3 UPDATE",
             ),
         );
         assert!(resp.starts_with("SIP/2.0 200 OK\r\n"), "{resp}");
@@ -7334,6 +7422,138 @@ mod tests {
                 assert!(!resp.starts_with("SIP/2.0 405"), "{resp}");
             }
         }
+    }
+
+    /// `req` with its `CSeq` header replaced by `cseq` (`"3 UPDATE"`).
+    fn with_cseq(mut req: SipRequest, cseq: &str) -> SipRequest {
+        for (name, value) in &mut req.headers {
+            if name.eq_ignore_ascii_case("CSeq") {
+                *value = cseq.to_string();
+            }
+        }
+        req
+    }
+
+    const MOVED_CONTACT: &str = "<sip:pcgw@198.51.100.8:6000>";
+
+    /// PR #253 review: a retransmitted `UPDATE` (UDP) gets the answer it got
+    /// before and is not applied again.
+    #[test]
+    fn a_retransmitted_update_gets_the_same_answer_and_changes_nothing() {
+        let mut st = LoopState::new();
+        st.calls.push(call_without_timer());
+        let first = serve_update(&mut st, &live_update());
+        assert!(first.starts_with("SIP/2.0 200 OK\r\n"), "{first}");
+        // Applied again, the copy would restore both of these.
+        let call = st.calls.get_mut("c1").unwrap();
+        call.session_refresh = None;
+        call.dialog.remote_target = "sip:sentinel@192.0.2.1".to_string();
+
+        let again = serve_update(&mut st, &live_update());
+
+        assert_eq!(again, first);
+        let call = st.the_call().unwrap();
+        assert!(call.session_refresh.is_none());
+        assert_eq!(call.dialog.remote_target, "sip:sentinel@192.0.2.1");
+    }
+
+    /// PR #253 review, RFC 3261 §12.2.2: a delayed copy of an older `UPDATE`
+    /// arriving after a newer one is refused `500` and cannot restore the old
+    /// timer terms or target.
+    #[test]
+    fn an_older_update_arriving_late_gets_500_and_undoes_nothing() {
+        let mut st = LoopState::new();
+        st.calls.push(call_without_timer());
+        let newer = with_cseq(
+            update_request(
+                "our-to-tag",
+                Some("600;refresher=uas"),
+                true,
+                Some(MOVED_CONTACT),
+                None,
+            ),
+            "3 UPDATE",
+        );
+        assert!(serve_update(&mut st, &newer).starts_with("SIP/2.0 200 OK\r\n"));
+        let target = st.the_call().unwrap().dialog.remote_target.clone();
+        assert_eq!(target, "sip:pcgw@198.51.100.8:6000");
+
+        let older = serve_update(&mut st, &live_update());
+
+        assert!(
+            older.starts_with("SIP/2.0 500 Server Internal Error\r\n"),
+            "{older}"
+        );
+        assert!(older.contains("\r\nCSeq: 2 UPDATE\r\n"), "{older}");
+        let call = st.the_call().unwrap();
+        assert_eq!(call.dialog.remote_target, target);
+        assert_eq!(
+            call.session_refresh.as_ref().unwrap().refresher(),
+            Refresher::Uac,
+            "the newer UPDATE's terms stand"
+        );
+    }
+
+    /// A retransmitted refusal gets the same refusal.
+    #[test]
+    fn a_retransmitted_refused_update_gets_the_same_refusal() {
+        let mut st = LoopState::new();
+        st.calls.push(call_without_timer());
+        let too_small = update_request("our-to-tag", Some("60"), true, Some(UPDATE_CONTACT), None);
+        let first = serve_update(&mut st, &too_small);
+        assert!(first.starts_with("SIP/2.0 422 "), "{first}");
+        assert_eq!(serve_update(&mut st, &too_small), first);
+    }
+
+    /// PR #253 review, the same class on the re-INVITE path: a retransmitted
+    /// re-INVITE gets the `200 OK` it got before and is not applied again.
+    #[test]
+    fn a_retransmitted_re_invite_gets_the_same_answer_and_changes_nothing() {
+        let mut st = LoopState::new();
+        st.calls.push(call_with_established_media());
+        let req = with_cseq(
+            offerless_refresh_reinvite(Some("600;refresher=uac"), true),
+            "2 INVITE",
+        );
+        let first = answer(&mut st, &req);
+        assert!(first.starts_with("SIP/2.0 200 OK\r\n"), "{first}");
+        let call = st.calls.get_mut("c1").unwrap();
+        call.session_refresh = None;
+        call.dialog.remote_target = "sip:sentinel@192.0.2.1".to_string();
+
+        let again = answer(&mut st, &req);
+
+        assert_eq!(again, first);
+        let call = st.the_call().unwrap();
+        assert!(call.session_refresh.is_none());
+        assert_eq!(call.dialog.remote_target, "sip:sentinel@192.0.2.1");
+    }
+
+    /// RFC 3261 §12.2.2 on the re-INVITE path: a re-INVITE older than the
+    /// last request processed is refused `500` and changes nothing.
+    #[test]
+    fn an_older_re_invite_gets_500_and_changes_nothing() {
+        let mut st = LoopState::new();
+        st.calls.push(call_with_established_media());
+        st.calls.get_mut("c1").unwrap().dialog.remote_cseq = Some(5);
+        let refresh_before = st.the_call().unwrap().session_refresh.is_some();
+
+        let resp = answer(
+            &mut st,
+            &with_cseq(
+                offerless_refresh_reinvite(Some("90;refresher=uac"), true),
+                "4 INVITE",
+            ),
+        );
+
+        assert!(
+            resp.starts_with("SIP/2.0 500 Server Internal Error\r\n"),
+            "{resp}"
+        );
+        let call = st.the_call().unwrap();
+        assert_eq!(call.session_refresh.is_some(), refresh_before);
+        assert_ne!(call.dialog.remote_target, "sip:pcgw@198.51.100.7:6000");
+        assert_eq!(call.dialog.remote_cseq, Some(5));
     }
 
     /// FR-011: each served `UPDATE` names what it did to the timer.

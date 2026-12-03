@@ -127,6 +127,12 @@ No mocks. **Never** put a real IMSI, IMEI or MSISDN in code, tests or docs.
 - **T026** also runs every shape on a call with and without a timer. **T014** is covered by `update_outcome_names_each_transition`; the log lines themselves are checked live in T032.
 - **T030** also fixed two comments the plan did not list but that this change made false: `uas_answer_headers`' doc (`inbound.rs`, "`UPDATE` without an implementation", "`Supported: timer` without session-refresh") and a test doc in `sdp.rs` (an `a=conf:qos` "would invite an `UPDATE` this bridge answers `405`"). It also dropped a stale reference to `agent::method_not_allowed`, which no longer exists, from the `UAS_INVITE_ALLOW` doc.
 - **T032**: both carriers were run (2026-12-03). SC-001 used Vodafone VoWiFi inbound, image `167-update-9d362f4`, 16:16–16:18 IST. SC-003 used Jio VoWiFi inbound on the Pi, image `167-update-652c190-arm64`, 16:53–16:54 IST. Vodafone's `UPDATE` carried the INVITE's own `Contact`, so the target refresh was exercised but not observably moved. See `live-verification.md`.
+- **Review follow-up (PR #253, Greptile P1)**: not in the plan. A retransmitted or delayed older `UPDATE` (over UDP) was applied again, so it could restore an older `Contact` and timer terms. Re-INVITEs had the same gap, which predates this change. `DialogInfo` now keeps the carrier's remote sequence number (RFC 3261 §12.2.2) and the last answer it got:
+  - a retransmission gets that answer again;
+  - an older request gets `500`;
+  - neither changes the call.
+
+  Both the `UPDATE` and re-INVITE handlers go through this check. Carrier `BYE` and other in-dialog methods are not ordered, because none of them changes the dialog. Tests: `admit_peer_request_orders_the_carriers_requests_by_cseq`, `the_remote_sequence_number_starts_at_the_answered_invites`, `a_retransmitted_update_gets_the_same_answer_and_changes_nothing`, `an_older_update_arriving_late_gets_500_and_undoes_nothing`, `a_retransmitted_refused_update_gets_the_same_refusal`, `a_retransmitted_re_invite_gets_the_same_answer_and_changes_nothing`, `an_older_re_invite_gets_500_and_changes_nothing`.
 
 ## Traceability
 
