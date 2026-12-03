@@ -18,7 +18,7 @@ use crate::ims::body;
 use crate::ims::carrier_leg::CarrierLeg;
 use crate::ims::lifecycle::{BridgedCall, CallStage};
 use crate::ims::sdp;
-use crate::ims::sip_client::{random_hex, SipResponse};
+use crate::ims::sip_client::{random_hex, SipRequest, SipResponse};
 use crate::vowifi::control::{reason, write_msg, ControlMessage};
 use jiff::Timestamp;
 use std::net::{IpAddr, TcpStream, UdpSocket};
@@ -252,7 +252,8 @@ enum OriginationStep {
     /// The `VETH_INVITE_TIMEOUT` window, previously a blocking
     /// `veth_rx.recv_timeout`.
     AwaitingVeth {
-        dialog: DialogInfo,
+        /// Boxed: the dialog is by far the largest thing a step carries.
+        dialog: Box<DialogInfo>,
         /// `None` (specs/037-p-early-media) means the audio relay is
         /// already running — started once the early veth handshake
         /// resolved (`tick_pending_origination`) — so there is nothing left
@@ -502,6 +503,15 @@ impl PendingOrigination {
     /// `Call-ID`, correlated by `CSeq` at the response arm instead).
     pub(super) fn matches_response(&self, resp: &SipResponse) -> bool {
         resp.header("Call-ID")
+            .is_some_and(|id| id.trim() == self.call_id)
+    }
+
+    /// Does this carrier request name this attempt's call? Matched by
+    /// `Call-ID`, like [`matches_response`](Self::matches_response): an
+    /// `UPDATE` on a call still being set up is refused `405`, not taken for
+    /// a request on no dialog (specs/167 FR-013).
+    pub(super) fn names(&self, req: &SipRequest) -> bool {
+        req.header("Call-ID")
             .is_some_and(|id| id.trim() == self.call_id)
     }
 
@@ -1147,7 +1157,7 @@ impl PendingOrigination {
         }
 
         self.step = OriginationStep::AwaitingVeth {
-            dialog,
+            dialog: Box::new(dialog),
             veth_rx,
             answer_codec: answer.codec,
             answer_dtmf_payload_type: answer.dtmf_payload_type,
@@ -1760,7 +1770,7 @@ fn finish_origination(
         // `build_200_ok_bye` only falls back to it when the incoming request's
         // own To header lacks a tag, which a real in-dialog BYE never does.
         to_tag: from_tag,
-        dialog,
+        dialog: *dialog,
         call_id,
         caller: destination,
         answered_at: Timestamp::now(),
@@ -1787,7 +1797,7 @@ fn finish_origination(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::ims::sdp::NegotiatedCodec;
     use std::net::{Ipv4Addr, SocketAddr, TcpListener};
@@ -1797,7 +1807,7 @@ mod tests {
     /// dropped peer would reset the connection on the next write), so
     /// callers keep both halves in scope even though only the client half
     /// is read from `control`'s field position.
-    fn control_pair() -> (TcpStream, TcpStream) {
+    pub(in crate::ims::agent) fn control_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let client = TcpStream::connect(addr).unwrap();
@@ -1871,7 +1881,7 @@ mod tests {
     /// disconnected `ctrl_rx` as caller-abandonment, so any test that drives
     /// a tick (rather than calling `on_carrier_response` directly) must keep
     /// it alive for the duration.
-    fn test_pending(
+    pub(in crate::ims::agent) fn test_pending(
         call_id: &str,
         control: TcpStream,
     ) -> (PendingOrigination, mpsc::Sender<ControlMessage>) {
@@ -1917,6 +1927,30 @@ mod tests {
             established_media: None,
         };
         (p, ctrl_tx)
+    }
+
+    /// An in-dialog request naming `call_id`, shaped like a carrier `UPDATE`.
+    fn update_naming(call_id: &str) -> SipRequest {
+        let raw = format!(
+            "UPDATE sip:9000000000@10.0.0.2:5060 SIP/2.0\r\n\
+             Via: SIP/2.0/TCP 198.51.100.7:6000;branch=z9hG4bKupd\r\n\
+             From: <sip:9000000001@example.test>;tag=rtag\r\n\
+             To: <sip:9000000000@example.test>;tag=ftag\r\n\
+             Call-ID: {call_id}\r\n\
+             CSeq: 2 UPDATE\r\n\
+             Content-Length: 0\r\n\r\n"
+        );
+        SipRequest::try_parse(raw.as_bytes()).unwrap().unwrap().0
+    }
+
+    /// FR-013: the pending attempt claims a request on its own Call-ID only.
+    #[test]
+    fn names_matches_only_its_own_call_id() {
+        let (control, _server) = control_pair();
+        let (p, _ctrl_tx) = test_pending("out-names-1", control);
+        assert!(p.names(&update_naming("out-names-1")));
+        assert!(!p.names(&update_naming("out-names-2")));
+        assert!(!p.names(&update_naming("out-names-10")));
     }
 
     fn provisional_183_with_sdp(call_id: &str) -> SipResponse {

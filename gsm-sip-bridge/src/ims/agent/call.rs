@@ -290,9 +290,123 @@ pub(super) struct DialogInfo {
     /// `activate_swap` in `registration_refresh.rs` rewrites `local_addr` and
     /// this at the switch; nothing else may assume they stay fixed.
     pub(super) security_verify: Option<String>,
+    /// The carrier's side of the dialog's sequence numbers: the highest `CSeq`
+    /// of a carrier request this side has processed on it (RFC 3261 §12.2.2's
+    /// "remote sequence number"). On a call we answered it starts at the
+    /// INVITE's; on one we placed it is empty until the carrier's first
+    /// request. Only the requests that change the dialog (a re-INVITE, an
+    /// `UPDATE`) move it, so it can lag the carrier's real count, which only
+    /// ever lets an old request through, never refuses a new one. See
+    /// [`admit_peer_request`](Self::admit_peer_request).
+    pub(super) remote_cseq: Option<u32>,
+    /// The answers sent to the carrier's re-INVITEs and `UPDATE`s on this
+    /// dialog that it may still retransmit, each resent unchanged to a
+    /// retransmission of its own request (RFC 3261 §17.2.1, §17.2.2). One per
+    /// transaction, not one per dialog: a body-less `UPDATE` may cross a
+    /// re-INVITE still awaiting its `ACK` (RFC 3311 §5.1), and that
+    /// re-INVITE's retransmission must still get its `200 OK`, though its
+    /// `CSeq` is now below [`remote_cseq`](Self::remote_cseq).
+    pub(super) peer_answers: Vec<PeerAnswer>,
+}
+
+/// How long a carrier may retransmit its request, and so how long its answer
+/// is kept to resend: 64 × T1, Timer B for an INVITE and Timer F for an
+/// `UPDATE`, equal at the IMS T1 of 2 s.
+const PEER_ANSWER_LIFETIME: Duration = super::reg_subscription::TIMER_F;
+
+/// At most this many answers are kept per dialog; the oldest goes first. A
+/// carrier has one or two transactions open on a dialog at a time.
+const MAX_PEER_ANSWERS: usize = 8;
+
+/// A `CSeq` header value's number and method (`"2 UPDATE"`).
+fn parse_cseq(value: &str) -> Option<(u32, &str)> {
+    let mut parts = value.split_whitespace();
+    let number = parts.next()?.parse().ok()?;
+    Some((number, parts.next()?))
+}
+
+/// See [`DialogInfo::peer_answers`].
+pub(super) struct PeerAnswer {
+    cseq: u32,
+    method: String,
+    response: String,
+    /// When the carrier can no longer be retransmitting the request.
+    until: Instant,
+}
+
+/// How a carrier re-INVITE or `UPDATE` on an established dialog relates to
+/// the ones already processed on it ([`DialogInfo::admit_peer_request`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PeerRequest {
+    /// Newer than any processed: handle it. The dialog has already recorded
+    /// its `CSeq`.
+    New,
+    /// The request answered last, sent again: resend this answer and change
+    /// nothing.
+    Retransmitted(String),
+    /// Older than the last one processed, and not a retransmission of a
+    /// request whose answer is still kept (a delayed copy over UDP): refuse it
+    /// `500` and change nothing (RFC 3261 §12.2.2), so it cannot undo the
+    /// newer request's timer terms or target.
+    OutOfOrder { last: u32 },
 }
 
 impl DialogInfo {
+    /// Matches a carrier re-INVITE or `UPDATE` to a transaction already
+    /// answered, then orders it against the dialog's remote sequence number
+    /// (RFC 3261 §12.2.2), recording it when it is new.
+    ///
+    /// The transaction match comes first, as RFC 3261's transaction layer
+    /// absorbs a retransmission before the dialog sees it: a request whose
+    /// answer is still kept is a retransmission, whatever newer requests
+    /// came since. A `CSeq` equal to the last one processed with no answer
+    /// kept (it could not be sent, or the number is the answered INVITE's
+    /// own) is handled again as new, as every such request was before this
+    /// check: answering it a second time is what the carrier is asking for.
+    /// A request whose `CSeq` cannot be read is handled as new too.
+    pub(super) fn admit_peer_request(&mut self, req: &SipRequest, now: Instant) -> PeerRequest {
+        let Some((number, method)) = req.header("CSeq").and_then(parse_cseq) else {
+            return PeerRequest::New;
+        };
+        self.peer_answers.retain(|a| a.until > now);
+        if let Some(answer) = self.peer_answer(number, method) {
+            return PeerRequest::Retransmitted(answer.response.clone());
+        }
+        match self.remote_cseq {
+            Some(last) if number < last => PeerRequest::OutOfOrder { last },
+            _ => {
+                self.remote_cseq = Some(number);
+                PeerRequest::New
+            }
+        }
+    }
+
+    fn peer_answer(&self, cseq: u32, method: &str) -> Option<&PeerAnswer> {
+        self.peer_answers
+            .iter()
+            .find(|a| a.cseq == cseq && a.method.eq_ignore_ascii_case(method))
+    }
+
+    /// Remembers `response`, just sent at `now` to the carrier's request
+    /// `req`, for [`admit_peer_request`](Self::admit_peer_request) to resend
+    /// if `req` is retransmitted within [`PEER_ANSWER_LIFETIME`].
+    pub(super) fn remember_peer_answer(&mut self, req: &SipRequest, response: &str, now: Instant) {
+        let Some((cseq, method)) = req.header("CSeq").and_then(parse_cseq) else {
+            return;
+        };
+        self.peer_answers
+            .retain(|a| !(a.cseq == cseq && a.method.eq_ignore_ascii_case(method)));
+        if self.peer_answers.len() >= MAX_PEER_ANSWERS {
+            self.peer_answers.remove(0);
+        }
+        self.peer_answers.push(PeerAnswer {
+            cseq,
+            method: method.to_string(),
+            response: response.to_string(),
+            until: now + PEER_ANSWER_LIFETIME,
+        });
+    }
+
     pub(super) fn from_invite(
         invite: &SipRequest,
         to_tag: &str,
@@ -323,6 +437,11 @@ impl DialogInfo {
             use_tcp: session.use_tcp,
             cseq: 1,
             security_verify: session.security_verify().map(str::to_string),
+            remote_cseq: invite
+                .header("CSeq")
+                .and_then(parse_cseq)
+                .map(|(number, _)| number),
+            peer_answers: Vec::new(),
         }
     }
 
@@ -371,6 +490,30 @@ impl DialogInfo {
             use_tcp: session.use_tcp,
             cseq: next_cseq,
             security_verify: session.security_verify().map(str::to_string),
+            remote_cseq: None,
+            peer_answers: Vec::new(),
+        }
+    }
+
+    /// RFC 3261 §12.2.2: a re-INVITE or an `UPDATE` (RFC 3311 §5.2) is a
+    /// target refresh request, so once it is answered `2xx` the dialog's
+    /// remote target is its `Contact`, and the next BYE, UPDATE or re-INVITE
+    /// goes there. A request without one leaves the target as it was. The
+    /// route set never changes after the dialog is established (§12.2), so it
+    /// is left alone.
+    ///
+    /// Called only after the `2xx` is sent. A `2xx` to this side's own hold
+    /// re-INVITE that applies (`hold.rs`) may overwrite the target later: if
+    /// the carrier's `UPDATE` arrived while that re-INVITE was open, the
+    /// re-INVITE's answer wins. Both are the carrier's own Contact for the
+    /// same dialog, and RFC 3311 lets an `UPDATE` cross an INVITE transaction
+    /// without ordering their targets. A body-less `UPDATE` deliberately does
+    /// not bump `EstablishedMedia::carrier_exchanges`: that counts offer/answer
+    /// exchanges, and counting one that carried no SDP would make the hold
+    /// path reject a valid late answer (specs/167 research R4).
+    pub(super) fn apply_target_refresh(&mut self, req: &SipRequest) {
+        if let Some(target) = req.header("Contact").and_then(contact_uri) {
+            self.remote_target = target;
         }
     }
 
@@ -815,6 +958,8 @@ pub(super) fn test_active_call(call_id: &str, to_tag: &str, caller_from: &str) -
             use_tcp: true,
             cseq: 1,
             security_verify: None,
+            remote_cseq: None,
+            peer_answers: Vec::new(),
         },
         caller: "+919000000000".to_string(),
         answered_at: Timestamp::now(),
@@ -916,6 +1061,118 @@ pub(super) fn uac_route_set(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn peer_request(method: &str, cseq: &str) -> SipRequest {
+        let raw = format!(
+            "{method} sip:me@192.0.2.67:5060 SIP/2.0\r\n\
+             Via: SIP/2.0/UDP 198.51.100.7:6000;branch=z9hG4bKpeer\r\n\
+             From: <sip:a@b>;tag=x\r\n\
+             To: <sip:me@example.net>;tag=our-to-tag\r\n\
+             Call-ID: c1\r\nCSeq: {cseq}\r\nContent-Length: 0\r\n\r\n"
+        );
+        SipRequest::try_parse(raw.as_bytes()).unwrap().unwrap().0
+    }
+
+    /// RFC 3261 §12.2.2: on a call this side answered, the carrier's
+    /// sequence numbers start from its INVITE's; on one it placed, from the
+    /// carrier's first request.
+    #[test]
+    fn the_remote_sequence_number_starts_at_the_answered_invites() {
+        let session =
+            crate::ims::test_session_with_sa(None, "127.0.0.1:5060".parse().unwrap(), None);
+        let dialog = DialogInfo::from_invite(&peer_request("INVITE", "7 INVITE"), "t", &session);
+        assert_eq!(dialog.remote_cseq, Some(7));
+        let placed = test_active_call("c1", "our-to-tag", "<sip:a@b>;tag=x").dialog;
+        assert_eq!(placed.remote_cseq, None);
+    }
+
+    /// PR #253 review: a retransmission gets the answer it got before, an
+    /// older request with no answer kept is out of order, and only a newer
+    /// one is handled.
+    #[test]
+    fn admit_peer_request_orders_the_carriers_requests_by_cseq() {
+        let t0 = Instant::now();
+        let mut dialog = test_active_call("c1", "our-to-tag", "<sip:a@b>;tag=x").dialog;
+        let update = peer_request("UPDATE", "2 UPDATE");
+        assert_eq!(dialog.admit_peer_request(&update, t0), PeerRequest::New);
+        // Its answer could not be sent: the retransmission is handled again.
+        assert_eq!(dialog.admit_peer_request(&update, t0), PeerRequest::New);
+        dialog.remember_peer_answer(&update, "SIP/2.0 200 OK\r\n\r\n", t0);
+        assert_eq!(
+            dialog.admit_peer_request(&update, t0),
+            PeerRequest::Retransmitted("SIP/2.0 200 OK\r\n\r\n".to_string())
+        );
+        assert_eq!(
+            dialog.admit_peer_request(&peer_request("INVITE", "1 INVITE"), t0),
+            PeerRequest::OutOfOrder { last: 2 }
+        );
+        assert_eq!(
+            dialog.admit_peer_request(&peer_request("UPDATE", "3 UPDATE"), t0),
+            PeerRequest::New
+        );
+        // Once the carrier can no longer be retransmitting it, the older
+        // request's answer is dropped, and a copy of it is out of order.
+        assert_eq!(
+            dialog.admit_peer_request(&update, t0 + PEER_ANSWER_LIFETIME),
+            PeerRequest::OutOfOrder { last: 3 }
+        );
+        assert_eq!(
+            dialog.admit_peer_request(&peer_request("UPDATE", "x UPDATE"), t0),
+            PeerRequest::New,
+            "an unreadable CSeq is handled as before"
+        );
+        assert_eq!(dialog.remote_cseq, Some(3));
+    }
+
+    /// PR #253 second review: a body-less `UPDATE` crossing a re-INVITE that
+    /// still awaits its `ACK` does not cost that re-INVITE its answer. Its
+    /// retransmission (the `200 OK` was lost over UDP) gets the `200 OK`
+    /// again, not `500`, though its `CSeq` is now the lower one.
+    #[test]
+    fn an_update_crossing_a_re_invite_keeps_the_re_invites_answer() {
+        let t0 = Instant::now();
+        let mut dialog = test_active_call("c1", "our-to-tag", "<sip:a@b>;tag=x").dialog;
+        let reinvite = peer_request("INVITE", "2 INVITE");
+        assert_eq!(dialog.admit_peer_request(&reinvite, t0), PeerRequest::New);
+        dialog.remember_peer_answer(&reinvite, "SIP/2.0 200 OK\r\nCSeq: 2 INVITE\r\n\r\n", t0);
+        let update = peer_request("UPDATE", "3 UPDATE");
+        assert_eq!(dialog.admit_peer_request(&update, t0), PeerRequest::New);
+        dialog.remember_peer_answer(&update, "SIP/2.0 200 OK\r\nCSeq: 3 UPDATE\r\n\r\n", t0);
+
+        let later = t0 + PEER_ANSWER_LIFETIME - Duration::from_secs(1);
+        assert_eq!(
+            dialog.admit_peer_request(&reinvite, later),
+            PeerRequest::Retransmitted("SIP/2.0 200 OK\r\nCSeq: 2 INVITE\r\n\r\n".to_string())
+        );
+        assert_eq!(
+            dialog.admit_peer_request(&update, later),
+            PeerRequest::Retransmitted("SIP/2.0 200 OK\r\nCSeq: 3 UPDATE\r\n\r\n".to_string())
+        );
+        assert_eq!(dialog.remote_cseq, Some(3));
+    }
+
+    /// The kept answers are bounded: the oldest goes first.
+    #[test]
+    fn a_dialog_keeps_a_bounded_number_of_answers() {
+        let t0 = Instant::now();
+        let mut dialog = test_active_call("c1", "our-to-tag", "<sip:a@b>;tag=x").dialog;
+        for n in 1..=(MAX_PEER_ANSWERS as u32 + 1) {
+            let req = peer_request("UPDATE", &format!("{n} UPDATE"));
+            assert_eq!(dialog.admit_peer_request(&req, t0), PeerRequest::New);
+            dialog.remember_peer_answer(&req, &format!("answer {n}"), t0);
+        }
+        assert_eq!(dialog.peer_answers.len(), MAX_PEER_ANSWERS);
+        assert_eq!(
+            dialog.admit_peer_request(&peer_request("UPDATE", "1 UPDATE"), t0),
+            PeerRequest::OutOfOrder {
+                last: MAX_PEER_ANSWERS as u32 + 1
+            }
+        );
+        assert_eq!(
+            dialog.admit_peer_request(&peer_request("UPDATE", "2 UPDATE"), t0),
+            PeerRequest::Retransmitted("answer 2".to_string())
+        );
+    }
 
     /// RFC 3261 §12.2.1.1: this side's requests on a dialog carry strictly
     /// increasing, contiguous CSeq numbers, whatever came before — a BYE after
