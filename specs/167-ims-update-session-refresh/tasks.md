@@ -126,7 +126,7 @@ No mocks. **Never** put a real IMSI, IMEI or MSISDN in code, tests or docs.
 - **T020**: `Rig::drive_at` drives holds only, so `handle_session_refresh` now takes `now` (the loop passes `Instant::now()`), and the test calls it at now + 30 s and now + 91 s.
 - **T026** also runs every shape on a call with and without a timer. **T014** is covered by `update_outcome_names_each_transition`; the log lines themselves are checked live in T032.
 - **T030** also fixed two comments the plan did not list but that this change made false: `uas_answer_headers`' doc (`inbound.rs`, "`UPDATE` without an implementation", "`Supported: timer` without session-refresh") and a test doc in `sdp.rs` (an `a=conf:qos` "would invite an `UPDATE` this bridge answers `405`"). It also dropped a stale reference to `agent::method_not_allowed`, which no longer exists, from the `UAS_INVITE_ALLOW` doc.
-- **T032 not done**: live verification needs a Vodafone inbound call held past 70 s and then a Jio inbound call, which someone has to place. The release note says "not yet verified live" until it is run.
+- **T032 partly done, not ticked**: SC-001 is verified live on Vodafone VoWiFi (2026-12-03 16:16–16:18 IST, image `gsm-sip-bridge:167-update-9d362f4`, a Jio caller on the Pi). SC-003, a Jio inbound call on this build, was not run: the Pi still runs `main-d6a3f03-arm64`. Vodafone's `UPDATE` carried the INVITE's own `Contact`, so the target refresh was exercised but not observably moved. See `live-verification.md`.
 
 ## Traceability
 
