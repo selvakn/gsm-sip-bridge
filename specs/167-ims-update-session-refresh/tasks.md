@@ -115,7 +115,7 @@ No mocks. **Never** put a real IMSI, IMEI or MSISDN in code, tests or docs.
   - that a call the carrier then stops refreshing ends at the interval (about 2 h at Vodafone's 7200 s);
   - that `UPDATE`s with SDP get `488` and unknown dialogs `481`;
   - what was verified live and what only by tests (#250).
-- [ ] T032 Live check per `quickstart.md` (SC-001, SC-003): a Vodafone inbound call past 70 s without hold, then a Jio inbound call. Write `specs/167-ims-update-session-refresh/live-verification.md` with times in IST, the image tag and scrubbed exchanges. Record the not-verified-live items (Clarifications Q2). Do not tick it if only one carrier was run; record a deviation instead.
+- [X] T032 Live check per `quickstart.md` (SC-001, SC-003): a Vodafone inbound call past 70 s without hold, then a Jio inbound call. Write `specs/167-ims-update-session-refresh/live-verification.md` with times in IST, the image tag and scrubbed exchanges. Record the not-verified-live items (Clarifications Q2). Do not tick it if only one carrier was run; record a deviation instead.
 - [X] T033 Pre-PR self-review over the whole diff: the `CLAUDE.md` checklist ("Before planning and before every PR") and `docs/greptile-review-learnings.md` Part 1. Re-run the plan's Blast Radius greps against the final diff (`session_refresh`, `remote_target`, `"UPDATE"`, `unserved_method_response(`, `contains(\|starts_with(`) and confirm each row's decision still holds. Record anything new in the learnings doc.
 - [X] T034 `make format && make lint && make test`; commit 3. Push only when asked (`git push -u origin 167-ims-update-session-refresh:167-ims-update-session-refresh`, explicit refspec; memory: worktree push trap).
 
@@ -126,7 +126,7 @@ No mocks. **Never** put a real IMSI, IMEI or MSISDN in code, tests or docs.
 - **T020**: `Rig::drive_at` drives holds only, so `handle_session_refresh` now takes `now` (the loop passes `Instant::now()`), and the test calls it at now + 30 s and now + 91 s.
 - **T026** also runs every shape on a call with and without a timer. **T014** is covered by `update_outcome_names_each_transition`; the log lines themselves are checked live in T032.
 - **T030** also fixed two comments the plan did not list but that this change made false: `uas_answer_headers`' doc (`inbound.rs`, "`UPDATE` without an implementation", "`Supported: timer` without session-refresh") and a test doc in `sdp.rs` (an `a=conf:qos` "would invite an `UPDATE` this bridge answers `405`"). It also dropped a stale reference to `agent::method_not_allowed`, which no longer exists, from the `UAS_INVITE_ALLOW` doc.
-- **T032 partly done, not ticked**: SC-001 is verified live on Vodafone VoWiFi (2026-12-03 16:16–16:18 IST, image `gsm-sip-bridge:167-update-9d362f4`, a Jio caller on the Pi). SC-003, a Jio inbound call on this build, was not run: the Pi still runs `main-d6a3f03-arm64`. Vodafone's `UPDATE` carried the INVITE's own `Contact`, so the target refresh was exercised but not observably moved. See `live-verification.md`.
+- **T032**: both carriers were run (2026-12-03). SC-001 used Vodafone VoWiFi inbound, image `167-update-9d362f4`, 16:16–16:18 IST. SC-003 used Jio VoWiFi inbound on the Pi, image `167-update-652c190-arm64`, 16:53–16:54 IST. Vodafone's `UPDATE` carried the INVITE's own `Contact`, so the target refresh was exercised but not observably moved. See `live-verification.md`.
 
 ## Traceability
 

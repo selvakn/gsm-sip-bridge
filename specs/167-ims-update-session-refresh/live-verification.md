@@ -79,16 +79,55 @@ BYE sip:pcgw-stdn.ims336-016.tn.ims.sbc.nokia.com:6000;yop=00.00.09351E65.0000.7
   transaction`. That comes from existing code (the hang-up `BYE`'s response is not tracked)
   and is unrelated to this change.
 
-## SC-003: Jio inbound call on this build. **Not run.**
+## SC-003: Jio inbound call on this build. **Verified.**
 
-The Jio line on the Pi still runs `main-d6a3f03-arm64`. This build was not deployed there,
-so no Jio inbound call has been answered by it. On this run the Jio line was only the caller,
-which does not exercise this change. The code path a Jio inbound call takes is unchanged
-apart from the `UPDATE` handler, which Jio never reaches: Jio sends no `UPDATE`.
-`UAS_INVITE_ALLOW` is byte-identical. Running SC-003 needs an arm64 build of this branch
-(`arm-build-200`) and a cutover on the Pi.
+**Setup, 2026-12-03:**
 
-Before the run, the Pi's modem had been absent from USB since the Pi booted (7 days). An
+- The Pi was cut over at 16:45:31 to `gsm-sip-bridge:167-update-652c190-arm64`: a native
+  arm64 build on the 200 box from `git archive` of `652c190`, whose code is identical to
+  `9d362f4`. The compose file was backed up as
+  `docker-compose.yaml.bak-pre-167-update-652c190-arm64`, and `main-d6a3f03-arm64` is still
+  loaded for rollback. The Jio line registered within 10 s of the recreate.
+- The answering phone was siptest (an arm64 build of this branch), registered as 1002 to
+  the Pi's `[sip_server]`. It ran on the Pi itself, because a siptest on the dev host drops
+  the bridge's INVITE: that arrives NATed from `10.13.13.4`, and siptest accepts requests
+  only from `bridge_host`. The Pi's userland is armhf and its Docker applies a 32-bit
+  seccomp profile, so siptest ran in a `debian:bookworm-slim` arm64 container with
+  `--security-opt seccomp=unconfined` and host networking. The container and image were
+  removed afterwards.
+- The caller was the local Vodafone rig, still on `167-update-9d362f4`, dialled by siptest
+  registered as 1002 there. The call ran 60 s.
+
+**Result.** The call was answered and carried audio both ways for 60 s. The caller sent
+3000 packets and received 2989 (0.4% loss). Jio-side Agent A's media verdict was
+`both-ways` (`carrier_rx=3139`, `pbx_rx=3105`).
+
+| IST | Event |
+|---|---|
+| 16:53:41 | INVITE from Jio's P-CSCF; `100 Trying`, `180 Ringing` |
+| 16:53:42 | `200 OK`, call answered and bridged (carrier codec PCMU) |
+| 16:53:43 | ACK |
+| 16:54:44 | Jio `BYE`, `Reason: Q.850;cause=16;text="Normal call clearing"` (the caller hung up at 60 s); bridge `200 OK` |
+
+The `200 OK` to Jio's INVITE carried the unchanged claim:
+
+```
+Allow: INVITE, ACK, CANCEL, BYE, OPTIONS, UPDATE, MESSAGE, NOTIFY
+Supported: timer, 100rel, replaces, path, gruu
+```
+
+Jio sent no `UPDATE` during the call, as before.
+
+The same call's Vodafone leg was an outbound call from this build. Vodafone sent no
+`UPDATE` on it within its 60 s (the inbound call in SC-001 got one at 55 s), so an `UPDATE`
+on a call the bridge placed was not seen live.
+
+The first attempt at 16:45:56 failed before it reached the bridge's answer path. The Jio
+side answered `100`/`180`, but the dev-host siptest dropped the PBX-leg INVITE (the NAT
+filter above), and the carrier cancelled after 30 s. It is a test-harness artefact, not a
+finding about the bridge.
+
+**Before the run.** The Pi's modem had been absent from USB since the Pi booted (7 days). An
 xhci unbind/bind did not bring it back; a physical replug did. Then the container's `ims0`
 namespace was wedged ("setting the network namespace failed: Invalid argument"), and a
 recreate fixed that. The first new container then got an ePDG address (49.44.190.243) that
@@ -102,3 +141,4 @@ at once. None of this involves this branch.
   `the_carriers_missing_refresh_ends_a_call_whose_timer_an_update_started`).
 - The `422`, `488` and `481` refusals, and the `405` for an outbound call being set up: unit
   tests only. Vodafone sent only the body-less, in-dialog `UPDATE`.
+- An `UPDATE` on a call the bridge placed: tests only. None arrived on the 60 s outbound call.
