@@ -3,7 +3,7 @@ use tokio::runtime::Runtime;
 use tokio::signal;
 use tokio::sync::broadcast;
 
-const SHUTDOWN_GRACE_PERIOD_SECS: u64 = 10;
+pub(crate) const SHUTDOWN_GRACE_PERIOD_SECS: u64 = 10;
 
 pub fn build_runtime() -> BridgeResult<Runtime> {
     tokio::runtime::Builder::new_multi_thread()

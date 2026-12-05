@@ -55,9 +55,66 @@ fn sim_alert_transition(
     }
 }
 
-fn gsm_sip_bridge_bin() -> String {
-    std::env::var("GSM_SIP_BRIDGE_BIN")
-        .unwrap_or_else(|_| "/usr/local/bin/gsm-sip-bridge".to_string())
+/// The binary the supervisor runs its subcommands from (`vowifi-ims-agent`,
+/// `volte-cleanup`, the daemon, ...): `GSM_SIP_BRIDGE_BIN` when set,
+/// otherwise this supervisor's own executable. Its own path is what was
+/// started, wherever it is installed, so a host install needs neither the
+/// variable nor the binary's directory on `PATH`.
+///
+/// Resolved once, on the first call (`run` makes it at startup), and kept:
+/// rebuilding the binary in place while the bridge runs turns
+/// `/proc/self/exe` into `<path> (deleted)`, and children started later must
+/// still find the binary at `<path>`, the rebuilt one, as they would with
+/// the variable.
+pub(crate) fn gsm_sip_bridge_bin() -> String {
+    static BIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        resolve_bin(
+            std::env::var("GSM_SIP_BRIDGE_BIN").ok(),
+            std::env::current_exe().ok(),
+        )
+    })
+    .clone()
+}
+
+/// Whether the bridge is stopping, for a supervision loop whose child just
+/// exited: `flag`, or `real` too when the loop runs inside a priming pass.
+/// Never blocks: a flag that cannot be read is being set by the shutdown, so
+/// it reads as stopping.
+pub(super) fn stopping(flag: &RwLock<bool>, real: Option<&RwLock<bool>>) -> bool {
+    let set = |f: &RwLock<bool>| f.try_read().map(|g| *g).unwrap_or(true);
+    set(flag) || real.is_some_and(set)
+}
+
+/// What a supervision loop prints when its child (`who`) exits: that it will
+/// be restarted in `restart_in`, or, while the bridge stops, that it will
+/// not. The loop's next pass would see the shutdown and spawn nothing, but
+/// it printed "restarting in 5s" for every child the shutdown plan stopped.
+pub(super) fn exit_line(who: &str, stopping: bool, restart_in: Duration) -> String {
+    if stopping {
+        format!("[supervise] {who} exited; the bridge is stopping, not restarting")
+    } else {
+        format!(
+            "[supervise] {who} exited; restarting in {}s",
+            restart_in.as_secs()
+        )
+    }
+}
+
+/// See [`gsm_sip_bridge_bin`]: the override, else the executable's path
+/// (without the ` (deleted)` Linux adds to a replaced one), else the image's
+/// install path.
+fn resolve_bin(env: Option<String>, exe: Option<PathBuf>) -> String {
+    if let Some(bin) = env.filter(|b| !b.trim().is_empty()) {
+        return bin;
+    }
+    match exe {
+        Some(exe) => {
+            let exe = exe.to_string_lossy();
+            exe.strip_suffix(" (deleted)").unwrap_or(&exe).to_string()
+        }
+        None => "/usr/local/bin/gsm-sip-bridge".to_string(),
+    }
 }
 
 /// Assets of the **one** charon daemon shared by every strongswan-engine line.
@@ -434,7 +491,11 @@ fn start_vowifi_subsystem(
             ])) {
                 Ok(handle) => {
                     let handle = Arc::new(handle);
-                    started.lock().unwrap().sip_agent_supervisor = Some(handle.clone());
+                    let watching = {
+                        let mut state = started.lock().unwrap();
+                        state.sip_agent_supervisor = Some(handle.clone());
+                        state.watched_exits.watch()
+                    };
                     drop(guard);
                     // See the daemon_supervisor loop above: poll
                     // is_alive(), don't block on wait(), so this
@@ -444,7 +505,15 @@ fn start_vowifi_subsystem(
                     while runner.is_alive(&handle) {
                         runner.sleep(Duration::from_secs(1));
                     }
-                    println!("[supervise] vowifi-sip-agent exited; restarting in 5s");
+                    let stop = stopping(&shutting_down, None);
+                    println!(
+                        "{}",
+                        exit_line("vowifi-sip-agent", stop, Duration::from_secs(5))
+                    );
+                    drop(watching);
+                    if stop {
+                        return;
+                    }
                 }
                 Err(e) => {
                     drop(guard);
@@ -918,7 +987,13 @@ pub fn run(config_path: &Path) -> std::process::ExitCode {
                     // while the shutdown plan holds the other claim so it can
                     // signal the same child from the shutdown thread.
                     let handle = Arc::new(handle);
-                    started.lock().unwrap().daemon_supervisor = Some(handle.clone());
+                    // Ended once this loop has reported the daemon's exit,
+                    // which the supervisor waits for before it exits itself.
+                    let watching = {
+                        let mut state = started.lock().unwrap();
+                        state.daemon_supervisor = Some(handle.clone());
+                        state.watched_exits.watch()
+                    };
                     drop(guard);
                     // Poll is_alive() rather than block on wait(): this
                     // handle is stored in StartedState precisely so
@@ -932,7 +1007,19 @@ pub fn run(config_path: &Path) -> std::process::ExitCode {
                     while runner.is_alive(&handle) {
                         runner.sleep(Duration::from_secs(1));
                     }
-                    println!("[supervise] gsm-sip-bridge daemon exited; restarting in 5s");
+                    let stop = stopping(&shutting_down, None);
+                    println!(
+                        "{}",
+                        exit_line(
+                            "gsm-sip-bridge daemon",
+                            stop,
+                            daemon_supervisor::RESTART_DELAY
+                        )
+                    );
+                    drop(watching);
+                    if stop {
+                        return;
+                    }
                 }
                 Err(e) => {
                     drop(guard);
@@ -1019,6 +1106,7 @@ pub fn run(config_path: &Path) -> std::process::ExitCode {
 
     println!("[supervise] shutting down ...");
     let state = started.lock().unwrap();
+    let watched_exits = Arc::clone(&state.watched_exits);
     let plan = shutdown::build_shutdown_plan(&state, &config_path_str);
     // Reserve is derived from this run's own plan rather than a fixed
     // constant, so it stays correct for whatever line count actually
@@ -1028,6 +1116,11 @@ pub fn run(config_path: &Path) -> std::process::ExitCode {
         shutdown::release_reserve_for(&plan),
     );
     let outcome = shutdown::execute_shutdown_plan(&plan, runner.as_ref(), &budget);
+    // Let every supervision loop report the exit the plan caused ("exited;
+    // the bridge is stopping, not restarting") before the summary below,
+    // within what is left of the stop allowance.
+    drop(state);
+    watched_exits.wait_reported(shutdown::EXIT_REPORT_WAIT.min(budget.remaining()));
     report_teardown_outcome(&outcome);
 
     ExitCode::SUCCESS
@@ -1853,7 +1946,11 @@ pub(super) fn establish_line_tunnel(
                 Ok(h) => {
                     let h = Arc::new(h);
                     *usim_holder.lock().unwrap() = Some(h.clone());
-                    started.lock().unwrap().vowifi_child_handles.push(h.clone());
+                    let watching = {
+                        let mut state = started.lock().unwrap();
+                        state.vowifi_child_handles.push(h.clone());
+                        state.watched_exits.watch()
+                    };
                     drop(guard);
                     drop(real_guard);
                     // Poll is_alive() rather than blocking on wait(): a real
@@ -1872,7 +1969,19 @@ pub(super) fn establish_line_tunnel(
                     while runner.is_alive(&h) {
                         runner.sleep(Duration::from_secs(1));
                     }
-                    println!("[supervise] line {idx}: vowifi-usim-bridge exited; restarting in 5s");
+                    let stop = stopping(&shutting_down, real_shutting_down.as_deref());
+                    println!(
+                        "{}",
+                        exit_line(
+                            &format!("line {idx}: vowifi-usim-bridge"),
+                            stop,
+                            Duration::from_secs(5)
+                        )
+                    );
+                    drop(watching);
+                    if stop {
+                        return;
+                    }
                 }
                 Err(e) => {
                     drop(guard);
@@ -3238,9 +3347,11 @@ fn should_clear_gm_state(tunnel_engine: &str) -> bool {
 /// Flushes the Gm IPsec state a previous `vowifi-ims-agent` left in `netns`,
 /// returning how many states and policies were there (specs/087, FR-012).
 ///
-/// The agent has no SIGTERM handler, so a `pkill`ed one never deletes its SAs
-/// and each restart stacks another registration's worth. This runs only when no
-/// agent is alive for the line, so nothing live is cleared. Everything runs
+/// An agent that dies without its cleanup leaves its SAs behind, and each
+/// restart would stack another registration's worth: one SIGKILLed, crashed,
+/// or past its `SIGTERM` grace (`ims::agent::stop`; within it, the agent
+/// de-registers and deletes its own). This runs only when no agent is alive
+/// for the line, so nothing live is cleared. Everything runs
 /// *inside* the namespace; the host's tunnel SAs are never touched. A failed
 /// dump still flushes, since the state is unknown and flushing is harmless.
 fn clear_line_gm_state(runner: &dyn CommandRunner, idx: u32, netns: &str) -> (usize, usize) {
@@ -3430,16 +3541,16 @@ fn start_line_tail(
                     continue;
                 };
                 let handle = Arc::new(handle);
-                started
-                    .lock()
-                    .unwrap()
-                    .vowifi_child_handles
-                    .push(handle.clone());
+                let watching = {
+                    let mut state = started.lock().unwrap();
+                    state.ims_agent_handles.push(handle.clone());
+                    state.watched_exits.watch()
+                };
                 drop(guard);
                 // See the daemon_supervisor loop earlier in this file: poll
                 // is_alive(), don't block on wait(), so this handle
                 // (signaled by execute_shutdown_plan via
-                // `vowifi_child_handles`) stays signalable for as long as
+                // `ims_agent_handles`) stays signalable for as long as
                 // the process is actually alive.
                 // Log the moment the agent registers again after a restart
                 // loop. The agent's own "registered, listening for inbound
@@ -3501,6 +3612,30 @@ fn start_line_tail(
 
                 let log_content = runner.read_file(&agent_log).unwrap_or_default();
                 let outcome = sim_recovery::classify_exit(&log_content, card_state.is_some());
+                // Stopped by the shutdown plan: no restart, and none of what
+                // decides one (CSIM counting, a SIM reset, alerts). The run's
+                // log is still kept, with the agent's de-registration in it.
+                if stopping(&shutting_down, None) {
+                    println!(
+                        "{}",
+                        exit_line(
+                            &format!("line {idx}: vowifi-ims-agent"),
+                            true,
+                            Duration::ZERO
+                        )
+                    );
+                    for line in super::agent_exit::keep_exited_run(
+                        runner.as_ref(),
+                        idx,
+                        &log_content,
+                        outcome,
+                    ) {
+                        println!("{line}");
+                    }
+                    drop(watching);
+                    return;
+                }
+                drop(watching);
                 let action = csim_fails.observe(outcome);
                 // A card that cannot be reached is paced by the line's shared
                 // outage, and waited out with checks so the agent restarts as
@@ -3937,6 +4072,94 @@ fn start_vowifi_line_swu(ctx: &LineStartup, line: &LineResolutionEntry, mcc: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A child the shutdown plan stopped is not announced as restarting.
+    #[test]
+    fn an_exit_while_stopping_is_not_announced_as_a_restart() {
+        assert_eq!(
+            exit_line("vowifi-sip-agent", false, Duration::from_secs(5)),
+            "[supervise] vowifi-sip-agent exited; restarting in 5s"
+        );
+        assert_eq!(
+            exit_line("line 1: vowifi-usim-bridge", true, Duration::from_secs(5)),
+            "[supervise] line 1: vowifi-usim-bridge exited; the bridge is stopping, not restarting"
+        );
+    }
+
+    /// Either flag stops a loop, and a flag held for writing (the shutdown
+    /// setting it) reads as stopping rather than blocking the loop.
+    #[test]
+    fn stopping_reads_either_flag_without_blocking() {
+        let flag = RwLock::new(false);
+        let real = RwLock::new(false);
+        assert!(!stopping(&flag, None));
+        assert!(!stopping(&flag, Some(&real)));
+        *real.write().unwrap() = true;
+        assert!(stopping(&flag, Some(&real)));
+        let flag = RwLock::new(false);
+        let _setting = flag.write().unwrap();
+        assert!(stopping(&flag, None));
+    }
+
+    /// A host install runs the supervisor from wherever it was installed:
+    /// its children run from the same path, with no variable and nothing on
+    /// PATH; the variable still overrides it.
+    #[test]
+    fn the_binary_is_the_supervisors_own_unless_overridden() {
+        let exe = Some(PathBuf::from("/opt/bridge/target/release/gsm-sip-bridge"));
+        assert_eq!(
+            resolve_bin(None, exe.clone()),
+            "/opt/bridge/target/release/gsm-sip-bridge"
+        );
+        assert_eq!(
+            resolve_bin(Some("/usr/local/bin/gsm-sip-bridge".into()), exe.clone()),
+            "/usr/local/bin/gsm-sip-bridge"
+        );
+        assert_eq!(
+            resolve_bin(Some(" ".into()), exe),
+            "/opt/bridge/target/release/gsm-sip-bridge",
+            "an empty override is no override"
+        );
+        assert_eq!(resolve_bin(None, None), "/usr/local/bin/gsm-sip-bridge");
+    }
+
+    /// Rebuilt in place while running, the executable reads as
+    /// `<path> (deleted)`; children must still be started from `<path>`.
+    #[test]
+    fn a_binary_replaced_in_place_is_still_found_at_its_path() {
+        assert_eq!(
+            resolve_bin(
+                None,
+                Some(PathBuf::from("/opt/bridge/gsm-sip-bridge (deleted)"))
+            ),
+            "/opt/bridge/gsm-sip-bridge"
+        );
+    }
+
+    /// The shutdown plan's `volte-cleanup` runs from the same binary, by
+    /// path: a bare `gsm-sip-bridge` needed the service's PATH to hold it.
+    #[test]
+    fn the_volte_cleanup_step_runs_the_binary_by_path() {
+        let state = shutdown::StartedState {
+            volte_lines: vec![shutdown::StartedVolteLine {
+                index: 0,
+                netns: "volte0".into(),
+                carrier_agent_handles: Vec::new(),
+                veth_host: None,
+            }],
+            ..Default::default()
+        };
+        let steps = shutdown::build_shutdown_plan(&state, "/etc/gsm-sip-bridge/config.toml");
+        let argv = steps
+            .iter()
+            .find_map(|s| match s {
+                shutdown::TeardownStep::RunInNetns { argv, .. } => Some(argv),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(argv[0], gsm_sip_bridge_bin());
+        assert!(Path::new(&argv[0]).is_absolute(), "{argv:?}");
+    }
 
     #[test]
     fn the_restart_after_a_held_initiation_says_whether_the_selection_moved() {

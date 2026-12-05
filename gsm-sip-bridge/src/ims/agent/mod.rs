@@ -28,6 +28,7 @@
 //! | RFC 4028 session-timer refresh on a placed call | [`session_refresh`] |
 //! | A carrier's session-refresh re-INVITE | [`reinvite`] |
 //! | The veth link to Agent B, and the RTP relay | [`veth`] |
+//! | Ending calls and de-registering on `SIGTERM` | [`stop`] |
 //! | The `probe-inbound` diagnostic | [`probe`] |
 
 mod call;
@@ -46,6 +47,7 @@ mod session_refresh;
 mod sms_counter;
 mod sms_outbound;
 mod sms_outbox_record;
+mod stop;
 #[cfg(test)]
 mod test_rig;
 mod veth;
@@ -109,6 +111,8 @@ use sms_outbox_record::OutboxRecorder;
 
 pub(crate) use call::AttachmentHook;
 pub use probe::{probe_inbound, InboundProbeReport};
+/// For the supervisor's shutdown plan, which must wait longer than this.
+pub(crate) use stop::STOP_GRACE;
 pub use veth::relay_rtp;
 
 /// How long to wait for *any* response at all (even a bare `100 Trying`)
@@ -1066,6 +1070,10 @@ pub(crate) fn serve_inbound(p: InboundParams) -> BridgeResult<()> {
         }
     );
 
+    // Before registering: a stop that comes while no registration is served
+    // exits at once, one that comes later ends it first (`stop`).
+    let stop = stop::StopRequest::install();
+
     // Best-effort: a store that fails to open must not stop the agent from
     // registering and carrying calls (FR-018) — call history is simply
     // unavailable for this run, logged once here rather than on every insert
@@ -1173,6 +1181,9 @@ pub(crate) fn serve_inbound(p: InboundParams) -> BridgeResult<()> {
         agent = agent_label,
         "registered, listening for inbound calls"
     );
+    // From here a stop is the loop's to carry out: end the calls, then
+    // de-register below. Held until the de-registration is done.
+    let _serving = stop.serving();
     // Before the SUBSCRIBE, so the listeners are up to catch its response and
     // the NOTIFY the network sends straight back on a new connection. The
     // SUBSCRIBE itself is the dispatch loop's first act, so it is tracked like
@@ -1299,11 +1310,23 @@ pub(crate) fn serve_inbound(p: InboundParams) -> BridgeResult<()> {
             call_waiting,
             propagate_hold,
             pcscf_source: pcscf_source.as_deref(),
+            stop: stop.clone(),
         },
         pcscf_pool,
         place_call_rx,
     );
-    session.unregister();
+    // Every way out of the loop, a stop included, ends the registration
+    // through the loop's own queue: the client reader is still running and
+    // would take the answer from under a direct read.
+    // A challenge is answered by the SIM, opened the way a challenged
+    // refresh opens it.
+    stop::deregister(
+        &mut session,
+        &inbound,
+        reg_cfg,
+        &registration_refresh::ReauthEnv::default().open_card,
+        stop::DEREGISTER_BUDGET,
+    );
     session.cleanup();
     result
 }
@@ -2591,6 +2614,9 @@ struct DispatchParams<'a> {
     propagate_hold: bool,
     /// See `InboundParams::pcscf_source`.
     pcscf_source: Option<&'a str>,
+    /// Set when the agent has been asked to stop ([`stop`]); the loop then
+    /// ends its calls and returns.
+    stop: stop::StopRequest,
 }
 
 impl DispatchParams<'_> {
@@ -2744,9 +2770,9 @@ struct LoopState {
     /// like those of a connected call. Set by [`registration_refresh::RingLoop`].
     ringing: bool,
     /// The ringing call must stop, and why: set while [`Self::ringing`] when
-    /// the network rejects our registration or the attachment is lost, which
-    /// ends every call the loop holds but cannot reach the call still being
-    /// set up inside the ring wait. The wait takes it ([`inbound::RingService::stop_ringing`]),
+    /// the network rejects our registration, the attachment is lost or the
+    /// agent is stopping ([`stop`]), which ends every call the loop holds but
+    /// cannot reach the call still being set up inside the ring wait. The wait takes it ([`inbound::RingService::stop_ringing`]),
     /// declines the carrier and ends the phone leg.
     ring_stop: Option<&'static str>,
     /// Call-ID of the last INVITE whose caller identity was unreadable and
@@ -3386,6 +3412,19 @@ fn dispatch_loop(
     let first = st.reg_sub.on_new_registration(Instant::now());
     st.perform_sub_action(session, p, first);
     loop {
+        // Asked to stop: end every call here, and leave the de-registration
+        // to the caller, which does it on every way out of the loop.
+        if p.stop.requested() {
+            st.end_every_call(
+                session,
+                EndedBy::Shutdown,
+                reason::BRIDGE_SHUTDOWN,
+                "ending call: the agent is stopping",
+                &|call| report_answered_call_ended(p.obs, call),
+            );
+            st.publish_calls(p.obs);
+            return Ok(());
+        }
         st.sync_shared_status(p);
         // An outbound call being placed occupies the line for the tunnel
         // supervisor before it is bridged (specs/093). Reconciled here, once
@@ -4714,7 +4753,13 @@ impl LoopState {
         deregistration: Option<Deregistration>,
     ) -> BridgeResult<()> {
         if deregistration.is_some_and(|d| d.event == DeregEvent::Rejected) {
-            self.end_calls_on_rejection(session, &|call| report_answered_call_ended(p.obs, call));
+            self.end_every_call(
+                session,
+                EndedBy::RegistrationLost,
+                reason::REGISTRATION_REJECTED,
+                "ending call: the network rejected our registration",
+                &|call| report_answered_call_ended(p.obs, call),
+            );
             if self.ringing {
                 // The call ringing in the parked wait is not in `calls` yet.
                 self.ring_stop = Some(reason::REGISTRATION_REJECTED);
@@ -4941,27 +4986,28 @@ impl LoopState {
 
     /// FR-009: end every bridged call (specs/166 FR-017: the line's calls
     /// share its registration) and fail any origination in progress, stating
-    /// why. `report` records each ended call (the observability report in
-    /// production).
-    fn end_calls_on_rejection(
+    /// why: `cause` goes on each call's record, `wire_reason` to the
+    /// telephone side and the origination, `why` in the log. `report` records
+    /// each ended call (the observability report in production).
+    fn end_every_call(
         &mut self,
         session: &mut crate::ims::RegisteredSession,
+        cause: EndedBy,
+        wire_reason: &'static str,
+        why: &str,
         report: &dyn Fn(&ActiveCall),
     ) {
         for mut call in self.calls.take_all() {
-            tracing::warn!(
-                call_id = %call.call_id,
-                "ending call: the network rejected our registration"
-            );
-            call.lifecycle.end(EndedBy::RegistrationLost);
+            tracing::warn!(call_id = %call.call_id, "{why}");
+            call.lifecycle.end(cause);
             // See `handle_pbx_hangup`: stop the media threads before reading
             // what they published.
             call.stop.store(true, Ordering::Relaxed);
             report(&call);
-            call::end_call_best_effort(session, call, reason::REGISTRATION_REJECTED);
+            call::end_call_best_effort(session, call, wire_reason);
         }
         if let Some(mut o) = self.origination.take() {
-            origination::fail_origination(&mut o, session, reason::REGISTRATION_REJECTED);
+            origination::fail_origination(&mut o, session, wire_reason);
             // Kept while its CANCEL is outstanding, so a racing answer is still
             // ACKed and BYEd; otherwise it is over.
             if o.awaiting_cancel() {
@@ -8890,7 +8936,13 @@ mod tests {
         let mut session =
             crate::ims::test_session_with_sa(None, "127.0.0.1:5060".parse().unwrap(), None);
         let reported = std::cell::Cell::new(0);
-        st.end_calls_on_rejection(&mut session, &|_| reported.set(reported.get() + 1));
+        st.end_every_call(
+            &mut session,
+            EndedBy::RegistrationLost,
+            reason::REGISTRATION_REJECTED,
+            "ending call: the network rejected our registration",
+            &|_| reported.set(reported.get() + 1),
+        );
         assert!(st.calls.is_empty());
         assert_eq!(reported.get(), 1);
 

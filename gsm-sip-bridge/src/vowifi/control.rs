@@ -427,6 +427,9 @@ pub mod reason {
     /// has released every session bound to it (TS 24.229 §5.4.1.5), so a
     /// call in progress or being placed is ended (specs/089 FR-009).
     pub const REGISTRATION_REJECTED: &str = "registration_rejected";
+    /// The bridge stopped, or restarted the line's agent, with the call up
+    /// (`ims::agent::stop`): the agent ends the call before it de-registers.
+    pub const BRIDGE_SHUTDOWN: &str = "bridge_shutdown";
 }
 
 /// Read one newline-terminated JSON `ControlMessage` from `reader`, blocking

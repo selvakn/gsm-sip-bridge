@@ -78,7 +78,7 @@ use crate::modules::usim::{self, AkaResult, ApduTransport};
 use gm_ipsec::GmEndpoints;
 use sip_client::{
     build_options, build_register, extract_challenge, format_sip_addr, parse_digest_challenge,
-    random_hex, sec_agree_headers, OptionsRequest, RegisterRequest, SipTransport,
+    random_hex, sec_agree_headers, OptionsRequest, RegisterRequest, SipResponse, SipTransport,
 };
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -388,6 +388,65 @@ pub(crate) struct RegistrationAuth {
     pub(crate) authorization: String,
 }
 
+/// A de-REGISTER built by [`RegisteredSession::build_deregister`], with what
+/// its answer is matched on.
+#[derive(Debug, Clone)]
+pub(crate) struct Deregister {
+    pub(crate) message: String,
+    call_id: String,
+    cseq: u32,
+    branch: String,
+}
+
+impl Deregister {
+    /// Whether `resp` answers this very request: same Call-ID, this `CSeq`
+    /// number with method REGISTER, and this `branch` in the top `Via`. The
+    /// registration's other requests share its Call-ID, so the `CSeq` alone
+    /// would let an OPTIONS or SUBSCRIBE answer stand in for it.
+    pub(crate) fn answers(&self, resp: &SipResponse) -> bool {
+        resp.header("Call-ID") == Some(self.call_id.as_str())
+            && resp.header("CSeq").is_some_and(|value| {
+                let mut parts = value.split_whitespace();
+                parts.next().and_then(|n| n.parse::<u32>().ok()) == Some(self.cseq)
+                    && parts
+                        .next()
+                        .is_some_and(|method| method.eq_ignore_ascii_case("REGISTER"))
+                    && parts.next().is_none()
+            })
+            && resp.header("Via").is_some_and(|via| {
+                via.split(',')
+                    .next()
+                    .unwrap_or("")
+                    .split(';')
+                    .skip(1)
+                    .filter_map(|parameter| parameter.split_once('='))
+                    .any(|(name, value)| {
+                        name.trim().eq_ignore_ascii_case("branch") && value.trim() == self.branch
+                    })
+            })
+    }
+
+    /// The `CSeq` number it went out with.
+    pub(crate) fn cseq(&self) -> u32 {
+        self.cseq
+    }
+
+    /// Logs the registrar's final answer: whether the binding is gone, or is
+    /// left to expire on its own.
+    pub(crate) fn log_answer(&self, resp: &SipResponse) {
+        if (200..300).contains(&resp.status) {
+            tracing::info!(status = resp.status, cseq = self.cseq, "de-registered");
+        } else {
+            tracing::warn!(
+                status = resp.status,
+                reason = %resp.reason,
+                cseq = self.cseq,
+                "the registrar refused the de-registration; the binding is left to expire"
+            );
+        }
+    }
+}
+
 /// The Gm security association a registration negotiated, kept together so
 /// the echo below can neither outlive nor precede the SA it belongs to.
 pub(crate) struct GmSa {
@@ -573,63 +632,91 @@ impl RegisteredSession {
         Ok(())
     }
 
-    /// Send an UNREGISTER to the server (a REGISTER with Expires: 0) to
-    /// clear all contacts. Best-effort only: transport/timeout errors are
-    /// logged and ignored, since a registration that cannot unregister
-    /// cleanly is better than one that litters kernel XFRM state, and a
-    /// crashed registrar has already timed out the old registration anyway.
+    /// Builds the REGISTER that ends this registration (`Expires: 0`, TS
+    /// 24.229 §5.1.1.6), and takes the next REGISTER `CSeq` for it.
     ///
-    /// **Note on response validation**: UNREGISTER is sent without
-    /// re-authentication (the Digest nonce would have expired). Most SIP
-    /// registrars accept this for established registrations (matched by
-    /// Call-ID/From), but some stricter implementations may reject it. In
-    /// either case, the kernel XFRM state is torn down immediately after,
-    /// so accepting both 2xx and error responses is appropriate here.
+    /// It is the in-place refresh with a zero lifetime, and carries what that
+    /// refresh carries: the same Request-URI, the cached `Authorization` (the
+    /// last received nonce and the last calculated response, §5.1.1.6.1, as
+    /// §5.1.1.4.2 a asks of a refresh), `P-Access-Network-Info`, and the
+    /// `Security-Verify` echo of the SA it is sent under. It takes its `CSeq`
+    /// from `registration_cseq`, not the shared `cseq`: a REGISTER that does
+    /// not follow the last one on this Call-ID is out of order to the
+    /// registrar (RFC 3261 §10.3 step 7).
     ///
-    /// **Note on cleanup delay**: If the registrar is unreachable,
-    /// send_and_recv will block for ~5 seconds waiting for the timeout.
-    /// This is acceptable during shutdown but should be monitored if called
-    /// in a hot path.
-    pub(crate) fn unregister(&mut self) {
-        let via_transport = if self.use_tcp { "TCP" } else { "UDP" };
-        let request_uri = format_sip_addr(self.pcscf_addr);
-
-        self.cseq = self.cseq.wrapping_add(1);
+    /// `answer` replaces the cached `Authorization` when the network
+    /// challenged the first de-REGISTER: the SIM's answer, or its AUTS
+    /// (§5.1.1.6.1 sends the UE back to §5.1.1.5.1).
+    pub(crate) fn build_deregister(
+        &mut self,
+        cfg: &ImsRegisterConfig,
+        answer: Option<&str>,
+    ) -> Deregister {
+        let cseq = self.registration_cseq;
+        self.registration_cseq = self.registration_cseq.wrapping_add(1);
+        let mut extra = vec![format!(
+            "P-Access-Network-Info: {}",
+            cfg.access_network_info
+        )];
+        extra.extend(
+            sec_agree_headers(self.security_verify())
+                .lines()
+                .map(str::to_string),
+        );
+        let authorization = match answer {
+            Some(answer) => Some(answer.to_string()),
+            None => self
+                .registration_auth
+                .as_ref()
+                .map(|auth| auth.authorization.clone()),
+        };
         let branch = format!("z9hG4bK{}", random_hex(6));
-        let sec_agree: Vec<String> = sec_agree_headers(self.security_verify())
-            .lines()
-            .map(str::to_string)
-            .collect();
-        let unreg = build_register(&RegisterRequest {
-            registrar_uri: &request_uri,
+        let message = build_register(&RegisterRequest {
+            registrar_uri: &register_request_uri(
+                self.pcscf_addr,
+                &self.realm,
+                cfg.register_uri_home_domain,
+            ),
             public_uri: &self.public_uri,
             local_addr: self.local_addr,
             contact_addr: self.contact_addr,
             call_id: &self.call_id,
             from_tag: &self.from_tag,
             branch: &branch,
-            cseq: self.cseq,
+            cseq,
             expires: 0,
-            transport: via_transport,
-            authorization: None,
-            extra_headers: &sec_agree,
+            transport: if self.use_tcp { "TCP" } else { "UDP" },
+            authorization: authorization.as_deref(),
+            extra_headers: &extra,
             imei: &self.imei,
         });
+        Deregister {
+            message,
+            call_id: self.call_id.clone(),
+            cseq,
+            branch,
+        }
+    }
 
+    /// Send the de-REGISTER ([`Self::build_deregister`]) and wait for its
+    /// answer on this session's own connection. Best-effort: a failure is
+    /// logged and the binding is left to expire.
+    ///
+    /// Only for a session with **no client reader** running (the inbound
+    /// probe drops its readers first): a reader would take the answer off the
+    /// connection, and this would wait out the transport's 5 s timeout for
+    /// nothing. The agent's dispatch loop has one, and de-registers through
+    /// its queue instead (`agent::stop::deregister`).
+    pub(crate) fn unregister(&mut self, cfg: &ImsRegisterConfig) {
+        let dereg = self.build_deregister(cfg, None);
         let Ok(transport) = self.transport_mut() else {
-            tracing::debug!("cannot send UNREGISTER: client transport is not connected");
+            tracing::warn!("cannot de-register: the client transport is not connected");
             return;
         };
-        match transport.send_and_recv(&unreg) {
-            Ok(resp) => {
-                if (200..300).contains(&resp.status) {
-                    tracing::debug!("sent UNREGISTER, server accepted");
-                } else {
-                    tracing::debug!(status = resp.status, reason = %resp.reason, "sent UNREGISTER, server rejected (registration will expire naturally)");
-                }
-            }
+        match transport.send_and_recv(&dereg.message) {
+            Ok(resp) => dereg.log_answer(&resp),
             Err(e) => {
-                tracing::debug!(error = %e, "UNREGISTER send failed (registration will expire naturally)");
+                tracing::warn!(error = %e, "de-registration failed; the binding is left to expire");
             }
         }
     }
@@ -2760,9 +2847,73 @@ mod tests {
         let transport = SipTransport::connect(addr, true).unwrap();
         let mut session = test_session_with_sa(Some(transport), addr, verify);
         session.send_gm_ping().unwrap();
-        session.unregister();
+        session.unregister(&test_register_config());
         drop(session);
         server.join().unwrap()
+    }
+
+    /// The de-REGISTER is the in-place refresh with a zero lifetime: the
+    /// refresh's Request-URI, cached `Authorization`, access-network info and
+    /// SA echo, and the next REGISTER `CSeq`, whatever the counter the
+    /// registration's other requests share has reached.
+    #[test]
+    fn a_deregister_carries_what_the_refresh_carries() {
+        let pcscf: SocketAddr = "192.0.2.10:5060".parse().unwrap();
+        let echo = "ipsec-3gpp; alg=hmac-sha-1-96; spi-c=3; spi-s=4; port-c=6000; port-s=6001";
+        let mut session = test_session_with_sa(None, pcscf, Some(echo));
+        session.registration_auth = Some(RegistrationAuth {
+            authorization: "Digest username=\"001010000000000@ims.example.test\", nonce=\"n1\", response=\"r1\"".into(),
+        });
+        session.cseq = 40;
+        session.registration_cseq = 7;
+        let cfg = test_register_config();
+        let dereg = session.build_deregister(&cfg, None);
+        let m = &dereg.message;
+        assert!(
+            m.starts_with("REGISTER sip:ims.example.test SIP/2.0\r\n"),
+            "the refresh's home-domain Request-URI: {m}"
+        );
+        assert!(m.contains("CSeq: 7 REGISTER\r\n"), "{m}");
+        assert_eq!(session.registration_cseq, 8, "the next REGISTER follows it");
+        assert_eq!(session.cseq, 40, "the shared counter is not touched");
+        assert!(m.contains("Expires: 0\r\n"), "{m}");
+        assert!(
+            m.contains("Authorization: Digest username=\"001010000000000@ims.example.test\", nonce=\"n1\", response=\"r1\"\r\n"),
+            "{m}"
+        );
+        assert!(m.contains("P-Access-Network-Info: 3GPP-WLAN\r\n"), "{m}");
+        assert!(m.contains(&format!("Security-Verify: {echo}\r\n")), "{m}");
+    }
+
+    /// Only this request's own final answer counts: the registration's other
+    /// requests share its Call-ID, and an earlier REGISTER shares its method.
+    #[test]
+    fn a_deregister_is_answered_only_by_its_own_transaction() {
+        let mut session = test_session_with_sa(None, "192.0.2.10:5060".parse().unwrap(), None);
+        let dereg = session.build_deregister(&test_register_config(), None);
+        let via = dereg
+            .message
+            .lines()
+            .find(|l| l.starts_with("Via: "))
+            .unwrap()
+            .trim_start_matches("Via: ")
+            .to_string();
+        let answer = |via: &str, call_id: &str, cseq: &str| SipResponse {
+            status: 200,
+            reason: "OK".into(),
+            headers: vec![
+                ("Via".into(), via.into()),
+                ("Call-ID".into(), call_id.into()),
+                ("CSeq".into(), cseq.into()),
+            ],
+            body: String::new(),
+        };
+        assert!(dereg.answers(&answer(&via, "reg-1", "2 REGISTER")));
+        assert!(!dereg.answers(&answer(&via, "reg-1", "2 OPTIONS")));
+        assert!(!dereg.answers(&answer(&via, "reg-1", "1 REGISTER")));
+        assert!(!dereg.answers(&answer(&via, "other", "2 REGISTER")));
+        let other_branch = via.replace(";branch=z9hG4bK", ";branch=z9hG4bKx");
+        assert!(!dereg.answers(&answer(&other_branch, "reg-1", "2 REGISTER")));
     }
 
     #[test]

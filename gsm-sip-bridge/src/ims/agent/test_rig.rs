@@ -46,6 +46,8 @@ pub(super) struct Rig {
     pub(super) veth_sip_port: u16,
     /// The modem attachment probe (`None`: the line has none).
     pub(super) attachment_check: Option<Box<super::call::AttachmentHook>>,
+    /// The agent's stop request, as the signal thread would raise it.
+    pub(super) stop: super::stop::StopRequest,
 }
 
 impl Rig {
@@ -112,6 +114,7 @@ impl Rig {
                 probe.local_addr().unwrap().port()
             },
             attachment_check: None,
+            stop: Default::default(),
         }
     }
 
@@ -152,6 +155,7 @@ impl Rig {
             call_waiting: self.call_waiting,
             propagate_hold: self.propagate_hold,
             pcscf_source: None,
+            stop: self.stop.clone(),
         };
         f(&mut self.st, &mut self.session, &p)
     }
