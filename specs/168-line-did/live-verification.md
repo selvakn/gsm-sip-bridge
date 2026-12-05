@@ -83,7 +83,7 @@ Over the agents' logs and the journal from the restart to 18:42, there were no `
 
 ## Not verified live
 
-- **FR-008 / SC-003**: `503` when every DID line is busy, and FreePBX moving to the next trunk. Covered by `busy_lines_chosen_by_did_answer_503` and the `AllBusy` arm's unchanged structure.
+- **FR-008 / SC-003**: `503` to a PBX when every line is busy (with or without a DID), `486` in SIP server mode, and FreePBX moving to the next trunk. Covered by `every_line_busy_answers_a_trunk_503_and_a_registered_phone_486` and the `AllBusy` arm's unchanged structure.
 - A DID written with `+`. Covered by `a_caller_id_matching_a_did_picks_only_the_lines_with_it` and `a_line_did_wins_over_every_other_destination`.
 - **VoLTE lines**: `[volte].enabled = false` on this host. Covered by the manifest round-trip tests.
 - **SC-005**: the web UI tile. The calls above ran on the first, masked form. At 18:56 the service was restarted on a build with the final form (`0d73313`, the DID in full; its embedded `app.js` has the plain row and no `maskNumber(line.did)`), but the tile itself was not checked from these logs. The FR-004 calls ran on that build.

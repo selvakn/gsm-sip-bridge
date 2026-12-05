@@ -841,8 +841,8 @@ enum LineAttempt<T> {
 #[derive(Debug, PartialEq, Eq)]
 enum LineChoice<T> {
     Done(T),
-    /// Every line refused `busy`, even with a waiting slot allowed: `486`
-    /// (specs/166 FR-014).
+    /// Every line refused `busy`, even with a waiting slot allowed:
+    /// [`all_lines_busy_status`] (specs/166 FR-014, specs/168-line-did).
     AllBusy,
     /// No line could take it for any other reason (none registered or
     /// reachable, or a mix): `503`, as before.
@@ -1047,13 +1047,12 @@ fn serve_dial_out(
             unreachable!("an unavailable line is never a finished attempt")
         }
         LineChoice::AllBusy => {
-            // specs/166 FR-014: every line is busy with calls. `486`, which a
-            // phone shows as "busy", not `503` ("service not available") —
-            // except for lines chosen by DID (specs/168-line-did), where `503`
-            // lets the PBX move on to its next trunk.
-            let code = all_lines_busy_status(by_did);
+            // Every line is busy with calls: `503` to a PBX, so it can try
+            // its next trunk, and `486` to a registered handset, which shows
+            // it as "busy" (specs/166 FR-014 as narrowed by specs/168-line-did).
+            let code = all_lines_busy_status(bindings.is_some());
             if by_did {
-                tracing::info!(destination = %destination, code, "outbound: every line with the caller's DID is busy with calls; refusing so the PBX can try another trunk");
+                tracing::info!(destination = %destination, code, "outbound: every line with the caller's DID is busy with calls; refusing");
             } else {
                 tracing::info!(destination = %destination, code, "outbound: every line is busy with calls; refusing");
             }
@@ -1142,15 +1141,24 @@ fn lines_for_caller<'a>(
     }
 }
 
-/// The refusal for a dial-out whose every candidate line is busy with calls:
-/// `486 Busy Here` (specs/166 FR-014), or `503 Service Unavailable` when the
-/// caller ID chose the lines (specs/168-line-did), so a PBX with another trunk
-/// for the call tries it.
-fn all_lines_busy_status(by_did: bool) -> u32 {
-    if by_did {
-        503
-    } else {
+/// The refusal for a dial-out whose every candidate line is busy with calls
+/// (specs/168-line-did, narrowing specs/166 FR-014 to SIP server mode).
+///
+/// - To a PBX trunk, `503 Service Unavailable`. The called party is not busy:
+///   the bridge has no free channel. That is Q.850 cause 34, which RFC 3398
+///   maps to `503`, and on a `503` FreePBX tries the route's next trunk. A
+///   `486` would end the attempt with a busy tone.
+/// - To a handset registered in SIP server mode, `486 Busy Here`. There is no
+///   other trunk to try, and a phone shows `486` as "busy" rather than as
+///   "service not available".
+///
+/// Whether the caller ID chose the lines does not matter. "No line registered
+/// or reachable" is `503` in both modes (`LineChoice::NoIdleLine`).
+fn all_lines_busy_status(sip_server_mode: bool) -> u32 {
+    if sip_server_mode {
         486
+    } else {
+        503
     }
 }
 
@@ -3810,7 +3818,7 @@ mod tests {
         let (chosen, by_did) = lines_for_caller(&lines, caller.as_deref());
         assert!(!by_did);
         assert_eq!(card_ids(&chosen), ["ec20-A", "ec20-B"]);
-        assert_eq!(all_lines_busy_status(by_did), 486);
+        assert_eq!(all_lines_busy_status(true), 486);
 
         // On a PBX trunk the same `From` user does choose the line.
         let caller = line_choosing_caller_id(false, || Some("901".to_string()));
@@ -3829,12 +3837,12 @@ mod tests {
         assert_eq!(reported_did(true, Some("901")), "");
     }
 
-    /// Busy lines chosen by DID answer `503` so the PBX can try its next
-    /// trunk; otherwise `486`, as specs/166 made it.
+    /// Every line busy answers a PBX trunk `503`, so it can try its next
+    /// trunk, and a handset registered in SIP server mode `486`.
     #[test]
-    fn busy_lines_chosen_by_did_answer_503() {
-        assert_eq!(all_lines_busy_status(true), 503);
-        assert_eq!(all_lines_busy_status(false), 486);
+    fn every_line_busy_answers_a_trunk_503_and_a_registered_phone_486() {
+        assert_eq!(all_lines_busy_status(false), 503);
+        assert_eq!(all_lines_busy_status(true), 486);
     }
 
     #[test]
@@ -3960,10 +3968,11 @@ mod tests {
         assert_eq!(tried, [(0, false), (1, false), (0, true)]);
     }
 
-    /// specs/166 FR-014: every line busy is `486`; anything else that leaves
-    /// no line is `503`, as before.
+    /// specs/166 FR-014: every line busy is `AllBusy` (answered by
+    /// `all_lines_busy_status`); anything else that leaves no line is
+    /// `NoIdleLine`, `503`, as before.
     #[test]
-    fn every_line_busy_answers_486_otherwise_503() {
+    fn every_line_busy_is_all_busy_otherwise_no_idle_line() {
         let busy = |_: usize, _: bool| LineAttempt::<()>::Unavailable("busy".into());
         assert_eq!(choose_and_place(1, busy), LineChoice::AllBusy);
         assert_eq!(choose_and_place(3, busy), LineChoice::AllBusy);

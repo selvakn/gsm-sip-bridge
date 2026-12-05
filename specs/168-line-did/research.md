@@ -11,13 +11,18 @@
 - A dial prefix naming the line, such as `**<IMSI>*`: puts a subscriber identifier into the PBX's dial plan, needs prefix stripping before the carrier, and is unrelated to the inbound side. Rejected by the maintainer in favour of one DID for both directions.
 - A custom header (`X-Line`): needs a custom FreePBX dial plan. Rejected.
 
-## D2. All chosen lines busy: `503`, not `486`
+## D2. Every line busy: `503` to a PBX, `486` to a registered handset
 
-**Decision**: when the lines were chosen by DID and every one is busy, answer `503 Service Unavailable`. Without a DID match, keep `486 Busy Here` (specs/166 FR-014).
+**Decision**: when every line a dial-out may use is busy with calls, answer a PBX trunk `503 Service Unavailable` and a handset registered in SIP server mode `486 Busy Here`. Whether a DID chose the lines does not matter. "No line registered or reachable" stays `503` in both modes.
 
-**Rationale**: FreePBX's outbound trunk macro (`macro-dialout-trunk`) moves on to the route's next trunk when the dial status is `CHANUNAVAIL` or `CONGESTION`, which a `503` produces, and stops on `BUSY`, which a `486` produces. A DID names specific SIMs, so "those SIMs are busy" means "this trunk cannot carry it", and another trunk may. Without a DID, every line was tried and `486` stays what specs/166 chose, so callers keep hearing busy.
+**Rationale**:
+- `486` means the called party's end system is busy (RFC 3261 §21.4.24). When the bridge's lines are all busy, the called party is not: the bridge has no free channel. That is Q.850 cause 34, "no circuit/channel available", which RFC 3398 maps to `503`; cause 17, "user busy", is the one that maps to `486`.
+- FreePBX's outbound trunk macro (`macro-dialout-trunk`) moves on to the route's next trunk when the dial status is `CHANUNAVAIL` or `CONGESTION`, which a `503` produces. It stops on `BUSY`, which a `486` produces. So on a trunk, `503` lets a route with a second trunk complete the call.
+- A handset registered in SIP server mode has no other trunk, and shows `486` as "busy" but `503` as "service not available". specs/166 FR-014 chose `486` for this, written and verified from a handset's point of view; it is kept for SIP server mode only.
 
-**Alternative considered**: fall back to any other idle line. Rejected by the requirement: a dial-out that names a line must not go out with another SIM's number.
+**History**: the first version answered `503` only when a DID chose the lines and kept `486` otherwise. The maintainer chose the rule by mode after review, since a busy trunk is the same condition with or without a DID.
+
+**Alternative considered**: fall back to any other idle line when the DID's lines are busy. Rejected by the requirement: a dial-out that names a line must not go out with another SIM's number.
 
 ## D3. Exact match, `+` ignored
 

@@ -22,6 +22,7 @@ FreePBX already has a natural place for a per-line key in both directions: the D
 - Q: Which lines can have a DID? → A: VoWiFi and VoLTE lines only (`[[vowifi.line]]`, `[[volte.line]]`). Circuit-switched lines have no per-line configuration and are left as they are.
 - Q: What does a line's DID take precedence over on inbound calls? → A: Over everything, `[bridge].sip_destination` included. A line without a DID is routed exactly as before.
 - Q: Is the DID matched exactly? → A: Yes, apart from a leading `+`, which is ignored on both sides. A caller ID that only contains a DID, or is contained in one, does not match.
+- Q (after the PR review): Should a dial-out with every line busy answer `503` only when a DID chose the lines? → A: No, by mode instead. A PBX trunk gets `503` whenever every line it may use is busy, with or without a DID: the called party is not busy, the bridge has no free channel (Q.850 cause 34, which RFC 3398 maps to `503`), and FreePBX then tries the route's next trunk. A handset registered in SIP server mode keeps `486 Busy Here` (specs/166 FR-014), since it has no other trunk and shows `486` as busy. "No line registered or reachable" stays `503` in both modes. This narrows specs/166 FR-014 to SIP server mode.
 
 ## User Scenarios & Testing *(mandatory)*
 
@@ -62,7 +63,7 @@ The PBX presents a line's DID as the caller ID of a dial-out. The bridge places 
 
 ### User Story 3 - A PBX can fall back to another trunk when the chosen lines are all busy (Priority: P2)
 
-When every line with the requested DID is busy or out of service, the bridge refuses the dial-out with `503 Service Unavailable` instead of placing it on some other line. FreePBX treats `503` as "try the route's next trunk".
+When every line with the requested DID is busy or out of service, the bridge refuses the dial-out with `503 Service Unavailable` instead of placing it on some other line. The same holds for any dial-out from a PBX whose every line is busy. FreePBX treats `503` as "try the route's next trunk".
 
 **Why this priority**: it matters only when the chosen lines are saturated, and only to a PBX with a second trunk on the route.
 
@@ -72,7 +73,7 @@ When every line with the requested DID is busy or out of service, the bridge ref
 
 1. **Given** the only line with DID `902` is busy with a call and has no free call-waiting slot, **When** a dial-out arrives with caller ID `902`, **Then** it is refused `503`, and no other line is tried.
 2. **Given** the lines with the requested DID are all out of service (not registered), **When** the dial-out arrives, **Then** it is refused `503`, as an out-of-service refusal always was.
-3. **Given** every line is busy and the dial-out's caller ID is no line's DID, **Then** it is refused `486 Busy Here`, as before this feature.
+3. **Given** every line is busy and the dial-out's caller ID is no line's DID, **When** it comes from a PBX trunk, **Then** it is refused `503`; **When** it comes from a handset registered in SIP server mode, **Then** it is refused `486 Busy Here`, as specs/166 made it.
 4. **Given** call waiting is on and the line with the requested DID has one answered call, **When** the dial-out arrives, **Then** it is placed on that line's second slot before any refusal, as it would be without a DID.
 
 ---
@@ -115,7 +116,7 @@ The web UI shows each line's DID on its tile, so an operator can check which DID
 - **FR-005**: The caller's number MUST still reach the PBX in the same headers as before (`P-Asserted-Identity`, `X-GSM-Caller-ID`), whatever the Request-URI.
 - **FR-006**: A dial-out whose caller ID (the user part of `From`) equals a line's DID, ignoring a leading `+` on either side, MUST be placed only on the lines with that DID, in line order, using the first that is up and idle.
 - **FR-007**: A dial-out whose caller ID is no line's DID, or which has no caller ID, MUST be placed as before, on any line.
-- **FR-008**: When every line chosen by DID is busy, the dial-out MUST be refused `503 Service Unavailable`. When the lines were not chosen by DID, the refusal MUST stay `486 Busy Here`. An out-of-service refusal (no idle line) MUST stay `503` in both cases.
+- **FR-008**: When every line a dial-out may use is busy, the dial-out MUST be refused `503 Service Unavailable` on a PBX trunk, whether or not a DID chose the lines, and `486 Busy Here` to a handset registered in SIP server mode. An out-of-service refusal (no idle line) MUST stay `503` in both modes.
 - **FR-009**: Call waiting MUST apply to lines chosen by DID as to any line: a free second slot is used before the dial-out is refused.
 - **FR-010**: The dialled number MUST reach the carrier unchanged.
 - **FR-011**: The web UI MUST show a line's DID on its tile, in full, reported by the process that routes by it. A line whose SIP agent routes by no DID (none configured, or SIP server mode) MUST show none, including after a DID shown earlier was removed.
@@ -133,7 +134,7 @@ The web UI shows each line's DID on its tile, so an operator can check which DID
 
 - **SC-001**: With two lines given different DIDs, an inbound call on each reaches the PBX with its own line's DID, while `[bridge].sip_destination` is still set.
 - **SC-002**: A dial-out with each line's DID as caller ID is carried by that line, every time.
-- **SC-003**: A dial-out whose DID lines are all busy is refused `503`; one with no matching DID and all lines busy is refused `486` (unit tests).
+- **SC-003**: A dial-out from a PBX whose lines are all busy is refused `503`, with or without a DID; one from a handset registered in SIP server mode is refused `486` (unit tests).
 - **SC-004**: A configuration without any `did` behaves exactly as before (existing tests unchanged and passing).
 - **SC-005**: The web UI shows each configured DID on its line's tile.
 

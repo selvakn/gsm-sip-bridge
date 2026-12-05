@@ -1483,8 +1483,9 @@ refused `503 Service Unavailable` rather than placed on another line.
 FreePBX tries an outbound route's next trunk after a `503`, so a route can
 fall back to another trunk. With `call_waiting` on, a line with one answered
 call still takes a dial-out on its second slot before that happens, as
-without a DID. A dial-out without a matching DID keeps `486 Busy Here` when
-every line is busy.
+without a DID. A dial-out from a PBX is refused `503` whenever every line it
+may use is busy, with or without a DID; only a phone registered in SIP server
+mode gets `486 Busy Here` for that.
 
 With FreePBX, set the DID as the outbound caller ID of whatever should use
 that line: an extension's **Outbound CID**, an outbound route's **Route CID**,
@@ -1510,8 +1511,10 @@ INVITE. Line selection is per-process with no cross-process fallback: if the
 circuit-switched daemon owns the SIP side and every EC20 is busy, the call is
 refused even if a VoWiFi/VoLTE line happens to be idle — see
 [architecture.md#outbound-calling](architecture.md#outbound-calling).
-When the caller ID is a line's DID, `503` also means every line with that DID
-is busy or out of service; no other line is tried.
+From a PBX, `503` also means every line was busy with calls; when the caller
+ID is a line's DID, every line with that DID was busy or out of service, and
+no other line was tried. A phone registered in SIP server mode gets `486 Busy
+Here` instead when every line is busy with calls.
 
 **A dial-out does not use the line with its DID.** The bridge logs `the caller
 ID is a line's DID` when it matches. Without that line, check the caller ID
@@ -1526,7 +1529,8 @@ verbatim, so check what the PBX or phone actually put there.
 
 **Track outcomes** via `gsm_sip_bridge_outbound_attempts_total{outcome=...}`
 — `placed`, `refused_no_idle_line`, `refused_all_lines_busy` (every line busy
-with calls, answered `486`, or `503` for lines chosen by DID; specs/166),
+with calls, answered `503` to a PBX and `486` to a phone registered in SIP
+server mode; specs/166, specs/168-line-did),
 `refused_invalid_destination`,
 `refused_network_failure`, `unanswered`.
 

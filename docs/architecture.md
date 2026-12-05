@@ -117,9 +117,10 @@ Either way, the destination is the Request-URI's user part, dialed
 verbatim — no allow-list, no rewriting. On the VoWiFi/VoLTE process the
 caller ID (the `From` user, `Call::remote_identity`) can choose the line:
 when it equals a line's configured `did` (specs/168-line-did), only lines
-with that DID are tried, and all of them busy is answered `503` so the PBX
-can try another trunk. No match keeps every line. In SIP server mode the
+with that DID are tried. No match keeps every line. In SIP server mode the
 `From` user is a registered handset's account, so it never chooses the line.
+Every candidate line busy with calls is answered `503` to a PBX, so it can try
+another trunk, and `486` to a registered handset, which shows it as busy.
 
 ```mermaid
 sequenceDiagram
@@ -130,7 +131,7 @@ sequenceDiagram
     Caller->>Server: INVITE (destination)
     Server->>Server: Validate destination, narrow to<br/>lines with the caller's DID if any,<br/>pick the first idle one
     alt no idle line
-        Server-->>Caller: 503 (486 when every line is busy<br/>and no DID chose them)
+        Server-->>Caller: 503 (486 to a registered phone<br/>when every line is busy)
     else destination invalid
         Server-->>Caller: 484
     else a line is idle

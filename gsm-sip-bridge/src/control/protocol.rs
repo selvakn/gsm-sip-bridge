@@ -648,10 +648,10 @@ pub enum OutboundAttemptOutcome {
     Placed,
     RefusedNoIdleLine,
     /// Every line refused the dial-out because it is busy with calls
-    /// (specs/166 FR-014): answered `486`, not `503` — or `503` when the
-    /// caller ID's DID chose the lines (specs/168-line-did), so the PBX can
-    /// try another trunk. Distinct from `RefusedNoIdleLine`, which is now "no
-    /// line registered or reachable".
+    /// (specs/166 FR-014): answered `503` to a PBX trunk, so the PBX can try
+    /// another trunk, and `486` to a handset registered in SIP server mode
+    /// (specs/168-line-did). Distinct from `RefusedNoIdleLine`, which is now
+    /// "no line registered or reachable".
     RefusedAllLinesBusy,
     RefusedInvalidDestination,
     RefusedNetworkFailure,

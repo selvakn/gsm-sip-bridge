@@ -65,9 +65,9 @@ RuntimeLine.did ─┬→ inbound:  CallTarget::Pbx { line_did } → Request-URI
 
 **Dial-out refusal after line choice**:
 
-| Outcome over the candidates | `by_did` = false | `by_did` = true |
+| Outcome over the candidates | PBX trunk (with or without a DID) | SIP server mode (registered handset) |
 |---|---|---|
-| Every candidate busy (no free call-waiting slot) | `486 Busy Here` | `503 Service Unavailable` |
+| Every candidate busy (no free call-waiting slot) | `503 Service Unavailable` | `486 Busy Here` |
 | No candidate up (`NoIdleLine`) | `503` | `503` |
 
 Metric outcomes are unchanged: `refused_all_lines_busy`, `refused_no_idle_line`.

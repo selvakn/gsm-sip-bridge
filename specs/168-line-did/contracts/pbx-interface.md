@@ -21,7 +21,7 @@ The PBX sends `INVITE sip:<dialled number>@<bridge>` with `From: <sip:<caller ID
 |---|---|---|---|---|
 | `901` or `+901` | A | A | `503` | `503` |
 | `919000000001` or `+919000000001` | B | B | `503` | `503` |
-| `9010`, `01`, an extension, empty | A, B, C | first idle, as before | `486` | `503` |
+| `9010`, `01`, an extension, empty | A, B, C | first idle, as before | `503` | `503` |
 
 - The dialled number reaches the carrier unchanged. The carrier shows the SIM's own number to the called party.
 - With call waiting on, a candidate with one answered call takes the dial-out on its second slot before any refusal.
@@ -29,4 +29,4 @@ The PBX sends `INVITE sip:<dialled number>@<bridge>` with `From: <sip:<caller ID
 - In SIP server mode there is no PBX, and the `From` user (a registered handset's account name) never chooses the lines: every row behaves like the last one.
 - Refusals before line choice are unchanged: `403` (`[outbound]` off, or an unregistered phone in SIP server mode), `400` (no destination), `484` (invalid destination).
 
-FreePBX: put the DID in an extension's **Outbound CID**, an outbound route's **Route CID**, or a trunk's **Outbound CallerID**. To fall back to another trunk when the line is busy, list that trunk after the bridge in the outbound route: `503` makes FreePBX try it, `486` does not.
+FreePBX: put the DID in an extension's **Outbound CID**, an outbound route's **Route CID**, or a trunk's **Outbound CallerID**. To fall back to another trunk when the line is busy, list that trunk after the bridge in the outbound route: `503` makes FreePBX try it. (A handset registered in SIP server mode gets `486 Busy Here` when every line is busy instead; there is no PBX and no other trunk.)

@@ -8,7 +8,7 @@
 A new optional `did` key on `[[vowifi.line]]` and `[[volte.line]]` is validated at config build, carried through the line table (VoWiFi, `LineResolutionEntry`) or line manifest (VoLTE, `VolteLineManifestEntry`) into `RuntimeLine.did`, and used by the SIP side of the bridge (`vowifi-sip-agent`, also serving VoLTE) in two places:
 
 - **Inbound**: `CallTarget::Pbx` gets a `line_did` field, and `CallTarget::uri_for` puts it first in the Request-URI priority: line DID → `[bridge].sip_destination` → line number → caller number.
-- **Outbound**: `serve_dial_out` reads the caller ID from the dial-out's `From` user (`pjsua_safe::Call::remote_identity`, a new accessor sharing its code with `request_destination`), narrows the candidate lines with `lines_for_caller`, and runs the unchanged `choose_and_place` over them. All-busy among lines chosen by DID answers `503` (`all_lines_busy_status`); otherwise `486` as before.
+- **Outbound**: `serve_dial_out` reads the caller ID from the dial-out's `From` user (`pjsua_safe::Call::remote_identity`, a new accessor sharing its code with `request_destination`), narrows the candidate lines with `lines_for_caller`, and runs the unchanged `choose_and_place` over them. All lines busy answers a PBX trunk `503` and a handset registered in SIP server mode `486` (`all_lines_busy_status`), whether or not a DID chose the lines.
 
 The SIP agent also reports the DID it routes by to the control socket (`AgentDetails.did`), and the web UI shows it on the line's tile. Circuit-switched lines pass `line_did: ""`.
 
@@ -41,7 +41,7 @@ No violations needing justification; Complexity Tracking is empty.
 - **Every manifest/IPC serializer round-trips all fields its consumers reconstruct from**: `did` crosses two serializers (VoWiFi line table, VoLTE manifest) and one IPC message (`AgentDetails`). Each has a round-trip test, and each reader tolerates the field's absence.
 - **Every override bypassing a derived value gets the same validation**: `did` is validated by the same `digits()` helper as other numeric keys, with the key named in the error.
 - **A value read from TOML is actually used on every path**: every constructor of `ResolvedLine`, `LineResolutionEntry`, `RuntimeLine`, `ResolvedVolteLine`, `VolteLineManifestEntry` and `BridgeLine` is listed below with what it sets.
-- **Metrics: distinct semantic outcomes get distinct label values**: considered. A `503` for busy DID lines keeps the `refused_all_lines_busy` outcome; the status code differs, the cause (every candidate busy) does not. The log line says which.
+- **Metrics: distinct semantic outcomes get distinct label values**: considered. A busy trunk answered `503` keeps the `refused_all_lines_busy` outcome; the status code differs by mode, the cause (every candidate busy) does not, and it stays distinct from `refused_no_idle_line`. The log line says when a DID chose the lines.
 - **Zero real subscriber identifiers**: every number in code, tests and docs is a `+91900000000x` placeholder or a short extension-like value (`901`).
 - **Docs & release plumbing**: one bullet under `## Unreleased` (the repo rule in `.cursor/rules/release-notes.mdc` renames it at release time).
 
@@ -132,12 +132,12 @@ src/vowifi/mod.rs:2789:        None => crate::sip::target::CallTarget::Pbx {    
 1080:            let _ = call.answer(503);          (NoIdleLine)
 ```
 
-Only the `AllBusy` arm changes. The `403`, `400` and `484` refusals come before line choice; the two other `503`s are failures that are not about which lines were chosen.
+Only the `AllBusy` arm changes: `all_lines_busy_status(bindings.is_some())`. The `403`, `400` and `484` refusals come before line choice; the two other `503`s are failures that are not about which lines were chosen.
 
 **Implicit contracts**
 
 - Classifiers over log text: `grep -rn 'contains(\|starts_with(' src/vowifi src/sip | grep -i 'busy\|idle\|did'` finds only test assertions. The new log lines are not matched anywhere.
-- Metric outcomes: `OutboundAttemptOutcome::RefusedAllLinesBusy` keeps its label; its doc comment now says `503` for lines chosen by DID. `docs/observability.md` updated.
+- Metric outcomes: `OutboundAttemptOutcome::RefusedAllLinesBusy` keeps its label; its doc comment now says `503` to a PBX and `486` to a registered handset. `docs/observability.md` updated.
 - `pjsua_call_info.remote_info` is the `From` header as PJSUA received it. `request_destination` already reads `local_info` the same way, so both go through one `info_uri_user` helper.
 - Config compatibility: `deny_unknown_fields` means a config with `did` is refused by any older binary, including a restarted child of a running older supervisor. Documented as an edge case in spec.md; deploy the binary before the config.
 
@@ -164,6 +164,7 @@ No thread, socket, child process or kernel object is created. `lines_for_caller`
 | SIP agent restarted after a DID was removed | Reports `""`; the tile drops the DID. |
 | Dial-out, caller ID not a DID / absent | All lines, as before. |
 | All DID lines busy | `503` (logged as such); `refused_all_lines_busy`. |
+| All lines busy, no DID match | `503` on a PBX trunk, `486` in SIP server mode; `refused_all_lines_busy`. |
 | All DID lines down | `503`; `refused_no_idle_line`. |
 | PBX cancels mid-attempt | Unchanged abandon path; no other line tried. |
 | Agent restart | DID re-read from the line table / manifest. |
