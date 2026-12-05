@@ -1,0 +1,64 @@
+# Research: A DID per VoWiFi/VoLTE Line
+
+## D1. Where the PBX's line choice is read: the `From` user
+
+**Decision**: the caller ID of a dial-out is the user part of the INVITE's `From` URI, read through PJSUA's `pjsua_call_info.remote_info` (`pjsua_safe::Call::remote_identity`).
+
+**Rationale**: FreePBX writes the outbound caller ID (an extension's Outbound CID, an outbound route's Route CID, a trunk's Outbound CallerID) into the `From` user of the trunk INVITE. All three are standard GUI fields, so an operator needs no custom dial plan. `request_destination` already reads `local_info` the same way, so both accessors share one helper.
+
+**Alternatives considered**:
+- `P-Asserted-Identity`: FreePBX sends it only with "Send Connected Line"/trust settings, and PJSUA does not surface it in `pjsua_call_info`. Rejected.
+- A dial prefix naming the line, such as `**<IMSI>*`: puts a subscriber identifier into the PBX's dial plan, needs prefix stripping before the carrier, and is unrelated to the inbound side. Rejected by the maintainer in favour of one DID for both directions.
+- A custom header (`X-Line`): needs a custom FreePBX dial plan. Rejected.
+
+## D2. All chosen lines busy: `503`, not `486`
+
+**Decision**: when the lines were chosen by DID and every one is busy, answer `503 Service Unavailable`. Without a DID match, keep `486 Busy Here` (specs/166 FR-014).
+
+**Rationale**: FreePBX's outbound trunk macro (`macro-dialout-trunk`) moves on to the route's next trunk when the dial status is `CHANUNAVAIL` or `CONGESTION`, which a `503` produces, and stops on `BUSY`, which a `486` produces. A DID names specific SIMs, so "those SIMs are busy" means "this trunk cannot carry it", and another trunk may. Without a DID, every line was tried and `486` stays what specs/166 chose, so callers keep hearing busy.
+
+**Alternative considered**: fall back to any other idle line. Rejected by the requirement: a dial-out that names a line must not go out with another SIM's number.
+
+## D3. Exact match, `+` ignored
+
+**Decision**: a caller ID matches a DID when they are equal after removing one leading `+` from each.
+
+**Rationale**: PBXs and operators write E.164 numbers with and without `+`. Prefix or suffix matching would make `901` match `9010` or `+919000000901`, so a CID meant for nothing would pin a line. Test `a_did_is_not_matched_by_part_of_a_caller_id`.
+
+## D4. No match: every line, as before
+
+**Decision**: a caller ID that is no line's DID, or no caller ID, leaves line choice unchanged.
+
+**Rationale**: the requirement says so, and it keeps every existing PBX that sends an extension number or the subscriber's own number as caller ID working without change.
+
+## D5. Inbound precedence: line DID, then the old rule
+
+**Decision**: `CallTarget::uri_for` uses `line_did` if non-empty, else `[bridge].sip_destination`, else the line's number, else the caller's number. The leading `+` is removed from whichever is used, as before.
+
+**Rationale**: `sip_destination` is a single global value and cannot distinguish lines, so a line's DID must win over it, or a deployment with a global fixed destination could never use DIDs. A line without a DID keeps exactly the old behaviour, so lines can be migrated one at a time.
+
+## D6. Validation: optional `+`, 1 to 32 digits
+
+**Decision**: `line_did()` in `config/build.rs` uses the existing `digits()` helper on the value without its leading `+`, with a length of 1..=32, and names the key in the error.
+
+**Rationale**: FreePBX inbound route DIDs and caller IDs used for routing are digit strings; short internal values (`901`) and full E.164 numbers both have to fit. Digits only keeps the exact match unambiguous (no `*`, `#` or letters that a PBX might rewrite). 32 is a generous bound, not a protocol limit.
+
+## D7. Web UI: shown from the SIP agent's report, in full
+
+**Decision**: the SIP agent reports its DID through the control socket (`AgentDetails.did`), and the web UI shows it as plain text.
+
+**Rationale**:
+- The SIP agent is the process that routes by the DID, so the tile shows what is in effect, even when the configuration file was changed and the agent not yet restarted.
+- The DID is a routing label for the PBX, not the SIM's number, so it is not masked like the line's number. The first version masked it; the maintainer asked for it to be shown in full in the same style as the other rows (tasks.md T018).
+
+## D8. Scope: VoWiFi/VoLTE only; SIP server mode unchanged
+
+**Decision**: circuit-switched lines pass an empty DID; SIP server mode keeps routing to the registered phone by `P-Called-Party-ID`.
+
+**Rationale**: circuit-switched lines have no per-line configuration section to put a `did` in (maintainer's answer, Clarifications). SIP server mode has no PBX inbound routes to feed; the phone already sees the line's own number.
+
+## D9. Compatibility of the line table and manifest
+
+**Decision**: `LineResolutionEntry.did` and `VolteLineManifestEntry.did` are `#[serde(default)]`.
+
+**Rationale**: the line table and manifest are written by one process and read by others, possibly from a different build during an upgrade. A missing field means "no DID", which is the old behaviour. The config side is the opposite: `deny_unknown_fields` makes an older binary refuse a config with `did`, which is the intended loud failure for a setting it cannot honour.

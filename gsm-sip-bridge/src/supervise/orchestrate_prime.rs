@@ -701,6 +701,7 @@ mod tests {
             pcsc_reader: false,
             configured_identifier: None,
             msisdn: None,
+            did: None,
             // Bypasses `resolve_imsi`'s `vowifi-imsi` subprocess call, which
             // MockCommandRunner would otherwise answer with an empty-but-
             // successful output (no IMSI parsed, so the line would bail

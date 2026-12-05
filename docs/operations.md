@@ -1462,6 +1462,37 @@ bridge and what they may dial is left to the PBX's dial plan and network
 access controls, or, in SIP server mode, `[[sip_server.account]]`
 credentials.
 
+### Choosing the line by DID
+
+Give a VoWiFi or VoLTE line a DID with `did` in its `[[vowifi.line]]` or
+`[[volte.line]]` entry (specs/168-line-did). It works both ways:
+
+- **Inbound**: the line's calls reach the PBX with the DID as the
+  Request-URI user, so a FreePBX inbound route per DID can send each line to
+  its own destination. Without a `did`, `[bridge].sip_destination` applies,
+  then the line's own number, then the caller's, as before.
+- **Outbound**: when a dial-out's caller ID (the user part of its `From`)
+  equals a line's DID, the call goes out only on the lines with that DID,
+  the first idle one first. A leading `+` is ignored on both sides;
+  otherwise the match is exact. If no line has that DID, or there is no
+  caller ID, every line is tried, as before. The dialled number goes to the
+  carrier unchanged; the carrier still shows the SIM's own number.
+
+When every line with the caller's DID is busy or out of service, the call is
+refused `503 Service Unavailable` rather than placed on another line.
+FreePBX tries an outbound route's next trunk after a `503`, so a route can
+fall back to another trunk. With `call_waiting` on, a line with one answered
+call still takes a dial-out on its second slot before that happens, as
+without a DID. A dial-out without a matching DID keeps `486 Busy Here` when
+every line is busy.
+
+With FreePBX, set the DID as the outbound caller ID of whatever should use
+that line: an extension's **Outbound CID**, an outbound route's **Route CID**,
+or a trunk's **Outbound CallerID**. Several lines may share one DID, for a
+group of SIMs used interchangeably.
+
+Circuit-switched lines have no per-line settings, so they have no `did`.
+
 ### Troubleshooting
 
 **`403 Forbidden` on every dial-out attempt.** Either `[outbound].enabled` is
@@ -1474,6 +1505,14 @@ INVITE. Line selection is per-process with no cross-process fallback: if the
 circuit-switched daemon owns the SIP side and every EC20 is busy, the call is
 refused even if a VoWiFi/VoLTE line happens to be idle — see
 [architecture.md#outbound-calling](architecture.md#outbound-calling).
+When the caller ID is a line's DID, `503` also means every line with that DID
+is busy or out of service; no other line is tried.
+
+**A dial-out does not use the line with its DID.** The bridge logs `the caller
+ID is a line's DID` when it matches. Without that line, check the caller ID
+the PBX actually sent in `From` (some trunks send a national form, or
+`anonymous` when the CID is withheld) against the line's `did`, and that the
+line shows that DID on its web UI tile.
 
 **`484 Address Incomplete`.** The Request-URI's user part failed the
 destination check (empty, or otherwise not dialable). The bridge dials it
@@ -1481,7 +1520,8 @@ verbatim, so check what the PBX or phone actually put there.
 
 **Track outcomes** via `gsm_sip_bridge_outbound_attempts_total{outcome=...}`
 — `placed`, `refused_no_idle_line`, `refused_all_lines_busy` (every line busy
-with calls, answered `486`; specs/166), `refused_invalid_destination`,
+with calls, answered `486`, or `503` for lines chosen by DID; specs/166),
+`refused_invalid_destination`,
 `refused_network_failure`, `unanswered`.
 
 ### Limitations

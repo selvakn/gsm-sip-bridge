@@ -4501,6 +4501,7 @@ mod tests {
             pcsc_reader: true,
             configured_identifier: None,
             msisdn: None,
+            did: None,
             config,
         }
     }
@@ -4523,6 +4524,7 @@ mod tests {
             pcsc_reader: false,
             configured_identifier: None,
             msisdn: None,
+            did: None,
             config: VowifiConfig::default(),
         }
     }

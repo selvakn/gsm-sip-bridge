@@ -688,6 +688,9 @@ fn store_view(report: &AgentReport) {
         if d.active_call_details.is_some() {
             kept.active_call_details = d.active_call_details.clone();
         }
+        if d.did.is_some() {
+            kept.did = d.did.clone();
+        }
     }
 }
 

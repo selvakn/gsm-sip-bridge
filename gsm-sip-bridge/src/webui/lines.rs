@@ -105,6 +105,9 @@ pub struct LineView {
     /// Circuit-switched lines only: the radio access the card is on.
     pub network: Option<String>,
     pub msisdn: Option<String>,
+    /// specs/168-line-did: the line's configured DID, as its SIP agent
+    /// reports it. VoWiFi and VoLTE lines only.
+    pub did: Option<String>,
     pub registration_state: Option<String>,
     pub registered_at: Option<String>,
     pub expires_at: Option<String>,
@@ -190,6 +193,7 @@ pub fn assemble(inputs: Inputs<'_>) -> Vec<LineView> {
             carrier: None,
             network: (!slot.network.is_empty()).then(|| slot.network.clone()),
             msisdn,
+            did: None,
             registration_state: Some(slot.state.to_lowercase()),
             registered_at: None,
             expires_at: None,
@@ -308,6 +312,8 @@ pub fn assemble(inputs: Inputs<'_>) -> Vec<LineView> {
                         .filter(|number| !number.is_empty())
                 })
                 .cloned(),
+            // Reported by the line's SIP agent (`vowifi::run_line_listener`).
+            did: group.iter().find_map(|a| a.details.did.clone()),
             registration_state: carrier_side
                 .details
                 .registration_state
@@ -617,6 +623,21 @@ mod tests {
                 assert_eq!(lines[0].msisdn.as_deref(), Some(expected));
             }
         }
+    }
+
+    /// specs/168-line-did: the DID comes from the line's SIP agent; a line
+    /// without one shows none.
+    #[test]
+    fn an_ims_line_shows_the_did_its_sip_agent_reported() {
+        let phones = HashMap::new();
+        let ims = snap(AgentKind::Ims, "ec20-BBBBBB");
+        let mut sip = snap(AgentKind::Sip, "ec20-BBBBBB");
+        sip.details.did = Some("+919000000009".into());
+        let lines = assemble(inputs(vec![ims.clone(), sip], &phones));
+        assert_eq!(lines[0].did.as_deref(), Some("+919000000009"));
+
+        let lines = assemble(inputs(vec![ims], &phones));
+        assert_eq!(lines[0].did, None);
     }
 
     #[test]

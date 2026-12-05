@@ -48,7 +48,8 @@ tls_verify = "strict"          # strict or skip
 # reject_statuses = [403]
 
 [bridge]
-sip_destination = ""           # empty = DID passthrough, or fixed extension e.g. "100"
+sip_destination = ""           # empty = DID passthrough, or fixed extension e.g. "100";
+                               # a line's own did (see [[vowifi.line]]) wins over both
 sip_dial_timeout_sec = 30      # range: 5-120
 
 # ============================================================================
@@ -539,6 +540,8 @@ max_lines = 8
 # imsi_override = "404940123456789" # override the IMSI from the SIM for this line
 # imei_override = "864650053414154" # override the IMEI from the modem for this line
 # msisdn = "+919000000001"         # alerts; web UI override requires modem_serial or PC/SC
+# did = "+919000000001"            # DID sent to the PBX on inbound calls; a dial-out
+#                                  # with this caller ID goes out on this line
 # reg_rejected_cooldown_sec = 1800 # this line's reg-event "rejected" cooldown
 # call_waiting = true              # this line only; see [vowifi]
 # propagate_hold = false           # this line only; see [vowifi]
@@ -657,6 +660,8 @@ respect_caller_privacy = true
 # pcscf = "2400:5200:a100:819::6" # (default "" = auto-discover)
 # iface = "wwan1"                # this modem's data interface (default "" = auto-detect)
 # msisdn = "919000000001"        # P-Preferred-Identity; web UI override requires modem_serial
+# did = "+919000000002"          # DID sent to the PBX on inbound calls; a dial-out
+#                                # with this caller ID goes out on this line
 # reg_rejected_cooldown_sec = 1800 # this line's reg-event "rejected" cooldown
 # call_waiting = true            # this line only; see [volte]
 # propagate_hold = false         # this line only; see [volte]

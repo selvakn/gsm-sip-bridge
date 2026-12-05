@@ -539,6 +539,7 @@ mod tests {
             pcsc_reader: false,
             configured_identifier: None,
             msisdn: None,
+            did: None,
             config: Default::default(),
         }
     }

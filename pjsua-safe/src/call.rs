@@ -276,27 +276,49 @@ impl Call {
     /// `None` if `local_info` doesn't parse as a `sip:`/`sips:` URI with a
     /// user part, or in stub builds (no real call info exists there).
     pub fn request_destination(&self) -> Option<String> {
+        self.info_uri_user(|info| info.local_info)
+    }
+
+    /// Best-effort extraction of the caller's number an incoming call
+    /// presented: the user part of PJSUA's "Remote URI", rendered from the
+    /// request's From header (RFC 3261 §12.1.1). A PBX trunk puts the
+    /// outbound caller ID there, which is how a PBX names the line it wants
+    /// a dial-out placed on (specs/168-line-did).
+    ///
+    /// `None` if `remote_info` doesn't parse as a `sip:`/`sips:` URI with a
+    /// user part, or in stub builds (no real call info exists there).
+    pub fn remote_identity(&self) -> Option<String> {
+        self.info_uri_user(|info| info.remote_info)
+    }
+
+    /// The user part of one of PJSUA's rendered URI strings in this call's
+    /// info, picked by `field`. Shared by [`Call::request_destination`] and
+    /// [`Call::remote_identity`].
+    #[cfg_attr(not(feature = "pjsip-linked"), allow(unused_variables))]
+    fn info_uri_user(
+        &self,
+        field: impl FnOnce(&pjsua_sys::pjsua_call_info) -> pjsua_sys::pj_str_t,
+    ) -> Option<String> {
         #[cfg(feature = "pjsip-linked")]
         {
             ensure_pjsip_thread();
-            unsafe // SAFETY: PJSIP initialized; call_id valid; writable stack out-param; local_info.ptr is valid UTF-8-ish PJSIP-owned text for the info's lifetime
+            unsafe // SAFETY: PJSIP initialized; call_id valid; writable stack out-param; the picked pj_str_t points at PJSIP-owned text valid for the info's lifetime
             {
                 let mut info: pjsua_sys::pjsua_call_info = std::mem::zeroed();
                 if pjsua_sys::pjsua_call_get_info(self.call_id, &mut info) != crate::error::PJ_SUCCESS
                 {
                     return None;
                 }
+                let text = field(&info);
                 // `slice::from_raw_parts` requires a non-null, aligned
-                // pointer even for a zero-length slice — an empty
-                // `local_info` is a plausible `pj_str_t { ptr: null, slen: 0 }`
-                // this crate cannot rule out from the FFI signature alone.
-                if info.local_info.ptr.is_null() {
+                // pointer even for a zero-length slice — an empty URI is a
+                // plausible `pj_str_t { ptr: null, slen: 0 }` this crate
+                // cannot rule out from the FFI signature alone.
+                if text.ptr.is_null() {
                     return None;
                 }
-                let bytes = std::slice::from_raw_parts(
-                    info.local_info.ptr as *const u8,
-                    info.local_info.slen.max(0) as usize,
-                );
+                let bytes =
+                    std::slice::from_raw_parts(text.ptr as *const u8, text.slen.max(0) as usize);
                 let text = std::str::from_utf8(bytes).ok()?;
                 return parse_uri_user(text);
             }
@@ -512,7 +534,7 @@ impl Call {
 /// headers. `None` for anything else (e.g. a `tel:` URI, which this
 /// project's PBX-facing routing does not use).
 ///
-/// Only called from `request_destination`'s `pjsip-linked` branch — a stub
+/// Only called from `info_uri_user`'s `pjsip-linked` branch — a stub
 /// build has no real call info to parse, so this is otherwise dead code
 /// there; still unit-tested unconditionally below.
 #[cfg_attr(not(feature = "pjsip-linked"), allow(dead_code))]

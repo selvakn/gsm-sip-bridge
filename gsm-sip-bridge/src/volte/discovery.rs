@@ -67,6 +67,8 @@ pub struct ResolvedVolteLine {
     /// PDN only, skip host interface configuration — the base behaviour).
     pub iface: String,
     pub msisdn: Option<String>,
+    /// specs/168-line-did: `[[volte.line]].did`, if set.
+    pub did: Option<String>,
     /// `[[volte.line]].reg_rejected_cooldown_sec`, if this line's override
     /// set one; `None` falls back to `[volte]`'s value at runtime.
     pub reg_rejected_cooldown_sec: Option<u64>,
@@ -173,6 +175,7 @@ fn resolve_one_volte_line(
         .or_else(|| modem.net_device.clone())
         .unwrap_or_default();
     let msisdn = over.and_then(|o| o.msisdn.clone());
+    let did = over.and_then(|o| o.did.clone());
     let reg_rejected_cooldown_sec = over.and_then(|o| o.reg_rejected_cooldown_sec);
     let call_waiting = over.and_then(|o| o.call_waiting);
     let propagate_hold = over.and_then(|o| o.propagate_hold);
@@ -208,6 +211,7 @@ fn resolve_one_volte_line(
         pcscf,
         iface,
         msisdn,
+        did,
         reg_rejected_cooldown_sec,
         call_waiting,
         propagate_hold,
@@ -281,6 +285,11 @@ pub struct VolteLineManifestEntry {
     /// split carrier-agent/bridge processes only ever see this line via the
     /// manifest, not the original config.
     pub msisdn: String,
+    /// specs/168-line-did: this line's `[[volte.line]].did`, empty if none.
+    /// Round-trips for the same reason as `msisdn`; `#[serde(default)]` so a
+    /// manifest from an older build still reads (as no DID).
+    #[serde(default)]
+    pub did: String,
     /// This line's `[[volte.line]].reg_rejected_cooldown_sec` override, if
     /// any — round-trips for the same reason as `msisdn`. `#[serde(default)]`
     /// so a manifest from an older build still reads (as no override).
@@ -351,6 +360,7 @@ fn manifest_from(
                 veth_telephony_addr: l.veth_telephony_addr.clone(),
                 pcscf: l.pcscf.clone().unwrap_or_default(),
                 msisdn: l.msisdn.clone().unwrap_or_default(),
+                did: l.did.clone().unwrap_or_default(),
                 reg_rejected_cooldown_sec: l.reg_rejected_cooldown_sec,
                 call_waiting: l.call_waiting,
                 propagate_hold: l.propagate_hold,
@@ -531,12 +541,14 @@ mod tests {
             pcscf: Some("2400:5200:a100:819::6".to_string()),
             iface: Some("wwan7".to_string()),
             msisdn: Some("919000000001".to_string()),
+            did: Some("+919000000009".to_string()),
             reg_rejected_cooldown_sec: Some(300),
             ..Default::default()
         }];
         let modems = vec![ready("ec20-AAAAAA", "/dev/ttyUSB0")];
         let result = resolve_volte_lines(&modems, &b);
         let l = &result.lines[0];
+        assert_eq!(l.did.as_deref(), Some("+919000000009"));
         assert_eq!(l.reg_rejected_cooldown_sec, Some(300));
         assert_eq!(l.cid, 5);
         assert_eq!(l.pcscf.as_deref(), Some("2400:5200:a100:819::6"));
@@ -744,6 +756,7 @@ mod tests {
                 veth_telephony_addr: "10.98.0.2".to_string(),
                 pcscf: String::new(),
                 msisdn: String::new(),
+                did: String::new(),
                 reg_rejected_cooldown_sec: Some(600),
                 call_waiting: Some(true),
                 propagate_hold: Some(false),
@@ -794,6 +807,7 @@ mod tests {
             pcscf: None,
             iface: "wwan0".to_string(),
             msisdn: Some("919000000001".to_string()),
+            did: Some("+919000000009".to_string()),
             reg_rejected_cooldown_sec: Some(300),
             call_waiting: None,
             propagate_hold: None,
@@ -813,6 +827,10 @@ mod tests {
         assert_eq!(
             manifest.lines[0].msisdn, "919000000001",
             "msisdn must not be dropped"
+        );
+        assert_eq!(
+            manifest.lines[0].did, "+919000000009",
+            "did must not be dropped: the SIP agent routes calls by it"
         );
         assert_eq!(
             manifest.lines[0].reg_rejected_cooldown_sec,

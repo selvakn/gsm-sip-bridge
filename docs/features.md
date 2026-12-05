@@ -9,10 +9,13 @@ The full list. The [README](../README.md) has the short version.
 - Outbound calling is off by default (`[outbound].enabled`). A PBX INVITE, or an
   INVITE from a phone registered to the bridge, is placed on the first idle
   line. There is no dial plan and no allow-list; the destination is dialed as
-  given. See [architecture.md](architecture.md#outbound-calling).
+  given. On VoWiFi and VoLTE lines, a dial-out whose caller ID is a line's
+  configured `did` goes out on that line. See
+  [architecture.md](architecture.md#outbound-calling).
 - An inbound call carries the receiving line's own number to the SIP side: as
   `P-Called-Party-ID` in SIP server mode, or as the Request-URI when
-  `[bridge].sip_destination` is empty. The caller's number is sent separately in
+  `[bridge].sip_destination` is empty. A VoWiFi or VoLTE line's configured
+  `did` takes the Request-URI instead, so a PBX can route each line by DID. The caller's number is sent separately in
   `P-Asserted-Identity` and `X-GSM-Caller-ID`.
 
 ## Call paths

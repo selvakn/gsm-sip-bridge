@@ -388,6 +388,8 @@ impl SipBridge {
             None => target::CallTarget::Pbx {
                 server: &self.config.server,
                 port: self.config.port,
+                // Circuit-switched lines have no per-line configuration.
+                line_did: "",
                 sip_destination: &self.config.sip_destination,
                 line_number,
             },

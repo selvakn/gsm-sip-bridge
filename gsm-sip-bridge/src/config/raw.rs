@@ -586,6 +586,10 @@ section! {
         pub pcsc_reader: bool,
         /// specs/034-alert-identity: `[[vowifi.line]].msisdn`.
         pub msisdn: Option<String>,
+        /// specs/168-line-did: this line's DID, sent to the PBX as the
+        /// inbound call's Request-URI user, and matched against a dial-out's
+        /// caller ID to pick this line.
+        pub did: Option<String>,
         /// Overrides `[vowifi].reg_rejected_cooldown_sec` for this line.
         pub reg_rejected_cooldown_sec: Option<u64>,
         /// Overrides `[vowifi].call_waiting` for this line.
@@ -680,6 +684,10 @@ section! {
         pub pcscf: Option<String>,
         pub iface: Option<String>,
         pub msisdn: Option<String>,
+        /// specs/168-line-did: this line's DID, sent to the PBX as the
+        /// inbound call's Request-URI user, and matched against a dial-out's
+        /// caller ID to pick this line.
+        pub did: Option<String>,
         /// Overrides `[volte].reg_rejected_cooldown_sec` for this line.
         pub reg_rejected_cooldown_sec: Option<u64>,
         /// Overrides `[volte].call_waiting` for this line.

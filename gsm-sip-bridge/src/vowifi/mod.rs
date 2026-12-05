@@ -156,6 +156,11 @@ pub(crate) struct RuntimeLine {
     /// line's SMS to Discord. `None` ⇒ the forward's phone field renders
     /// `unknown`.
     pub msisdn: Option<String>,
+    /// specs/168-line-did: this line's configured `did`. Sent to the PBX as
+    /// the inbound call's Request-URI user, ahead of `[bridge].sip_destination`
+    /// ([`telephony_dest_uri`]), and matched against a dial-out's caller ID
+    /// ([`lines_for_caller`]).
+    pub did: Option<String>,
     /// This line's resolved `call_waiting` (specs/166): whether Agent A may
     /// put a second call on it. Agent B serves whatever Agent A admits; it
     /// reads this only to size PJSIP's call table ([`pjsua_calls_needed`]).
@@ -223,6 +228,7 @@ fn runtime_lines_from_resolution(resolution: &discovery::LineResolution) -> Vec<
             msisdn: l.configured_msisdn(),
             // Discovery already applied this line's `[[vowifi.line]]` override.
             call_waiting: l.config.call_waiting,
+            did: l.did.clone(),
         })
         .collect()
 }
@@ -641,6 +647,7 @@ pub(crate) fn run_telephony_side(
             let store_tx = store.sender();
             let card_id = line.card_id.clone();
             let line_msisdn = line.msisdn.clone();
+            let line_did = line.did.clone();
             let listen_addr = (line.veth_peer_addr.clone(), line.control_port);
             let leg_addr = line.veth_local_addr.clone();
             let leg_port = line.sip_leg_port;
@@ -661,6 +668,7 @@ pub(crate) fn run_telephony_side(
                     sms_runtime,
                     store_tx,
                     line_msisdn.as_deref(),
+                    line_did.as_deref(),
                 );
             });
         }
@@ -937,9 +945,16 @@ fn serve_dial_out(
         return;
     }
 
+    // specs/168-line-did: a PBX names the line it wants by presenting that
+    // line's DID as the caller ID. No line has it: every line, as before.
+    let caller_id = call.remote_identity();
+    let (candidates, by_did) = lines_for_caller(lines, caller_id.as_deref());
+    if by_did {
+        tracing::info!(destination = %destination, caller_id = caller_id.as_deref().unwrap_or(""), lines = candidates.len(), "outbound: the caller ID is a line's DID; trying only the lines with it");
+    }
     let wire_call_id = format!("out-{call_id}");
-    let choice = choose_and_place(lines.len(), |index, allow_waiting| {
-        let line = &lines[index];
+    let choice = choose_and_place(candidates.len(), |index, allow_waiting| {
+        let line = candidates[index];
         match try_place_on_line(
             endpoint,
             account,
@@ -1033,9 +1048,16 @@ fn serve_dial_out(
         }
         LineChoice::AllBusy => {
             // specs/166 FR-014: every line is busy with calls. `486`, which a
-            // phone shows as "busy", not `503` ("service not available").
-            tracing::info!(destination = %destination, "outbound: every line is busy with calls; refusing 486");
-            let _ = call.answer(486);
+            // phone shows as "busy", not `503` ("service not available") —
+            // except for lines chosen by DID (specs/168-line-did), where `503`
+            // lets the PBX move on to its next trunk.
+            let code = all_lines_busy_status(by_did);
+            if by_did {
+                tracing::info!(destination = %destination, code, "outbound: every line with the caller's DID is busy with calls; refusing so the PBX can try another trunk");
+            } else {
+                tracing::info!(destination = %destination, code, "outbound: every line is busy with calls; refusing");
+            }
+            let _ = call.answer(code);
             report_outbound(reporter, OutboundAttemptOutcome::RefusedAllLinesBusy);
             history.write_outcome(
                 "",
@@ -1050,7 +1072,11 @@ fn serve_dial_out(
             // own audio path, entirely separate from this process's PJSUA
             // `Endpoint`; refusing outright is honest about what this process
             // can deliver.
-            tracing::warn!(destination = %destination, "outbound: no VoWiFi/VoLTE line available, refusing (no cross-process CS audio bridge exists)");
+            if by_did {
+                tracing::warn!(destination = %destination, "outbound: no line with the caller's DID is available, refusing (no other line is tried)");
+            } else {
+                tracing::warn!(destination = %destination, "outbound: no VoWiFi/VoLTE line available, refusing (no cross-process CS audio bridge exists)");
+            }
             let _ = call.answer(503);
             report_outbound(reporter, OutboundAttemptOutcome::RefusedNoIdleLine);
             history.write_outcome(
@@ -1060,6 +1086,43 @@ fn serve_dial_out(
                 OutboundAttemptOutcome::RefusedNoIdleLine,
             );
         }
+    }
+}
+
+/// The lines a dial-out may be placed on (specs/168-line-did), in `lines`
+/// order, and whether the caller ID chose them: every line whose `did` equals
+/// `caller_id`, ignoring a leading `+` on either side, or, when no line has
+/// that DID (or there is no caller ID), every line.
+fn lines_for_caller<'a>(
+    lines: &'a [RuntimeLine],
+    caller_id: Option<&str>,
+) -> (Vec<&'a RuntimeLine>, bool) {
+    let bare = |n: &'a str| n.strip_prefix('+').unwrap_or(n);
+    let matched: Vec<&RuntimeLine> = caller_id
+        .map(|caller| {
+            let caller = caller.strip_prefix('+').unwrap_or(caller);
+            lines
+                .iter()
+                .filter(|l| l.did.as_deref().is_some_and(|did| bare(did) == caller))
+                .collect()
+        })
+        .unwrap_or_default();
+    if matched.is_empty() {
+        (lines.iter().collect(), false)
+    } else {
+        (matched, true)
+    }
+}
+
+/// The refusal for a dial-out whose every candidate line is busy with calls:
+/// `486 Busy Here` (specs/166 FR-014), or `503 Service Unavailable` when the
+/// caller ID chose the lines (specs/168-line-did), so a PBX with another trunk
+/// for the call tries it.
+fn all_lines_busy_status(by_did: bool) -> u32 {
+    if by_did {
+        503
+    } else {
+        486
     }
 }
 
@@ -1727,6 +1790,7 @@ fn run_line_listener(
     sms_runtime: &Runtime,
     store_tx: crossbeam_channel::Sender<StoreCommand>,
     line_msisdn: Option<&str>,
+    line_did: Option<&str>,
 ) {
     // This same telephony code serves both paths, so the reporter's kind must
     // follow the transport it is bridging: reported as `Sip` the VoLTE
@@ -1744,6 +1808,15 @@ fn run_line_listener(
         card_id.to_string(),
         Duration::from_secs(config.metrics.agent_report_interval_seconds),
     );
+    // The DID the web UI shows on this line's tile comes from here, the
+    // process that sends it to the PBX and picks dial-outs by it, so the tile
+    // shows exactly what is in effect.
+    if let Some(did) = line_did.map(str::to_owned) {
+        reporter.set_details_provider(Arc::new(move || crate::control::protocol::AgentDetails {
+            did: Some(did.clone()),
+            ..Default::default()
+        }));
+    }
     reporter.report(
         AgentState {
             pbx_registered: Some(true),
@@ -1808,6 +1881,7 @@ fn run_line_listener(
                         store_tx,
                         reporter,
                         line_msisdn,
+                        line_did,
                     ) {
                         tracing::warn!(card_id = %card_id, error = %e, "error handling Agent A control connection");
                     }
@@ -1900,6 +1974,7 @@ fn handle_connection(
     store_tx: crossbeam_channel::Sender<StoreCommand>,
     reporter: &Reporter,
     line_msisdn: Option<&str>,
+    line_did: Option<&str>,
 ) -> BridgeResult<()> {
     let mut reader = std::io::BufReader::new(
         stream
@@ -2003,6 +2078,7 @@ fn handle_connection(
         caller_name.as_deref(),
         leg_addr,
         leg_port,
+        line_did.unwrap_or(""),
         line_msisdn.unwrap_or(""),
     ) {
         Ok((mut pbx_call, mut veth_call)) => {
@@ -2594,12 +2670,13 @@ fn bridge_call(
     caller_name: Option<&str>,
     leg_addr: &str,
     leg_port: u16,
+    line_did: &str,
     line_number: &str,
 ) -> BridgeResult<(Call, Call)> {
     // Resolved before either leg is placed: in SIP server mode there may be no
     // phone registered, and finding that out after answering the carrier would
     // leave the caller connected to nothing.
-    let pbx_uri = telephony_dest_uri(config, bindings, caller, line_number)?;
+    let pbx_uri = telephony_dest_uri(config, bindings, caller, line_did, line_number)?;
 
     // Falls back to the number itself when the carrier sent no CNAP name (or
     // it was withheld by `Privacy`) — unchanged from before this field
@@ -2692,15 +2769,16 @@ fn bridge_call(
 /// Where this call's telephony-side leg goes, sharing one rule with the
 /// circuit-switched bridge via `crate::sip::target::CallTarget`.
 ///
-/// With a PBX: empty `[bridge].sip_destination` means DID passthrough (dial
+/// With a PBX: this line's `did` when configured (specs/168-line-did), else
+/// the configured fixed `[bridge].sip_destination`, else DID passthrough (dial
 /// this line's own number — `line_number`, the `[[vowifi.line]].msisdn` —
-/// at the PBX, so a PBX fed by several lines can tell them apart),
-/// otherwise the configured fixed extension. In SIP server mode: the
+/// at the PBX, so a PBX fed by several lines can tell them apart). In SIP server mode: the
 /// registered phone's own contact, which is the only case that can fail.
 fn telephony_dest_uri(
     config: &AppConfig,
     bindings: Option<&Arc<crate::sip::server::BindingStore>>,
     caller_did: &str,
+    line_did: &str,
     line_number: &str,
 ) -> BridgeResult<String> {
     let target = match bindings {
@@ -2711,6 +2789,7 @@ fn telephony_dest_uri(
         None => crate::sip::target::CallTarget::Pbx {
             server: &config.sip.server,
             port: config.sip.port,
+            line_did,
             sip_destination: &config.bridge.sip_destination,
             line_number,
         },
@@ -3603,6 +3682,7 @@ mod tests {
             pcsc_reader: false,
             configured_identifier: None,
             msisdn: None,
+            did: None,
             config: VowifiConfig::default(),
         };
         let resolution = discovery::LineResolution {
@@ -3625,8 +3705,108 @@ mod tests {
             sip_leg_port: VETH_SIP_PORT,
             status_port: AGENT_A_STATUS_PORT,
             msisdn: None,
+            did: None,
             call_waiting,
         }
+    }
+
+    fn did_line(card_id: &str, did: Option<&str>) -> RuntimeLine {
+        RuntimeLine {
+            card_id: card_id.to_string(),
+            did: did.map(str::to_string),
+            ..runtime_line(0, false)
+        }
+    }
+
+    fn card_ids(lines: &[&RuntimeLine]) -> Vec<String> {
+        lines.iter().map(|l| l.card_id.clone()).collect()
+    }
+
+    /// specs/168-line-did: a caller ID equal to a line's DID restricts the
+    /// dial-out to the lines with that DID, in order, whether or not either
+    /// side writes the leading `+`.
+    #[test]
+    fn a_caller_id_matching_a_did_picks_only_the_lines_with_it() {
+        let lines = [
+            did_line("ec20-A", Some("+919000000001")),
+            did_line("ec20-B", Some("919000000002")),
+            did_line("ec20-C", Some("919000000001")),
+            did_line("ec20-D", None),
+        ];
+        let (chosen, by_did) = lines_for_caller(&lines, Some("919000000001"));
+        assert!(by_did);
+        assert_eq!(card_ids(&chosen), ["ec20-A", "ec20-C"]);
+
+        let (chosen, by_did) = lines_for_caller(&lines, Some("+919000000002"));
+        assert!(by_did);
+        assert_eq!(card_ids(&chosen), ["ec20-B"]);
+    }
+
+    /// No line has the caller's DID, or there is no caller ID: every line,
+    /// exactly as before line DIDs existed.
+    #[test]
+    fn an_unknown_or_missing_caller_id_keeps_every_line() {
+        let lines = [
+            did_line("ec20-A", Some("919000000001")),
+            did_line("ec20-B", None),
+        ];
+        for caller in [Some("919000000009"), Some("anonymous"), None] {
+            let (chosen, by_did) = lines_for_caller(&lines, caller);
+            assert!(!by_did, "{caller:?}");
+            assert_eq!(card_ids(&chosen), ["ec20-A", "ec20-B"], "{caller:?}");
+        }
+    }
+
+    /// A DID is matched exactly, never as a prefix or suffix of the caller ID.
+    #[test]
+    fn a_did_is_not_matched_by_part_of_a_caller_id() {
+        let lines = [did_line("ec20-A", Some("9000000001"))];
+        let (_, by_did) = lines_for_caller(&lines, Some("919000000001"));
+        assert!(!by_did);
+        let (_, by_did) = lines_for_caller(&lines, Some("900000000"));
+        assert!(!by_did);
+    }
+
+    /// Busy lines chosen by DID answer `503` so the PBX can try its next
+    /// trunk; otherwise `486`, as specs/166 made it.
+    #[test]
+    fn busy_lines_chosen_by_did_answer_503() {
+        assert_eq!(all_lines_busy_status(true), 503);
+        assert_eq!(all_lines_busy_status(false), 486);
+    }
+
+    #[test]
+    fn runtime_lines_carry_the_configured_did() {
+        let entry = |did: Option<&str>| discovery::LineResolutionEntry {
+            index: 0,
+            card_id: "ec20-test".to_string(),
+            modem_port: String::new(),
+            netns: String::new(),
+            control_port: 0,
+            veth_local_addr: String::new(),
+            veth_peer_addr: String::new(),
+            vpcd_port: 0,
+            strongswan_if_id: 0,
+            strongswan_tun_iface: String::new(),
+            pcscf_source_path: String::new(),
+            mcc: String::new(),
+            mnc: String::new(),
+            pcsc_reader: false,
+            configured_identifier: None,
+            msisdn: None,
+            did: did.map(str::to_string),
+            config: VowifiConfig::default(),
+        };
+        let resolution = discovery::LineResolution {
+            circuit_switched_excluded_ports: Vec::new(),
+            lines: vec![entry(Some("+919000000001")), entry(None)],
+            failed: Vec::new(),
+        };
+        let dids: Vec<Option<String>> = runtime_lines_from_resolution(&resolution)
+            .into_iter()
+            .map(|l| l.did)
+            .collect();
+        assert_eq!(dids, [Some("+919000000001".to_string()), None]);
     }
 
     /// specs/166 D8: only a change of the phone leg's direction is reported,

@@ -16,12 +16,17 @@ pub enum CallTarget<'a> {
     Pbx {
         server: &'a str,
         port: u16,
+        /// This line's configured `did` (specs/168-line-did), empty if none.
+        /// Wins over everything else, so each line can reach the PBX as its
+        /// own DID even with a shared `sip_destination` set.
+        line_did: &'a str,
         /// Empty means DID passthrough: dial this line's own number
         /// (`line_number`) at the PBX, so a PBX fed by several GSM lines can
-        /// tell them apart. Otherwise a fixed extension.
+        /// tell them apart. Otherwise a fixed extension. Only consulted when
+        /// `line_did` is empty.
         sip_destination: &'a str,
         /// This line's own MSISDN (read from the SIM). Only consulted when
-        /// `sip_destination` is empty; falls back to `caller_did` if this is
+        /// `line_did` and `sip_destination` are empty; falls back to `caller_did` if this is
         /// also empty (no usable SIM number yet).
         line_number: &'a str,
     },
@@ -43,10 +48,13 @@ impl CallTarget<'_> {
             CallTarget::Pbx {
                 server,
                 port,
+                line_did,
                 sip_destination,
                 line_number,
             } => {
-                let raw_dest = if !sip_destination.is_empty() {
+                let raw_dest = if !line_did.is_empty() {
+                    line_did
+                } else if !sip_destination.is_empty() {
                     sip_destination
                 } else if !line_number.is_empty() {
                     line_number
@@ -80,12 +88,39 @@ mod tests {
     }
 
     fn pbx_line<'a>(sip_destination: &'a str, line_number: &'a str) -> CallTarget<'a> {
+        pbx_did("", sip_destination, line_number)
+    }
+
+    fn pbx_did<'a>(
+        line_did: &'a str,
+        sip_destination: &'a str,
+        line_number: &'a str,
+    ) -> CallTarget<'a> {
         CallTarget::Pbx {
             server: "pbx.example.com",
             port: 5060,
+            line_did,
             sip_destination,
             line_number,
         }
+    }
+
+    /// specs/168-line-did: a line's own DID goes to the PBX ahead of the
+    /// shared `sip_destination`, the line's number and the caller's.
+    #[test]
+    fn a_line_did_wins_over_every_other_destination() {
+        assert_eq!(
+            pbx_did("+919000000009", "200", "919000000001")
+                .uri_for("15551234567", Instant::now())
+                .unwrap(),
+            "sip:919000000009@pbx.example.com:5060"
+        );
+        assert_eq!(
+            pbx_did("919000000009", "", "")
+                .uri_for("15551234567", Instant::now())
+                .unwrap(),
+            "sip:919000000009@pbx.example.com:5060"
+        );
     }
 
     /// An empty `sip_destination` dials *this line's own number* at the
