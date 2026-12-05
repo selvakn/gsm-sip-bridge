@@ -1493,6 +1493,11 @@ group of SIMs used interchangeably.
 
 Circuit-switched lines have no per-line settings, so they have no `did`.
 
+In [SIP server mode](#sip-server-mode) `did` has no effect in either
+direction. There is no PBX: inbound calls ring the registered phone as before,
+and a phone's dial-out can use any line, even when its account name equals a
+line's DID. The web UI shows no DID for the lines then.
+
 ### Troubleshooting
 
 **`403 Forbidden` on every dial-out attempt.** Either `[outbound].enabled` is
@@ -1512,7 +1517,8 @@ is busy or out of service; no other line is tried.
 ID is a line's DID` when it matches. Without that line, check the caller ID
 the PBX actually sent in `From` (some trunks send a national form, or
 `anonymous` when the CID is withheld) against the line's `did`, and that the
-line shows that DID on its web UI tile.
+line shows that DID on its web UI tile. In SIP server mode the DID never
+chooses the line, and the tile shows none.
 
 **`484 Address Incomplete`.** The Request-URI's user part failed the
 destination check (empty, or otherwise not dialable). The bridge dials it

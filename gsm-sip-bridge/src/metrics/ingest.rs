@@ -688,6 +688,8 @@ fn store_view(report: &AgentReport) {
         if d.active_call_details.is_some() {
             kept.active_call_details = d.active_call_details.clone();
         }
+        // An empty string is the SIP agent saying the line has no DID, and
+        // replaces one an earlier run reported; omission keeps it.
         if d.did.is_some() {
             kept.did = d.did.clone();
         }

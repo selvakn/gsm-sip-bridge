@@ -947,7 +947,7 @@ fn serve_dial_out(
 
     // specs/168-line-did: a PBX names the line it wants by presenting that
     // line's DID as the caller ID. No line has it: every line, as before.
-    let caller_id = call.remote_identity();
+    let caller_id = line_choosing_caller_id(bindings.is_some(), || call.remote_identity());
     let (candidates, by_did) = lines_for_caller(lines, caller_id.as_deref());
     if by_did {
         tracing::info!(destination = %destination, caller_id = caller_id.as_deref().unwrap_or(""), lines = candidates.len(), "outbound: the caller ID is a line's DID; trying only the lines with it");
@@ -1086,6 +1086,34 @@ fn serve_dial_out(
                 OutboundAttemptOutcome::RefusedNoIdleLine,
             );
         }
+    }
+}
+
+/// The DID a line's SIP agent reports for the web UI (specs/168-line-did): the
+/// one it routes by, or an empty string when it routes by none, either because
+/// the line has no DID or because SIP server mode ignores it.
+fn reported_did(sip_server_mode: bool, line_did: Option<&str>) -> String {
+    if sip_server_mode {
+        String::new()
+    } else {
+        line_did.unwrap_or_default().to_owned()
+    }
+}
+
+/// The caller ID that may choose a dial-out's lines (specs/168-line-did):
+/// the `From` user of a PBX trunk's INVITE. In SIP server mode there is none.
+/// There the caller is a handset registered to this bridge and its `From`
+/// user is its account name, not a DID a PBX chose, so line choice stays as it
+/// was (FR-013): an account that happens to equal a line's DID must not pin
+/// the handset to that line and turn a free line elsewhere into a `503`.
+fn line_choosing_caller_id(
+    sip_server_mode: bool,
+    from_user: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if sip_server_mode {
+        None
+    } else {
+        from_user()
     }
 }
 
@@ -1810,13 +1838,17 @@ fn run_line_listener(
     );
     // The DID the web UI shows on this line's tile comes from here, the
     // process that sends it to the PBX and picks dial-outs by it, so the tile
-    // shows exactly what is in effect.
-    if let Some(did) = line_did.map(str::to_owned) {
-        reporter.set_details_provider(Arc::new(move || crate::control::protocol::AgentDetails {
-            did: Some(did.clone()),
-            ..Default::default()
-        }));
-    }
+    // shows exactly what is in effect. A line without one reports an empty
+    // string, which clears a DID an earlier run of this agent reported: the
+    // daemon keeps the last value it was sent, and an omitted field would
+    // leave a removed DID on the tile. SIP server mode routes by neither
+    // direction's DID (`telephony_dest_uri`, `line_choosing_caller_id`), so
+    // there the line reports none either.
+    let did = reported_did(bindings.is_some(), line_did);
+    reporter.set_details_provider(Arc::new(move || crate::control::protocol::AgentDetails {
+        did: Some(did.clone()),
+        ..Default::default()
+    }));
     reporter.report(
         AgentState {
             pbx_registered: Some(true),
@@ -3765,6 +3797,36 @@ mod tests {
         assert!(!by_did);
         let (_, by_did) = lines_for_caller(&lines, Some("900000000"));
         assert!(!by_did);
+    }
+
+    /// SIP server mode leaves line choice as it was: a registered handset's
+    /// account name is never taken as a DID, even when it equals one, and its
+    /// `From` user is not even read.
+    #[test]
+    fn sip_server_mode_never_chooses_lines_by_did() {
+        let lines = [did_line("ec20-A", Some("901")), did_line("ec20-B", None)];
+        let caller = line_choosing_caller_id(true, || panic!("From user read in SIP server mode"));
+        assert_eq!(caller, None);
+        let (chosen, by_did) = lines_for_caller(&lines, caller.as_deref());
+        assert!(!by_did);
+        assert_eq!(card_ids(&chosen), ["ec20-A", "ec20-B"]);
+        assert_eq!(all_lines_busy_status(by_did), 486);
+
+        // On a PBX trunk the same `From` user does choose the line.
+        let caller = line_choosing_caller_id(false, || Some("901".to_string()));
+        let (chosen, by_did) = lines_for_caller(&lines, caller.as_deref());
+        assert!(by_did);
+        assert_eq!(card_ids(&chosen), ["ec20-A"]);
+    }
+
+    /// The web UI shows the DID a line routes by: none for a line without
+    /// one, which also clears one an earlier agent run reported, and none in
+    /// SIP server mode, which routes by no DID.
+    #[test]
+    fn the_reported_did_is_the_one_in_effect() {
+        assert_eq!(reported_did(false, Some("901")), "901");
+        assert_eq!(reported_did(false, None), "");
+        assert_eq!(reported_did(true, Some("901")), "");
     }
 
     /// Busy lines chosen by DID answer `503` so the PBX can try its next

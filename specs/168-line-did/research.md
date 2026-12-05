@@ -53,9 +53,9 @@
 
 ## D8. Scope: VoWiFi/VoLTE only; SIP server mode unchanged
 
-**Decision**: circuit-switched lines pass an empty DID; SIP server mode keeps routing to the registered phone by `P-Called-Party-ID`.
+**Decision**: circuit-switched lines pass an empty DID. In SIP server mode `did` is inert in both directions: inbound calls keep ringing the registered phone by `P-Called-Party-ID`, a dial-out's `From` user never chooses its lines, and the line reports no DID to the web UI.
 
-**Rationale**: circuit-switched lines have no per-line configuration section to put a `did` in (maintainer's answer, Clarifications). SIP server mode has no PBX inbound routes to feed; the phone already sees the line's own number.
+**Rationale**: circuit-switched lines have no per-line configuration section to put a `did` in (maintainer's answer, Clarifications). SIP server mode has no PBX: there are no inbound routes to feed, and a dial-out's `From` user is the handset's account name on this bridge's registrar, not a caller ID a PBX chose to name a line. Taking it as a DID would pin a handset whose account name happens to equal a line's DID to that line, and answer `503` while another line was idle (PR review P1).
 
 ## D9. Compatibility of the line table and manifest
 

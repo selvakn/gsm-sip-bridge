@@ -313,7 +313,10 @@ pub fn assemble(inputs: Inputs<'_>) -> Vec<LineView> {
                 })
                 .cloned(),
             // Reported by the line's SIP agent (`vowifi::run_line_listener`).
-            did: group.iter().find_map(|a| a.details.did.clone()),
+            // An empty DID is the SIP agent saying the line has none.
+            did: group
+                .iter()
+                .find_map(|a| a.details.did.clone().filter(|d| !d.is_empty())),
             registration_state: carrier_side
                 .details
                 .registration_state
@@ -626,7 +629,8 @@ mod tests {
     }
 
     /// specs/168-line-did: the DID comes from the line's SIP agent; a line
-    /// without one shows none.
+    /// without one, or whose agent reported an empty one (the DID was
+    /// removed), shows none.
     #[test]
     fn an_ims_line_shows_the_did_its_sip_agent_reported() {
         let phones = HashMap::new();
@@ -635,6 +639,11 @@ mod tests {
         sip.details.did = Some("+919000000009".into());
         let lines = assemble(inputs(vec![ims.clone(), sip], &phones));
         assert_eq!(lines[0].did.as_deref(), Some("+919000000009"));
+
+        let mut cleared = snap(AgentKind::Sip, "ec20-BBBBBB");
+        cleared.details.did = Some(String::new());
+        let lines = assemble(inputs(vec![ims.clone(), cleared], &phones));
+        assert_eq!(lines[0].did, None);
 
         let lines = assemble(inputs(vec![ims], &phones));
         assert_eq!(lines[0].did, None);

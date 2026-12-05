@@ -276,7 +276,7 @@ impl Call {
     /// `None` if `local_info` doesn't parse as a `sip:`/`sips:` URI with a
     /// user part, or in stub builds (no real call info exists there).
     pub fn request_destination(&self) -> Option<String> {
-        self.info_uri_user(|info| info.local_info)
+        self.info_uri_user(InfoUri::Local)
     }
 
     /// Best-effort extraction of the caller's number an incoming call
@@ -288,17 +288,16 @@ impl Call {
     /// `None` if `remote_info` doesn't parse as a `sip:`/`sips:` URI with a
     /// user part, or in stub builds (no real call info exists there).
     pub fn remote_identity(&self) -> Option<String> {
-        self.info_uri_user(|info| info.remote_info)
+        self.info_uri_user(InfoUri::Remote)
     }
 
     /// The user part of one of PJSUA's rendered URI strings in this call's
-    /// info, picked by `field`. Shared by [`Call::request_destination`] and
-    /// [`Call::remote_identity`].
+    /// info, picked by `which`. Shared by [`Call::request_destination`] and
+    /// [`Call::remote_identity`]. The selector is a plain enum, not a closure
+    /// over `pjsua_call_info`, so the signature names no native type: in a
+    /// stub build `pjsua-sys` has empty bindings and those types do not exist.
     #[cfg_attr(not(feature = "pjsip-linked"), allow(unused_variables))]
-    fn info_uri_user(
-        &self,
-        field: impl FnOnce(&pjsua_sys::pjsua_call_info) -> pjsua_sys::pj_str_t,
-    ) -> Option<String> {
+    fn info_uri_user(&self, which: InfoUri) -> Option<String> {
         #[cfg(feature = "pjsip-linked")]
         {
             ensure_pjsip_thread();
@@ -309,7 +308,10 @@ impl Call {
                 {
                     return None;
                 }
-                let text = field(&info);
+                let text = match which {
+                    InfoUri::Local => info.local_info,
+                    InfoUri::Remote => info.remote_info,
+                };
                 // `slice::from_raw_parts` requires a non-null, aligned
                 // pointer even for a zero-length slice — an empty URI is a
                 // plausible `pj_str_t { ptr: null, slen: 0 }` this crate
@@ -527,6 +529,15 @@ impl Call {
     pub fn call_id(&self) -> i32 {
         self.call_id
     }
+}
+
+/// Which of PJSUA's rendered call-info URIs [`Call::info_uri_user`] reads.
+#[derive(Clone, Copy)]
+enum InfoUri {
+    /// `local_info`: the To header's URI.
+    Local,
+    /// `remote_info`: the From header's URI.
+    Remote,
 }
 
 /// Extracts the `user` part from a `sip:`/`sips:` URI, with or without a

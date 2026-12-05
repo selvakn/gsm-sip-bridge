@@ -44,9 +44,9 @@ RuntimeLine.did ─┬→ inbound:  CallTarget::Pbx { line_did } → Request-URI
 
 **`CallTarget::Pbx.line_did: &str`**: empty for no DID. Circuit-switched lines always pass `""`.
 
-**`AgentDetails.did: Option<String>`**: omitted from the JSON when `None`. Set only by the SIP agent's listener for a line with a DID. Merged like `msisdn`: a report without it keeps the last value.
+**`AgentDetails.did: Option<String>`**: omitted from the JSON when `None`. Every SIP agent listener reports it: the line's DID, or `""` when the line has none or the bridge runs in SIP server mode. Merged like `msisdn`: `""` replaces an earlier value, and a report without the field (an older agent) keeps the last value.
 
-**`LineView.did: Option<String>`**: for IMS lines, the first agent report in the line's group that carries one; for circuit-switched lines, always `None`.
+**`LineView.did: Option<String>`**: for IMS lines, the first non-empty DID among the line's agent reports; for circuit-switched lines, always `None`.
 
 ## Rules
 

@@ -332,6 +332,33 @@ mod details {
         );
     }
 
+    /// specs/168-line-did: a SIP agent restarted on a line whose DID was
+    /// removed reports an empty one, which replaces the DID the earlier run
+    /// reported; a report that omits the field keeps it.
+    #[test]
+    fn an_empty_did_replaces_an_earlier_one_and_an_omitted_one_keeps_it() {
+        let m = "ui-details-did";
+        let with = |seq, did: Option<&str>| {
+            report(
+                m,
+                seq,
+                AgentState::default(),
+                Some(AgentDetails {
+                    did: did.map(str::to_string),
+                    ..Default::default()
+                }),
+            )
+        };
+        apply_report(&with(1, Some("+919000000009")));
+        assert_eq!(snap(m).details.did.as_deref(), Some("+919000000009"));
+
+        apply_report(&with(2, None));
+        assert_eq!(snap(m).details.did.as_deref(), Some("+919000000009"));
+
+        apply_report(&with(3, Some("")));
+        assert_eq!(snap(m).details.did.as_deref(), Some(""));
+    }
+
     #[test]
     fn active_call_details_replace_the_list() {
         let m = "ui-details-calls";

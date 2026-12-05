@@ -101,7 +101,8 @@ The web UI shows each line's DID on its tile, so an operator can check which DID
 - **Several lines share a DID**: they form a group; a dial-out with that DID uses the first idle one, and inbound calls on any of them reach the PBX with the same DID.
 - **The PBX cancels a dial-out before it is answered**: the attempt is abandoned on the chosen line, the carrier leg is cancelled, and no other line is tried.
 - **A configuration with a DID read by a release that predates this feature**: refused as an unknown key, so the operator must upgrade before adding `did`.
-- **SIP server mode (`[sip_server]`)**: the phone-facing registrar's routing (`P-Called-Party-ID`) is unchanged and still uses the line's own number.
+- **SIP server mode (`[sip_server]`)**: `did` has no effect. The phone-facing registrar's routing (`P-Called-Party-ID`) is unchanged and still uses the line's own number. A registered handset's dial-out is never narrowed by DID, even when its account name equals a line's DID, and the web UI shows no DID.
+- **A DID removed while the daemon keeps running**: when the line's SIP agent restarts without it, the tile stops showing it.
 
 ## Requirements *(mandatory)*
 
@@ -117,9 +118,9 @@ The web UI shows each line's DID on its tile, so an operator can check which DID
 - **FR-008**: When every line chosen by DID is busy, the dial-out MUST be refused `503 Service Unavailable`. When the lines were not chosen by DID, the refusal MUST stay `486 Busy Here`. An out-of-service refusal (no idle line) MUST stay `503` in both cases.
 - **FR-009**: Call waiting MUST apply to lines chosen by DID as to any line: a free second slot is used before the dial-out is refused.
 - **FR-010**: The dialled number MUST reach the carrier unchanged.
-- **FR-011**: The web UI MUST show a line's DID on its tile, in full, reported by the process that routes by it.
+- **FR-011**: The web UI MUST show a line's DID on its tile, in full, reported by the process that routes by it. A line whose SIP agent routes by no DID (none configured, or SIP server mode) MUST show none, including after a DID shown earlier was removed.
 - **FR-012**: A DID MUST reach the SIP side through the line table (VoWiFi) or line manifest (VoLTE) on every path that rebuilds a line, so a restarted agent keeps it.
-- **FR-013**: Circuit-switched lines and SIP server mode MUST be unchanged.
+- **FR-013**: Circuit-switched lines and SIP server mode MUST be unchanged, in both directions: in SIP server mode a dial-out's `From` user MUST NOT choose its lines.
 - **FR-014**: When a dial-out's lines were chosen by DID, the bridge MUST log it at `info` with the caller ID and the number of candidate lines.
 
 ### Key Entities

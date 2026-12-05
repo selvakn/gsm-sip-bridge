@@ -148,7 +148,9 @@ pub struct AgentDetails {
     pub active_call_details: Option<Vec<ActiveCallInfoWire>>,
     /// specs/168-line-did: this line's configured DID, reported by its SIP
     /// agent, the process that sends it to the PBX and picks dial-outs by it.
-    /// `None` leaves the last value as it was.
+    /// An empty string means the line has none and replaces an earlier value,
+    /// so a DID removed before the agent restarted leaves the web UI; `None`
+    /// (an agent that predates this field) leaves the last value as it was.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub did: Option<String>,
 }

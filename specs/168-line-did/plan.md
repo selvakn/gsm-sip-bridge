@@ -96,8 +96,8 @@ src/webui/assets/app.js:519:    if (line.did) {
 | Line table JSON (`discovery.rs:798`, `:821`) | Written by `discover`/`supervise`, read by `vowifi-sip-agent` and `healthcheck`. | `#[serde(default)]`, so a table written by an older binary still loads. Round-trip test. |
 | `RuntimeLine` (`mod.rs:163`, `:231`) | The SIP side's view of each line. | Copied once at startup; lines are re-read on agent restart. |
 | Inbound path (`mod.rs:650` → listener → `bridge_call` → `telephony_dest_uri` → `CallTarget::Pbx`) | Request-URI user. | Line DID first (FR-003). |
-| Outbound path (`mod.rs:950`, `:1106`) | Candidate lines. | `lines_for_caller`; empty match → all lines (FR-007). |
-| Details provider (`mod.rs:1816`) | One provider per listener, set only when a DID exists. | The SIP reporter had no details provider before this change. `grep -rn set_details_provider src/` → this site and `ims/observability.rs:216`, the IMS agent's own `Reporter` in another process, which keeps its details. |
+| Outbound path (`mod.rs:950`, `:1106`) | Candidate lines. | `lines_for_caller`; empty match → all lines (FR-007). In SIP server mode `line_choosing_caller_id` yields no caller ID, so every line stays a candidate (FR-013; review P1). |
+| Details provider (`mod.rs:1816`) | One provider per listener, always installed. It reports `reported_did()`: the DID, or `""` when the line has none or in SIP server mode. `""` replaces an earlier run's DID in the daemon's merge, and `LineView` shows it as none (review P2: an agent restarted without a DID used to send nothing, and the old DID stayed on the tile). | The SIP reporter had no details provider before this change. `grep -rn set_details_provider src/` → this site and `ims/observability.rs:216`, the IMS agent's own `Reporter` in another process, which keeps its details. |
 | `metrics/ingest.rs:691` | Merges details from successive reports. | `did` kept when a later report omits it, like the other optional details. |
 | VoLTE (`volte/discovery.rs:178`, `:363`; `bridge.rs:443`, `:478`; `commands/volte.rs:782`, `:1000`) | Override → manifest → `BridgeLine` → `RuntimeLine`. Empty string means none in the manifest. | `#[serde(default)]` on the manifest field; round-trip test. |
 | `commands/volte.rs:707` | The diagnostic `volte-bridge` single-line path, configured from CLI args. | `None`: there is no `[[volte.line]]` entry to read. Commented in place. |
@@ -160,6 +160,8 @@ No thread, socket, child process or kernel object is created. `lines_for_caller`
 | No `did` anywhere | Byte-identical routing and refusals to before (SC-004). |
 | Inbound, line has DID | Request-URI user = DID without `+`. |
 | Dial-out, caller ID = a DID | Only those lines, in order, first idle; call waiting's second slot before refusal. |
+| SIP server mode | `did` inert both ways: inbound rings the registered phone, dial-outs use any line, the tile shows no DID. |
+| SIP agent restarted after a DID was removed | Reports `""`; the tile drops the DID. |
 | Dial-out, caller ID not a DID / absent | All lines, as before. |
 | All DID lines busy | `503` (logged as such); `refused_all_lines_busy`. |
 | All DID lines down | `503`; `refused_no_idle_line`. |

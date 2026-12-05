@@ -118,7 +118,8 @@ verbatim — no allow-list, no rewriting. On the VoWiFi/VoLTE process the
 caller ID (the `From` user, `Call::remote_identity`) can choose the line:
 when it equals a line's configured `did` (specs/168-line-did), only lines
 with that DID are tried, and all of them busy is answered `503` so the PBX
-can try another trunk. No match keeps every line.
+can try another trunk. No match keeps every line. In SIP server mode the
+`From` user is a registered handset's account, so it never chooses the line.
 
 ```mermaid
 sequenceDiagram

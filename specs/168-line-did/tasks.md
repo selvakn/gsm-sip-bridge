@@ -77,6 +77,12 @@ No mocks. **Never** put a real IMSI, IMEI or MSISDN in code, tests or docs: use 
   Then run `make format && make lint && make test`. The run showed 3901 tests in 91 suites passing.
 - [X] T022 Live check per `quickstart.md`, written up in `live-verification.md`.
 
+## Phase 7: Review follow-up (PR review, three findings)
+
+- [X] T023 [P1] Stub build: `pjsua-safe`'s `info_uri_user` named `pjsua_sys::pjsua_call_info` and `pj_str_t` in its signature, which do not exist when `pjsua-sys` falls back to empty bindings (no libpjproject). Pick the URI with a plain `InfoUri` enum instead of a closure over native types. Verified with `cargo clippy -p pjsua-safe --lib -- -D warnings` against an empty `PKG_CONFIG_PATH` (it failed with `E0425` before the fix).
+- [X] T024 [P1] SIP server mode: `line_choosing_caller_id(sip_server_mode, ..)` yields no caller ID when `bindings` is present, so a registered handset whose account name equals a line's DID keeps the old line choice and `486`. Test `sip_server_mode_never_chooses_lines_by_did`. Docs: `docs/configuration.md`, `docs/operations.md`, release note.
+- [X] T025 [P2] A removed DID stayed on the tile: the SIP agent now always installs its details provider and reports `reported_did()`, which is `""` for a line without a DID and in SIP server mode. Ingest replaces the stored value with it, and `LineView` shows an empty DID as none. Tests: `the_reported_did_is_the_one_in_effect`, `an_empty_did_replaces_an_earlier_one_and_an_omitted_one_keeps_it` (`tests/test_observability_ingest.rs`), and the empty case in `an_ims_line_shows_the_did_its_sip_agent_reported`.
+
 ## Deviations
 
 - **Order of work**: the feature was implemented and committed first, from the maintainer's request and three answers to clarifying questions. spec.md, plan.md and this file were written afterwards to describe what was built, and their claims were re-checked against the code (`0d73313`) and the live logs. Two drafting errors were caught that way and corrected before this directory was committed:
@@ -90,6 +96,10 @@ No mocks. **Never** put a real IMSI, IMEI or MSISDN in code, tests or docs: use 
 
   The final web UI form (T018) was deployed at 18:56 UTC but not checked from the logs.
 - **T002**: the 32-digit upper bound is a generous limit, not one taken from a protocol (research D6).
+- **Review follow-up (T023–T025)**: not in the original plan; one commit for all three, at the maintainer's request.
+  - The stub build of `pjsua-safe`'s **test targets** (`--all-targets`) still fails on `pjsip_event_id_e_*` constants in `endpoint.rs` tests. That file is unchanged from `main`, so the failure predates this branch and is left as it is. The library itself builds and passes clippy.
+  - In SIP server mode, `did` is now inert in both directions and on the tile. Before the fix, only the inbound direction was unchanged.
+  - The live verification predates these fixes: it ran a PBX deployment, not SIP server mode, and none of the three findings changes the PBX path it exercised.
 
 ## Traceability
 
@@ -105,9 +115,9 @@ No mocks. **Never** put a real IMSI, IMEI or MSISDN in code, tests or docs: use 
 | FR-008 | T014, T015 `busy_lines_chosen_by_did_answer_503` |
 | FR-009 | T014 (`choose_and_place` unchanged) |
 | FR-010 | T012 (the destination is untouched) |
-| FR-011 | T016, T017 `an_ims_line_shows_the_did_its_sip_agent_reported`, `a_vowifi_line_matches_what_its_agents_reported`, T018 |
+| FR-011 | T016, T017 `an_ims_line_shows_the_did_its_sip_agent_reported`, `a_vowifi_line_matches_what_its_agents_reported`, T018, T025 `the_reported_did_is_the_one_in_effect`, `an_empty_did_replaces_an_earlier_one_and_an_omitted_one_keeps_it` |
 | FR-012 | T003 `runtime_lines_carry_the_configured_did`, the resolution entry round-trip; T004 `manifest_round_trips_through_json` |
-| FR-013 | T009; SIP server mode arms untouched |
+| FR-013 | T009; SIP server mode arms untouched; T024 `sip_server_mode_never_chooses_lines_by_did` |
 | FR-014 | T012 (log line; seen live) |
 
 ## Dependencies & Execution Order
