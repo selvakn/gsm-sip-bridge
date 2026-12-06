@@ -1473,6 +1473,43 @@ pub(crate) fn write_sms_counter(
     outcome.ok_or_else(|| BridgeError::Ims("the SIM write did not run".into()))
 }
 
+/// Reads the SIM's SMS service centre and, when `read_counter`, its SMS
+/// counter, in one card transaction. Best-effort: a card that cannot be
+/// reached leaves the line unable to send SMS, logged, and registration
+/// goes on.
+fn read_sim_sms_settings(
+    card: &mut dyn ApduTransport,
+    aid: &[u8],
+    read_counter: bool,
+) -> (Option<sms_codec::PhoneNumber>, SimSmsCounter) {
+    // SELECT-then-READ: one card transaction on a shared PC/SC reader, so
+    // charon's EAP cannot select another file in between. The USIM is
+    // selected inside it too: a card-reader line does not keep it selected
+    // between transactions (#232).
+    let mut smsc = None;
+    let mut sms_counter = SimSmsCounter::NotRead;
+    let read = card.atomically(&mut |t| {
+        usim::select_usim(t, aid)?;
+        smsc = read_smsc(t);
+        if read_counter {
+            // Start the second read from a freshly selected USIM, as the
+            // post-send write does: an EC25 wedges its SIM and AT port when
+            // EF_SMSS is selected straight after the EF_SMSP READ RECORD
+            // (#254).
+            usim::select_usim(t, aid)?;
+            sms_counter = read_sms_counter(t);
+        }
+        Ok(())
+    });
+    if let Err(e) = read {
+        tracing::warn!(error = %e, "could not reach the SIM to read its SMS settings; this line cannot send SMS");
+        if read_counter {
+            sms_counter = SimSmsCounter::Unreadable;
+        }
+    }
+    (smsc, sms_counter)
+}
+
 pub(crate) fn register_session(cfg: &ImsRegisterConfig) -> BridgeResult<RegisteredSession> {
     register_session_with(cfg, false)
 }
@@ -1491,26 +1528,7 @@ pub(crate) fn register_session_with(
         opened,
         aid,
     } = open_card(cfg)?;
-    // SELECT-then-READ: one card transaction on a shared PC/SC reader, so
-    // charon's EAP cannot select another file in between. The USIM is
-    // selected inside it too: a card-reader line does not keep it selected
-    // between transactions (#232).
-    let mut smsc = None;
-    let mut sms_counter = SimSmsCounter::NotRead;
-    let read = card.atomically(&mut |t| {
-        usim::select_usim(t, &aid)?;
-        smsc = read_smsc(t);
-        if read_sms_counter {
-            sms_counter = self::read_sms_counter(t);
-        }
-        Ok(())
-    });
-    if let Err(e) = read {
-        tracing::warn!(error = %e, "could not reach the SIM to read its SMS settings; this line cannot send SMS");
-        if read_sms_counter {
-            sms_counter = SimSmsCounter::Unreadable;
-        }
-    }
+    let (smsc, sms_counter) = read_sim_sms_settings(card.as_mut(), &aid, read_sms_counter);
 
     let realm = format!("ims.mnc{}.mcc{}.3gppnetwork.org", cfg.mnc, cfg.mcc);
     // The IMPI (private identity) — always IMSI-based per TS 33.203,
@@ -2087,6 +2105,51 @@ mod tests {
         // Past year 9999 but a valid SystemTime: no panic, raw seconds.
         let far = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000_000_000_000);
         assert_eq!(rfc3339(far), "unix:10000000000000");
+    }
+
+    /// Answers every SELECT with success, READ RECORD with an empty-ish
+    /// record and READ BINARY with one byte, recording the APDUs sent.
+    struct SimLog(Vec<String>);
+
+    impl ApduTransport for SimLog {
+        fn transmit_apdu(&mut self, apdu_hex: &str) -> BridgeResult<String> {
+            self.0.push(apdu_hex.to_string());
+            Ok(match &apdu_hex[..4] {
+                "00B2" => "FF9000".into(),
+                "00B0" => "A19000".into(),
+                _ => "9000".into(),
+            })
+        }
+    }
+
+    #[test]
+    fn the_sms_counter_is_read_from_a_freshly_selected_usim() {
+        // #254: an EC25 wedges its SIM when EF_SMSS is selected straight
+        // after the EF_SMSP READ RECORD, so the USIM is re-selected between.
+        let mut card = SimLog(Vec::new());
+        let (_, counter) = read_sim_sms_settings(&mut card, &[0xA0, 0x00], true);
+        assert!(matches!(counter, SimSmsCounter::Last(0xA1)));
+        assert_eq!(
+            card.0,
+            [
+                "00A4000C023F00",
+                "00A4040C02A000",
+                "00A4000C026F42",
+                "00B2010400",
+                "00A4000C023F00",
+                "00A4040C02A000",
+                "00A4000C026F43",
+                "00B0000001",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_sms_counter_is_not_touched_when_not_asked_for() {
+        let mut card = SimLog(Vec::new());
+        let (_, counter) = read_sim_sms_settings(&mut card, &[0xA0, 0x00], false);
+        assert!(matches!(counter, SimSmsCounter::NotRead));
+        assert_eq!(card.0.len(), 4);
     }
 
     // --- specs/091 R4: classification on real socket errors ---
