@@ -28,9 +28,10 @@ services:
     privileged: true
     # tini as PID 1 reaps orphaned child processes.
     init: true
-    # Graceful stop tears down every line's IKE_SA, XFRM state and namespaces.
-    # Must stay strictly greater than the bridge's internal 60s stop allowance.
-    stop_grace_period: 90s
+    # Graceful stop ends each line's calls and de-registers, then tears down
+    # every line's IKE_SA, XFRM state and namespaces. Must stay strictly
+    # greater than the bridge's longest stop, 164s (see docker/docker-compose.yml).
+    stop_grace_period: 180s
     volumes:
       - bridge-data:/data
       - ./config.toml:/etc/gsm-sip-bridge/config.toml:ro

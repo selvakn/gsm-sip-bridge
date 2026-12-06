@@ -61,6 +61,30 @@ pub enum TeardownStep<'a> {
         handle: &'a ChildHandle,
         max_polls: u32,
     },
+    /// The IMS agents' graceful stop (#256): polls every one of `handles`
+    /// until all have exited or `max_polls` have passed. One wait for all of
+    /// them, since they got their `SIGTERM` together. Never abandoned, and the
+    /// time it takes is not charged to the stop allowance (see
+    /// [`execute_shutdown_plan`]): it is what lets each agent end its calls
+    /// and de-register, and on a deployment with many lines the release
+    /// reserve alone can use up the whole allowance, which would otherwise
+    /// turn this into a `SIGTERM` followed at once by the `SIGKILL`. It is
+    /// bounded by `max_polls` itself.
+    AgentsStopping {
+        handles: Vec<&'a ChildHandle>,
+        max_polls: u32,
+    },
+    /// One of the always-present supervised children (the circuit-switched
+    /// daemon, the SIP agent) finishing its own shutdown after the `SIGTERM`
+    /// it got earlier in the plan: polls `is_alive` up to `max_polls` times.
+    /// Like [`Self::AgentsStopping`] it is never abandoned and not charged to
+    /// the stop allowance, so a large deployment's release reserve cannot cut
+    /// the daemon's drain short. No `SIGKILL` follows: what has not exited
+    /// is reported and left to the supervisor's own exit.
+    AwaitShutdown {
+        handle: &'a ChildHandle,
+        max_polls: u32,
+    },
     RunInNetns {
         netns: String,
         argv: Vec<String>,
@@ -250,10 +274,27 @@ impl Drop for Watching {
 /// Matches the current trap's `for _ in $(seq 1 20); do ...; sleep 0.25; done`
 /// — a ~5s bound so a zombie process cannot hang shutdown.
 const KILL_CONFIRM_MAX_POLLS: u32 = 20;
-/// How long the plan waits for an IMS agent to end its calls and de-register
-/// after its `SIGTERM` before the SIGKILL fallback: the agent's own bound
-/// (`ims::agent::STOP_GRACE`) plus 1 s, derived so the two cannot drift.
+/// How long the plan waits for the IMS agents to end their calls and
+/// de-register after their `SIGTERM` before the SIGKILL fallback: the agent's
+/// own bound (`ims::agent::STOP_GRACE`) plus 1 s, derived so the two cannot
+/// drift.
 const IMS_AGENT_EXIT_MAX_POLLS: u32 = (crate::ims::agent::STOP_GRACE.as_millis() / 250) as u32 + 4;
+
+/// How long the plan waits for the SIP agent to finish its own shutdown
+/// after its `SIGTERM`, the same ~5 s bound a kill is confirmed in.
+const SIP_AGENT_EXIT_MAX_POLLS: u32 = KILL_CONFIRM_MAX_POLLS;
+
+/// The longest a stop can take before the supervisor exits: the waits that
+/// are not charged to the allowance (the IMS agents' grace, the daemon's
+/// drain, the SIP agent's shutdown) plus [`STOP_ALLOWANCE`] itself (the
+/// exit-line wait comes out of the allowance). `stop_grace_period` in every
+/// compose file and `TimeoutStopSec` in the sample systemd unit must stay
+/// above it; contract tests pin them.
+pub const STOP_UPPER_BOUND: Duration = Duration::from_millis(
+    STOP_ALLOWANCE.as_millis() as u64
+        + 250
+            * (IMS_AGENT_EXIT_MAX_POLLS + DAEMON_EXIT_MAX_POLLS + SIP_AGENT_EXIT_MAX_POLLS) as u64,
+);
 /// How long the plan waits for the circuit-switched daemon to exit after its
 /// `SIGTERM`: its own drain (`runtime::SHUTDOWN_GRACE_PERIOD_SECS`) plus 3 s.
 /// The supervisor exiting first cuts that drain short: what is left is killed
@@ -266,7 +307,15 @@ const DAEMON_EXIT_MAX_POLLS: u32 = ((crate::runtime::SHUTDOWN_GRACE_PERIOD_SECS 
 /// the container runtime actually enforces, so being force-killed mid-
 /// teardown means one of the two drifted; a contract test pins the
 /// relationship (see `tests/test_shell_env_contracts.rs` and research.md R8).
-pub const STOP_ALLOWANCE: std::time::Duration = std::time::Duration::from_secs(60);
+///
+/// Sized for the default line limit (`[vowifi].max_lines`, 8, #256): eight
+/// strongSwan lines reserve 88 s for their link and namespace deletes and
+/// may spend 40 s more terminating their IKE_SAs, so both fit inside it
+/// (`the_default_line_limit_fits_the_allowance`). It was 60 s, which the
+/// reserve alone used up from six lines on, skipping every wait and IKE_SA
+/// terminate. The time is spent only when commands hang to their bounds; a
+/// normal teardown takes well under a second.
+pub const STOP_ALLOWANCE: std::time::Duration = std::time::Duration::from_secs(130);
 
 /// Worst-case time a single `DeleteNetns` may take. Unlike `DeleteLink` it
 /// carries no `timeout_secs` of its own (`ip netns del` unlinks a name and
@@ -332,18 +381,21 @@ pub fn build_shutdown_plan<'a>(
     // wait below is 1 s longer). Terminating the IKE_SA first, as this plan once
     // did, left the de-REGISTER nothing to go out on: the carrier kept the
     // binding until it expired. Confirmed gone, SIGKILL as the fallback,
-    // before the IKE_SA terminate.
+    // before the IKE_SA terminate. The wait is one step for every agent, and
+    // runs whatever is left of the allowance (`TeardownStep::AgentsStopping`).
     for h in &state.ims_agent_handles {
         steps.push(TeardownStep::KillChild {
             handle: h,
             signal: Signal::Term,
         });
     }
-    for h in &state.ims_agent_handles {
-        steps.push(TeardownStep::WaitForExit {
-            handle: h,
+    if !state.ims_agent_handles.is_empty() {
+        steps.push(TeardownStep::AgentsStopping {
+            handles: state.ims_agent_handles.iter().map(|h| &**h).collect(),
             max_polls: IMS_AGENT_EXIT_MAX_POLLS,
         });
+    }
+    for h in &state.ims_agent_handles {
         steps.push(TeardownStep::KillChild {
             handle: h,
             signal: Signal::Kill,
@@ -532,17 +584,18 @@ pub fn build_shutdown_plan<'a>(
     // The supervisor exits right after this plan, and whatever is still
     // running then is killed with the container's PID namespace: the daemon
     // would lose its drain. No SIGKILL here — what does
-    // not exit in time is reported and left to that.
+    // not exit in time is reported and left to that. Run whatever is left of
+    // the allowance, and not charged to it (`TeardownStep::AwaitShutdown`).
     if let Some(h) = &state.daemon_supervisor {
-        steps.push(TeardownStep::WaitForExit {
+        steps.push(TeardownStep::AwaitShutdown {
             handle: h,
             max_polls: DAEMON_EXIT_MAX_POLLS,
         });
     }
     if let Some(h) = &state.sip_agent_supervisor {
-        steps.push(TeardownStep::WaitForExit {
+        steps.push(TeardownStep::AwaitShutdown {
             handle: h,
-            max_polls: KILL_CONFIRM_MAX_POLLS,
+            max_polls: SIP_AGENT_EXIT_MAX_POLLS,
         });
     }
 
@@ -623,7 +676,9 @@ impl TeardownOutcome {
 /// order, and the deletes come last precisely because everything referencing
 /// a device must go first (data-model.md `TeardownBudget`).
 pub struct TeardownBudget {
-    deadline: std::time::Instant,
+    /// Moved later by the time an uncharged step took
+    /// ([`TeardownStep::is_uncharged`]).
+    deadline: std::cell::Cell<std::time::Instant>,
     /// What the non-abandonable release steps still need; once less than
     /// this remains before `deadline`, every following abandonable step is
     /// skipped rather than attempted.
@@ -633,7 +688,7 @@ pub struct TeardownBudget {
 impl TeardownBudget {
     pub fn new(allowance: std::time::Duration, reserve: std::time::Duration) -> Self {
         Self {
-            deadline: std::time::Instant::now() + allowance,
+            deadline: std::cell::Cell::new(std::time::Instant::now() + allowance),
             reserve,
         }
     }
@@ -648,13 +703,19 @@ impl TeardownBudget {
     }
 
     fn exhausted(&self) -> bool {
-        std::time::Instant::now() + self.reserve >= self.deadline
+        std::time::Instant::now() + self.reserve >= self.deadline.get()
     }
 
     /// What is left of the allowance (the reserve included).
     pub fn remaining(&self) -> std::time::Duration {
         self.deadline
+            .get()
             .saturating_duration_since(std::time::Instant::now())
+    }
+
+    /// Gives back `spent`, the time an uncharged step took.
+    fn refund(&self, spent: std::time::Duration) {
+        self.deadline.set(self.deadline.get() + spent);
     }
 }
 
@@ -668,6 +729,17 @@ impl TeardownStep<'_> {
             TeardownStep::ReapInitiates { .. } => "swanctl --initiate clients".to_string(),
             TeardownStep::KillChild { handle, .. } => format!("process {}", handle.id()),
             TeardownStep::WaitForExit { handle, .. } => format!("process {} exiting", handle.id()),
+            TeardownStep::AwaitShutdown { handle, .. } => {
+                format!("process {} finishing its shutdown", handle.id())
+            }
+            TeardownStep::AgentsStopping { handles, .. } => format!(
+                "IMS agent(s) {} ending calls and de-registering",
+                handles
+                    .iter()
+                    .map(|h| h.id().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             TeardownStep::RunInNetns { netns, argv } => {
                 format!("`{}` in netns {netns}", argv.join(" "))
             }
@@ -689,6 +761,16 @@ impl TeardownStep<'_> {
     /// likely to find something still alive. `DeleteLink`/`DeleteNetns` are
     /// excluded because they are the steps that actually release a
     /// resource — the entire point of the fallback is to reach them.
+    /// Whether the time this step takes is given back to the budget
+    /// afterwards, so it costs the steps after it nothing. Such a step is
+    /// never abandoned either, and must bound itself.
+    fn is_uncharged(&self) -> bool {
+        matches!(
+            self,
+            TeardownStep::AgentsStopping { .. } | TeardownStep::AwaitShutdown { .. }
+        )
+    }
+
     fn is_abandonable(&self) -> bool {
         matches!(
             self,
@@ -721,6 +803,39 @@ impl TeardownStep<'_> {
                     runner.sleep(std::time::Duration::from_millis(250));
                 }
                 StepOutcome::NotReleased("did not exit within the kill-confirm bound".to_string())
+            }
+            TeardownStep::AwaitShutdown { handle, max_polls } => {
+                for _ in 0..*max_polls {
+                    if !runner.is_alive(handle) {
+                        return StepOutcome::Ok;
+                    }
+                    runner.sleep(std::time::Duration::from_millis(250));
+                }
+                StepOutcome::NotReleased("did not finish its shutdown in time".to_string())
+            }
+            TeardownStep::AgentsStopping { handles, max_polls } => {
+                for _ in 0..*max_polls {
+                    // Every agent each round, not up to the first one still
+                    // running: they stop side by side.
+                    let running = handles.iter().filter(|h| runner.is_alive(h)).count();
+                    if running == 0 {
+                        return StepOutcome::Ok;
+                    }
+                    runner.sleep(std::time::Duration::from_millis(250));
+                }
+                let left: Vec<String> = handles
+                    .iter()
+                    .filter(|h| runner.is_alive(h))
+                    .map(|h| h.id().to_string())
+                    .collect();
+                if left.is_empty() {
+                    StepOutcome::Ok
+                } else {
+                    StepOutcome::NotReleased(format!(
+                        "process {} still running after the agents' grace",
+                        left.join(", ")
+                    ))
+                }
             }
             TeardownStep::RunInNetns { netns, argv } => {
                 let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
@@ -856,7 +971,12 @@ pub fn execute_shutdown_plan(
         // Evaluated per step, not once up front: the budget drains as the
         // plan runs, so a retry that had slack early may not later.
         let exhausted = budget.exhausted();
-        let result = if step.is_abandonable() && exhausted {
+        let result = if step.is_uncharged() {
+            let began = std::time::Instant::now();
+            let result = step.execute(runner, !exhausted);
+            budget.refund(began.elapsed());
+            result
+        } else if step.is_abandonable() && exhausted {
             StepOutcome::Abandoned
         } else {
             step.execute(runner, !exhausted)
@@ -1181,7 +1301,7 @@ mod tests {
             &|s| matches!(s, TeardownStep::KillChild { handle: h, signal: Signal::Term } if h.id() == agent.id()),
         );
         let wait = pos(
-            &|s| matches!(s, TeardownStep::WaitForExit { handle: h, .. } if h.id() == agent.id()),
+            &|s| matches!(s, TeardownStep::AgentsStopping { handles, .. } if handles.iter().any(|h| h.id() == agent.id())),
         );
         let kill = pos(
             &|s| matches!(s, TeardownStep::KillChild { handle: h, signal: Signal::Kill } if h.id() == agent.id()),
@@ -1209,9 +1329,247 @@ mod tests {
         assert!(crate::ims::agent::STOP_GRACE < wait);
     }
 
-    /// The supervisor exits after the plan, and what still runs then is
-    /// killed, so each always-present supervisor is waited for, the daemon
-    /// for longer than its own drain.
+    /// Every wait the allowance does not pay for is in the stop's upper bound.
+    #[test]
+    fn the_upper_bound_counts_every_uncharged_wait() {
+        let poll = std::time::Duration::from_millis(250);
+        let runner = MockCommandRunner::new();
+        let state = StartedState {
+            daemon_supervisor: Some(handle(&runner, 1)),
+            sip_agent_supervisor: Some(handle(&runner, 1)),
+            ims_agent_handles: vec![handle(&runner, 1), handle(&runner, 1)],
+            ..Default::default()
+        };
+        let uncharged: std::time::Duration = build_shutdown_plan(&state, "/c")
+            .iter()
+            .filter(|s| s.is_uncharged())
+            .map(|s| match s {
+                TeardownStep::AgentsStopping { max_polls, .. }
+                | TeardownStep::AwaitShutdown { max_polls, .. } => poll * *max_polls,
+                other => panic!("an uncharged step with no bound: {other:?}"),
+            })
+            .sum();
+        assert_eq!(STOP_ALLOWANCE + uncharged, STOP_UPPER_BOUND);
+    }
+
+    /// Agents that got their `SIGTERM` together are waited for together: one
+    /// grace for all of them, not one each.
+    #[test]
+    fn every_agent_shares_one_grace() {
+        let runner = MockCommandRunner::new();
+        let agents: Vec<_> = (0..3).map(|_| handle(&runner, 1)).collect();
+        let state = StartedState {
+            ims_agent_handles: agents.clone(),
+            ..Default::default()
+        };
+        let steps = build_shutdown_plan(&state, "/etc/gsm-sip-bridge/config.toml");
+        let graces: Vec<_> = steps
+            .iter()
+            .filter_map(|s| match s {
+                TeardownStep::AgentsStopping { handles, .. } => Some(handles.len()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(graces, vec![3], "{steps:?}");
+        assert!(
+            !build_shutdown_plan(&StartedState::default(), "/c")
+                .iter()
+                .any(|s| matches!(s, TeardownStep::AgentsStopping { .. })),
+            "no agents, no grace"
+        );
+    }
+
+    /// A stop of `lines` strongSwan lines, each with its IMS agent taking a
+    /// few polls to de-register, a daemon that drains for a while and a SIP
+    /// agent that takes a moment, run against `STOP_ALLOWANCE` and the plan's
+    /// own reserve. Returns the outcome, the plan's reserve, and the runner
+    /// with the agents', daemon's and SIP agent's handles.
+    fn stop_of(
+        lines: u32,
+    ) -> (
+        TeardownOutcome,
+        Duration,
+        MockCommandRunner,
+        Vec<Arc<ChildHandle>>,
+        [Arc<ChildHandle>; 2],
+    ) {
+        let runner = MockCommandRunner::new();
+        let agents: Vec<_> = (0..lines).map(|_| handle(&runner, 1)).collect();
+        for (n, agent) in agents.iter().enumerate() {
+            // Each takes a few polls to de-register, the last the longest.
+            runner.exit_polls_after_term(agent, 2 + n as u32);
+        }
+        let daemon = handle(&runner, 1);
+        runner.exit_polls_after_term(&daemon, 30);
+        let sip_agent = handle(&runner, 1);
+        runner.exit_polls_after_term(&sip_agent, 3);
+        let state = StartedState {
+            vowifi_lines: (0..lines)
+                .map(|i| strongswan_line(i, &format!("ims{i}"), 23 + i))
+                .collect(),
+            started_netns: (0..lines).map(|i| format!("ims{i}")).collect(),
+            ims_agent_handles: agents.clone(),
+            daemon_supervisor: Some(daemon.clone()),
+            sip_agent_supervisor: Some(sip_agent.clone()),
+            ..Default::default()
+        };
+        let plan = build_shutdown_plan(&state, "/etc/gsm-sip-bridge/config.toml");
+        let reserve = release_reserve_for(&plan);
+        let budget = TeardownBudget::new(STOP_ALLOWANCE, reserve);
+        let outcome = execute_shutdown_plan(&plan, &runner, &budget);
+        (outcome, reserve, runner, agents, [daemon, sip_agent])
+    }
+
+    /// The agents' grace, the daemon's drain and the SIP agent's shutdown
+    /// each ran to the end, with no SIGKILL for the two supervisors.
+    fn assert_graceful_waits_ran(
+        outcome: &TeardownOutcome,
+        runner: &MockCommandRunner,
+        agents: &[Arc<ChildHandle>],
+        supervisors: &[Arc<ChildHandle>; 2],
+    ) {
+        let grace = outcome
+            .steps
+            .iter()
+            .find(|r| r.label.starts_with("IMS agent(s)"))
+            .expect("the agents' grace ran");
+        assert_eq!(
+            grace.outcome,
+            StepOutcome::Ok,
+            "every agent exited on its own"
+        );
+        for agent in agents {
+            assert_eq!(
+                runner.signals_for(agent).first(),
+                Some(&Signal::Term),
+                "each agent's first signal is its SIGTERM"
+            );
+        }
+        for (who, h) in ["daemon", "SIP agent"].iter().zip(supervisors) {
+            let wait = outcome
+                .steps
+                .iter()
+                .find(|r| r.label == format!("process {} finishing its shutdown", h.id()))
+                .unwrap_or_else(|| panic!("the {who}'s wait ran"));
+            assert_eq!(
+                wait.outcome,
+                StepOutcome::Ok,
+                "the {who} finished its shutdown"
+            );
+            assert_eq!(
+                runner.signals_for(h),
+                vec![Signal::Term],
+                "no SIGKILL for the {who}"
+            );
+        }
+    }
+
+    /// #256 review: at the default line limit (`[vowifi].max_lines`, 8)
+    /// the release reserve (88 s) and every IKE_SA terminate fit inside the
+    /// allowance, so nothing is abandoned on the way.
+    #[test]
+    fn the_default_line_limit_fits_the_allowance() {
+        let lines = crate::config::VowifiConfig::default().max_lines;
+        let state = StartedState {
+            vowifi_lines: (0..lines)
+                .map(|i| strongswan_line(i, &format!("ims{i}"), 23 + i))
+                .collect(),
+            started_netns: (0..lines).map(|i| format!("ims{i}")).collect(),
+            ..Default::default()
+        };
+        let plan = build_shutdown_plan(&state, "/etc/gsm-sip-bridge/config.toml");
+        let terminates: Duration = plan
+            .iter()
+            .map(|s| match s {
+                TeardownStep::TerminateIke { timeout_secs, .. } => {
+                    Duration::from_secs(u64::from(*timeout_secs))
+                }
+                _ => Duration::ZERO,
+            })
+            .sum();
+        let reserve = release_reserve_for(&plan);
+        assert!(
+            reserve + terminates < STOP_ALLOWANCE,
+            "{lines} lines: reserve {reserve:?} + IKE_SA terminates {terminates:?} must fit \
+             inside STOP_ALLOWANCE ({STOP_ALLOWANCE:?})"
+        );
+
+        let (outcome, reserve, runner, agents, supervisors) = stop_of(lines);
+        assert!(reserve < STOP_ALLOWANCE);
+        assert!(
+            !outcome
+                .steps
+                .iter()
+                .any(|r| r.outcome == StepOutcome::Abandoned),
+            "{:?}",
+            outcome.steps
+        );
+        assert_graceful_waits_ran(&outcome, &runner, &agents, &supervisors);
+    }
+
+    /// #256 review: past the point where the release reserve alone is above
+    /// the allowance (`max_lines` raised from its default), the budget is
+    /// spent before the first step and every abandonable step is skipped.
+    /// The agents' grace still runs: each agent ends its calls and
+    /// de-registers before the SIGKILL fallback, instead of being killed
+    /// right after its SIGTERM. So do the waits for the daemon's drain and
+    /// the SIP agent's shutdown.
+    #[test]
+    fn graceful_waits_run_however_large_the_release_reserve() {
+        // Two link deletes (5 s each) and a namespace delete (1 s) a line.
+        let lines = (STOP_ALLOWANCE.as_secs() / 11 + 1) as u32;
+        let (outcome, reserve, runner, agents, supervisors) = stop_of(lines);
+        assert!(
+            reserve >= STOP_ALLOWANCE,
+            "the case under test: {lines} lines, {reserve:?}"
+        );
+        assert_graceful_waits_ran(&outcome, &runner, &agents, &supervisors);
+        assert!(
+            outcome
+                .steps
+                .iter()
+                .any(|r| r.outcome == StepOutcome::Abandoned),
+            "the other waits are still skipped with the budget spent"
+        );
+    }
+
+    /// An agent that ignores its `SIGTERM` is waited for only up to the
+    /// grace, then killed.
+    #[test]
+    fn an_agent_past_its_grace_is_killed() {
+        let runner = MockCommandRunner::new();
+        let agent = handle(&runner, 1);
+        runner.exit_polls_after_term(&agent, u32::MAX);
+        let state = StartedState {
+            ims_agent_handles: vec![agent.clone()],
+            ..Default::default()
+        };
+        let plan = build_shutdown_plan(&state, "/etc/gsm-sip-bridge/config.toml");
+
+        let outcome = execute_shutdown_plan(&plan, &runner, &TeardownBudget::unbounded());
+
+        assert!(matches!(
+            outcome
+                .steps
+                .iter()
+                .find(|r| r.label.starts_with("IMS agent(s)"))
+                .map(|r| &r.outcome),
+            Some(StepOutcome::NotReleased(_))
+        ));
+        assert_eq!(runner.signals_for(&agent), vec![Signal::Term, Signal::Kill]);
+        assert!(!runner.is_alive(&agent));
+    }
+
+    /// The agents' grace is not charged to the allowance: the steps after it
+    /// keep what they had.
+    #[test]
+    fn the_agents_grace_is_given_back_to_the_budget() {
+        let budget = TeardownBudget::new(Duration::from_secs(10), Duration::ZERO);
+        let before = budget.remaining();
+        budget.refund(Duration::from_secs(5));
+        assert!(budget.remaining() > before + Duration::from_secs(4));
+    }
+
     /// #256: the supervisor exited between the plan seeing the daemon gone
     /// and the daemon's loop saying so, and the "exited; the bridge is
     /// stopping" line was lost. It now waits for each loop's watch to end.
@@ -1260,6 +1618,9 @@ mod tests {
         assert!(EXIT_REPORT_WAIT < STOP_ALLOWANCE);
     }
 
+    /// The supervisor exits after the plan, and what still runs then is
+    /// killed, so each always-present supervisor is waited for, the daemon
+    /// for longer than its own drain.
     #[test]
     fn the_supervisors_are_waited_for_after_their_sigterm() {
         let runner = MockCommandRunner::new();
@@ -1278,7 +1639,7 @@ mod tests {
                 .unwrap();
             let wait = steps
                 .iter()
-                .position(|s| matches!(s, TeardownStep::WaitForExit { handle, .. } if handle.id() == h.id()))
+                .position(|s| matches!(s, TeardownStep::AwaitShutdown { handle, .. } if handle.id() == h.id()))
                 .unwrap();
             assert!(term < wait);
             assert!(
@@ -1289,7 +1650,7 @@ mod tests {
         let daemon_polls = steps
             .iter()
             .find_map(|s| match s {
-                TeardownStep::WaitForExit { handle, max_polls } if handle.id() == daemon.id() => {
+                TeardownStep::AwaitShutdown { handle, max_polls } if handle.id() == daemon.id() => {
                     Some(*max_polls)
                 }
                 _ => None,

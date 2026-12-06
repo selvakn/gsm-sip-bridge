@@ -6,11 +6,12 @@
 //!   its children in order (#256). systemd's default, `control-group`, signals
 //!   charon and the IMS agents together with it, and the agents' tunnels are
 //!   gone before they can de-register.
-//! - `TimeoutStopSec` strictly above `STOP_ALLOWANCE`, or systemd can kill a
+//! - `TimeoutStopSec` strictly above `STOP_UPPER_BOUND` (the waits not
+//!   charged to the allowance plus `STOP_ALLOWANCE`), or systemd can kill a
 //!   teardown that is still inside its own budget.
 //! - The supervisor as the entry point, as in `docker/entrypoint.sh`.
 
-use gsm_sip_bridge::supervise::shutdown::STOP_ALLOWANCE;
+use gsm_sip_bridge::supervise::shutdown::STOP_UPPER_BOUND;
 use std::path::Path;
 
 fn unit() -> String {
@@ -61,10 +62,10 @@ fn the_sample_units_stop_timeout_is_above_the_teardown_budget() {
         panic!("TimeoutStopSec={raw:?}: write it as plain seconds so this test can read it")
     });
     assert!(
-        secs > STOP_ALLOWANCE.as_secs(),
+        secs > STOP_UPPER_BOUND.as_secs(),
         "TimeoutStopSec ({secs}s) must be strictly greater than \
-         supervise::shutdown::STOP_ALLOWANCE ({}s)",
-        STOP_ALLOWANCE.as_secs()
+         supervise::shutdown::STOP_UPPER_BOUND ({}s), the longest a stop can take",
+        STOP_UPPER_BOUND.as_secs()
     );
 }
 

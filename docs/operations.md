@@ -76,7 +76,7 @@ gsm-sip-bridge`). Each line's IMS agent logs to `/tmp/ims-agent-N.out` and
 charon to `/tmp/charon.log`, as in the container. Set `RUST_LOG` in the unit,
 or in a drop-in, to change what is logged.
 
-**Stopping.** Keep `KillMode=mixed` and `TimeoutStopSec=90` from the sample.
+**Stopping.** Keep `KillMode=mixed` and `TimeoutStopSec=180` from the sample.
 With `mixed` only the supervisor gets the `SIGTERM`, and it stops its
 children in order: each line's IMS agent ends its calls and de-registers
 while its tunnel is still up, then each IKE_SA is terminated, then charon and
@@ -89,7 +89,12 @@ the rest. systemd's default, `control-group`, sends every process the
 
 the agents' logs end without `de-registered`, and the carrier keeps the old
 registration and IKE_SA until they expire. `TimeoutStopSec` must stay above
-the supervisor's 60 s teardown budget, as `stop_grace_period` does in
+the longest stop the supervisor can take, 164 s (its 130 s teardown
+budget, sized so that the default 8 lines' device deletes and IKE_SA
+terminates fit in it even when each runs to its timeout, plus up to 16 s
+for the IMS agents, 13 s for the daemon's drain and 5 s for the SIP agent,
+which a large deployment cannot use up), as
+`stop_grace_period` does in
 `docker-compose.yml`. A test pins both settings.
 
 **Updating.** Replace the binary, then `sudo systemctl restart gsm-sip-bridge`.
@@ -736,17 +741,22 @@ device explicitly** — stopping each line's IMS agent first (it ends its
 calls with a `BYE` and de-registers through the tunnel, logging
 `de-registered`, or a warning saying why the binding is left to expire;
 when the network challenges the de-REGISTER, as T2 does, the SIM answers it
-first, logged as `the network challenged the de-registration`; the agent
-gets 15 s for all of it), terminating each line's IKE_SA, waiting for every other child to exit,
+first, logged as `the network challenged the de-registration`; an outbound
+call still being placed is cancelled, and an answer that crosses the CANCEL
+is still acknowledged and hung up before the de-REGISTER; the agent gets
+15 s for all of it, and the supervisor waits for the agents together, up to
+16 s, whatever the size of the deployment), terminating each line's IKE_SA, waiting for every other child to exit,
 flushing this deployment's own XFRM state, then `ip link del` on the tunnel
-interface and the veth pair before deleting the namespace (see
-`supervise::shutdown` and the log markers below). Restarting after a normal
+interface and the veth pair before deleting the namespace, and last waiting
+for the circuit-switched daemon's drain (up to 13 s) and the SIP agent (up
+to 5 s), which, like the agents' wait, a large deployment cannot cut short
+(see `supervise::shutdown` and the log markers below). Restarting after a normal
 `docker compose stop`/`restart` should no longer show this at all; if it
 does, something in that sequence did not complete, and where to look depends
 on how the previous run ended:
 
 - **The previous run's stop is still in progress.** `stop_grace_period` in
-  `docker-compose.yml` (90s) should be long enough; if the
+  `docker-compose.yml` (180s) should be long enough; if the
   supervisor's log shows `[supervise] teardown: out of time, skipping ...`,
   the stop allowance ran out mid-teardown and the fallback prioritised
   releasing devices over waiting — check what it reported it could not

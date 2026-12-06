@@ -67,13 +67,14 @@ services:
     # children in order. Everything left when supervise exits is killed with
     # the container's PID namespace.
     #
-    # Must stay STRICTLY GREATER than supervise::shutdown::STOP_ALLOWANCE
-    # (60s), not equal to it — the teardown budgets its own work against
-    # STOP_ALLOWANCE, so granting exactly that much leaves zero room for
-    # process startup, the final report, and container exit, and Docker
-    # would force-kill a teardown that was still inside its own budget.
-    # A contract test pins the relationship (research.md R8).
-    stop_grace_period: 90s
+    # Must stay STRICTLY GREATER than supervise::shutdown::STOP_UPPER_BOUND
+    # (164s: STOP_ALLOWANCE, 130s, sized for the default 8 lines, plus the
+    # waits not charged to it — up to 16s for the IMS agents, 13s for the
+    # daemon's drain, 5s for the SIP agent), not equal to it — granting exactly that much leaves zero room
+    # for process startup, the final report, and container exit, and Docker
+    # would force-kill a teardown that was still inside its own budget. A
+    # contract test pins the relationship (research.md R8).
+    stop_grace_period: 180s
     volumes:
       - bridge-data:/data
       # Root-level config.toml is canonical (config.toml.example documents

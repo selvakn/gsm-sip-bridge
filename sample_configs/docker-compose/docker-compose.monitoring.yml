@@ -25,7 +25,8 @@ services:
     restart: unless-stopped
     privileged: true
     init: true
-    stop_grace_period: 90s
+    # Above the bridge's longest stop, 164s (see docker/docker-compose.yml).
+    stop_grace_period: 180s
     volumes:
       - bridge-data:/data
       - ./config.toml:/etc/gsm-sip-bridge/config.toml:ro

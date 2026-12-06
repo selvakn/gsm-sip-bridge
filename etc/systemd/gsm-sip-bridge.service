@@ -40,9 +40,11 @@ User=root
 # gone before the supervisor can do any of that. Whatever is still running
 # once the supervisor exits is killed.
 KillMode=mixed
-# Above the supervisor's own teardown budget (supervise::shutdown::
-# STOP_ALLOWANCE, 60 s), like stop_grace_period in docker-compose.yml.
-TimeoutStopSec=90
+# Above the longest stop the supervisor can take (supervise::shutdown::
+# STOP_UPPER_BOUND, 164 s: its 130 s teardown budget, sized for the default
+# 8 lines, plus up to 16 s for the IMS agents, 13 s for the daemon's drain
+# and 5 s for the SIP agent), like stop_grace_period in docker-compose.yml.
+TimeoutStopSec=180
 
 # Like `restart: unless-stopped` in docker-compose.yml.
 Restart=always

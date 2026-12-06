@@ -1483,6 +1483,13 @@ mod mock {
         pub alive: bool,
         pub exit_code: Option<i32>,
         pub signals_received: Vec<Signal>,
+        /// `Some(n)`: a `SIGTERM` leaves the child running for `n` more
+        /// liveness polls, as a child with work to finish does (see
+        /// [`MockCommandRunner::exit_polls_after_term`]). `None`: it dies at
+        /// once, the default.
+        pub polls_after_term: Option<u32>,
+        /// Counting down once the `SIGTERM` came.
+        pub term_countdown: Option<u32>,
     }
 
     /// Test-only `CommandRunner`: every call is recorded, and every
@@ -1767,6 +1774,15 @@ mod mock {
             }
         }
 
+        /// Makes `handle`'s child outlive a `SIGTERM` by `polls` liveness
+        /// polls, then exit `143`, as a child that finishes work on
+        /// `SIGTERM` does. A `SIGKILL` still ends it at once.
+        pub fn exit_polls_after_term(&self, handle: &ChildHandle, polls: u32) {
+            if let Some(c) = self.children.lock().unwrap().get_mut(&handle.0) {
+                c.polls_after_term = Some(polls);
+            }
+        }
+
         /// [`Self::kill_child`] for a child known only by id.
         pub fn kill_child_by_id(&self, id: u64, exit_code: i32) {
             self.kill_child(&ChildHandle(id), exit_code);
@@ -1913,6 +1929,8 @@ mod mock {
                     alive: !born_dead,
                     exit_code: if born_dead { Some(1) } else { None },
                     signals_received: Vec::new(),
+                    polls_after_term: None,
+                    term_countdown: None,
                 },
             );
             self.spawn_specs.lock().unwrap().push(spec);
@@ -1940,19 +1958,32 @@ mod mock {
                 // SIGKILL in tests, which is the opposite of what happens in
                 // production and would have hidden a genuine "we never
                 // escalate" regression behind an always-escalating mock.
-                if matches!(sig, Signal::Kill | Signal::Term) {
-                    c.alive = false;
+                match (sig, c.polls_after_term) {
+                    (Signal::Term, Some(polls)) => {
+                        c.term_countdown.get_or_insert(polls);
+                    }
+                    (Signal::Kill | Signal::Term, _) => c.alive = false,
+                    _ => {}
                 }
             }
         }
 
         fn is_alive(&self, handle: &ChildHandle) -> bool {
-            self.children
-                .lock()
-                .unwrap()
-                .get(&handle.0)
-                .map(|c| c.alive)
-                .unwrap_or(false)
+            let mut children = self.children.lock().unwrap();
+            let Some(c) = children.get_mut(&handle.0) else {
+                return false;
+            };
+            if c.alive {
+                if let Some(left) = c.term_countdown.as_mut() {
+                    if *left == 0 {
+                        c.alive = false;
+                        c.exit_code = Some(143);
+                    } else {
+                        *left -= 1;
+                    }
+                }
+            }
+            c.alive
         }
 
         fn wait(&self, handle: ChildHandle) -> Option<i32> {

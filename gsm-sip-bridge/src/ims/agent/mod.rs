@@ -1325,7 +1325,7 @@ pub(crate) fn serve_inbound(p: InboundParams) -> BridgeResult<()> {
         &inbound,
         reg_cfg,
         &registration_refresh::ReauthEnv::default().open_card,
-        stop::DEREGISTER_BUDGET,
+        stop.within(stop::DEREGISTER_BUDGET),
     );
     session.cleanup();
     result
@@ -3412,8 +3412,9 @@ fn dispatch_loop(
     let first = st.reg_sub.on_new_registration(Instant::now());
     st.perform_sub_action(session, p, first);
     loop {
-        // Asked to stop: end every call here, and leave the de-registration
-        // to the caller, which does it on every way out of the loop.
+        // Asked to stop: end every call here, serve a cancelled outbound
+        // call until the carrier settles it, and leave the de-registration to
+        // the caller, which does it on every way out of the loop.
         if p.stop.requested() {
             st.end_every_call(
                 session,
@@ -3423,6 +3424,7 @@ fn dispatch_loop(
                 &|call| report_answered_call_ended(p.obs, call),
             );
             st.publish_calls(p.obs);
+            st.drain_cancelled_origination(session, inbound, p, p.stop.within(stop::CANCEL_DRAIN));
             return Ok(());
         }
         st.sync_shared_status(p);
@@ -5015,6 +5017,63 @@ impl LoopState {
             }
         }
         self.release_if_idle();
+    }
+
+    /// After a stop has ended every call, an outbound attempt whose CANCEL
+    /// is still outstanding ([`Self::end_every_call`] keeps it) is served
+    /// until the carrier settles its INVITE, its CANCEL window closes, or
+    /// `budget` runs out. A `200` crossing the CANCEL is ACKed and BYEd as the
+    /// running loop would. Only then may the loop be dropped: the
+    /// de-REGISTER that follows reads the same queue and drops everything
+    /// but its own answer, so a crossing `200` would get no ACK or BYE and
+    /// the carrier's leg would stay up until the carrier gave up on it.
+    ///
+    /// Requests are not served meanwhile: the line is going away, and the
+    /// network retransmits what it still wants answered.
+    fn drain_cancelled_origination(
+        &mut self,
+        session: &mut crate::ims::RegisteredSession,
+        inbound: &Inbound,
+        p: &DispatchParams,
+        budget: Duration,
+    ) {
+        if self.origination.is_none() {
+            return;
+        }
+        tracing::info!(
+            budget_ms = budget.as_millis() as u64,
+            "stopping: waiting for the carrier to settle the cancelled outbound call"
+        );
+        let deadline = Instant::now() + budget;
+        loop {
+            self.advance_origination(session, p);
+            let now = Instant::now();
+            if self.origination.is_none() || now >= deadline {
+                break;
+            }
+            let queued = match self.held.pop_front() {
+                Some(message) => Ok(message),
+                None => inbound
+                    .rx
+                    .recv_timeout(ACTIVE_CALL_POLL_INTERVAL.min(deadline - now)),
+            };
+            match queued {
+                Ok((SipMessage::Response(resp), _)) => {
+                    self.handle_carrier_response(session, p, &resp);
+                }
+                Ok((SipMessage::Request(req), _)) => {
+                    tracing::debug!(method = %req.method, "stopping: not answering a request");
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        if let Some(o) = self.origination.take() {
+            tracing::warn!(
+                call_id = %o.call_id(),
+                "stopping before the carrier settled the cancelled outbound call"
+            );
+        }
     }
 
     fn handle_carrier_response(

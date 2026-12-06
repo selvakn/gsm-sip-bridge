@@ -23,14 +23,27 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// How long the agent may take, from the signal, to end its calls and
-/// de-register before it exits regardless: the loop's notice of the stop (at
-/// most `IDLE_POLL_INTERVAL`, 1 s) plus [`DEREGISTER_BUDGET`], with room to
-/// spare. The shutdown plan's wait for the agent is derived from it
-/// (`supervise::shutdown`'s `IMS_AGENT_EXIT_MAX_POLLS`, 1 s longer), so the
-/// agent leaves on its own rather than being killed mid-request. Long only
-/// when the network challenges the de-REGISTER and the SIM is slow: an
-/// unchallenged one is answered within a second.
+/// de-register before it exits regardless. Its work is bounded by
+/// [`StopRequest::deadline`], [`EXIT_MARGIN`] earlier: the loop's notice of
+/// the stop (at most `IDLE_POLL_INTERVAL`, 1 s), a cancelled outbound call
+/// served for at most [`CANCEL_DRAIN`], then the de-REGISTER, which gets
+/// [`DEREGISTER_BUDGET`] or what is left before the deadline. The shutdown
+/// plan's wait for the agent is derived from it (`supervise::shutdown`'s
+/// `IMS_AGENT_EXIT_MAX_POLLS`, 1 s longer), so the agent leaves on its own
+/// rather than being killed mid-request. Long only when the network
+/// challenges the de-REGISTER and the SIM is slow: an unchallenged one is
+/// answered within a second.
 pub(crate) const STOP_GRACE: Duration = Duration::from_secs(15);
+
+/// Kept free at the end of [`STOP_GRACE`] for what follows the de-REGISTER
+/// (closing the connection, returning), so the grace thread does not cut it.
+const EXIT_MARGIN: Duration = Duration::from_secs(1);
+
+/// How long a stop keeps serving an outbound call it cancelled, for the
+/// carrier's final answer to its INVITE: the attempt's own CANCEL window
+/// (`origination::CANCEL_RESPONSE_TIMEOUT`) and a second for the loop.
+pub(crate) const CANCEL_DRAIN: Duration =
+    Duration::from_millis(super::origination::CANCEL_RESPONSE_TIMEOUT.as_millis() as u64 + 1000);
 
 /// RFC 3261 T1, for resending the de-REGISTER over UDP (§17.1.2.2).
 const T1: Duration = Duration::from_millis(500);
@@ -52,6 +65,8 @@ struct StopState {
     /// flag, so one loop ending cannot leave another unprotected.
     serving: u32,
     requested: bool,
+    /// When the first signal came, which [`STOP_GRACE`] counts from.
+    requested_at: Option<Instant>,
 }
 
 /// What the signal thread does with a signal.
@@ -93,6 +108,24 @@ impl StopRequest {
         self.state().requested
     }
 
+    /// By when a stop's own work (serving a cancelled call, the de-REGISTER)
+    /// must be done: [`STOP_GRACE`] after the signal, less [`EXIT_MARGIN`].
+    /// `None` while no stop is requested.
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.state()
+            .requested_at
+            .map(|at| at + STOP_GRACE - EXIT_MARGIN)
+    }
+
+    /// `budget`, or what is left of it before [`Self::deadline`] once a stop
+    /// is under way, so the steps of a stop share one grace.
+    pub(crate) fn within(&self, budget: Duration) -> Duration {
+        match self.deadline() {
+            Some(deadline) => budget.min(deadline.saturating_duration_since(Instant::now())),
+            None => budget,
+        }
+    }
+
     /// Marks a registration as being served until the guard drops, so a
     /// signal meanwhile is left to the loop instead of exiting at once.
     pub(crate) fn serving(&self) -> Serving<'_> {
@@ -103,6 +136,9 @@ impl StopRequest {
     fn on_signal(&self) -> OnSignal {
         let mut state = self.state();
         let first = !std::mem::replace(&mut state.requested, true);
+        if first {
+            state.requested_at = Some(Instant::now());
+        }
         if first && state.serving > 0 {
             OnSignal::Graceful
         } else {
@@ -656,6 +692,159 @@ mod tests {
     #[test]
     fn the_grace_leaves_room_for_the_loop_and_the_deregistration() {
         let loop_notice = super::super::IDLE_POLL_INTERVAL;
-        assert!(loop_notice + DEREGISTER_BUDGET < STOP_GRACE);
+        let work = STOP_GRACE - EXIT_MARGIN;
+        assert!(
+            loop_notice + DEREGISTER_BUDGET <= work,
+            "an unhurried stop de-registers with its whole budget"
+        );
+        assert!(
+            loop_notice + CANCEL_DRAIN + Duration::from_secs(5) <= work,
+            "a stop that served a cancelled call still leaves the de-REGISTER \
+             time for a challenge"
+        );
+    }
+
+    /// A loop with an outbound call still ringing at the carrier and no
+    /// connected call, stopped: its INVITE is CANCELled and kept.
+    fn stopped_while_placing_a_call(
+        call_id: &str,
+    ) -> (
+        super::super::test_rig::Rig,
+        // Agent B's end of the control channel, and the caller's: kept open,
+        // which the attempt reads as the caller still being there.
+        std::net::TcpStream,
+        std::sync::mpsc::Sender<crate::vowifi::control::ControlMessage>,
+        crate::ims::sip_client::SipSink,
+    ) {
+        use super::super::origination::tests::{control_pair, test_pending};
+        let mut rig = super::super::test_rig::Rig::new();
+        drop(rig.st.calls.take_all());
+        let (control, agent_b) = control_pair();
+        let (pending, ctrl_tx) = test_pending(call_id, control);
+        rig.st.origination = Some(pending);
+        rig.with(|st, session, _| {
+            st.end_every_call(
+                session,
+                crate::ims::lifecycle::EndedBy::Shutdown,
+                crate::vowifi::control::reason::BRIDGE_SHUTDOWN,
+                "ending call: the agent is stopping",
+                &|_| {},
+            )
+        });
+        let cancel = rig.received().expect("the INVITE was not cancelled");
+        assert!(cancel.starts_with("CANCEL "), "{cancel}");
+        assert!(rig.st.origination.is_some(), "kept for a crossing answer");
+        let sink =
+            crate::ims::sip_client::SipTransport::connect(rig.carrier.local_addr().unwrap(), false)
+                .unwrap()
+                .sink()
+                .unwrap();
+        (rig, agent_b, ctrl_tx, sink)
+    }
+
+    fn invite_answer(call_id: &str, status: u16) -> SipMessage {
+        SipMessage::Response(SipResponse {
+            status,
+            reason: if status == 200 {
+                "OK"
+            } else {
+                "Request Terminated"
+            }
+            .into(),
+            headers: vec![
+                ("Call-ID".into(), call_id.into()),
+                ("CSeq".into(), "1 INVITE".into()),
+                (
+                    "To".into(),
+                    "<sip:9000000001@example.test>;tag=callee".into(),
+                ),
+            ],
+            body: String::new(),
+        })
+    }
+
+    /// #256 review: a `200` that crosses the stop's CANCEL is still ACKed and
+    /// BYEd before the loop is dropped for the de-REGISTER, which would
+    /// otherwise have dropped it from the queue.
+    #[test]
+    fn a_stop_still_hangs_up_an_answer_that_crosses_its_cancel() {
+        let (mut rig, _agent_b, _caller, sink) = stopped_while_placing_a_call("out-stop-1");
+        let inbound = Inbound::detached();
+        inbound
+            .tx
+            .send((invite_answer("out-stop-1", 200), sink))
+            .unwrap();
+
+        let began = Instant::now();
+        rig.with(|st, session, p| {
+            st.drain_cancelled_origination(session, &inbound, p, CANCEL_DRAIN)
+        });
+
+        assert!(rig.st.origination.is_none(), "settled by the answer");
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "ends with the answer, not at its budget"
+        );
+        let ack = rig.received().expect("the crossing 200 was not ACKed");
+        assert!(ack.starts_with("ACK "), "{ack}");
+        let bye = rig.received().expect("the crossing 200 was not hung up");
+        assert!(bye.starts_with("BYE "), "{bye}");
+    }
+
+    /// A `487` settles the attempt with nothing to send.
+    #[test]
+    fn a_stop_ends_with_the_carriers_487() {
+        let (mut rig, _agent_b, _caller, sink) = stopped_while_placing_a_call("out-stop-2");
+        let inbound = Inbound::detached();
+        inbound
+            .tx
+            .send((invite_answer("out-stop-2", 487), sink))
+            .unwrap();
+
+        rig.with(|st, session, p| {
+            st.drain_cancelled_origination(session, &inbound, p, CANCEL_DRAIN)
+        });
+
+        assert!(rig.st.origination.is_none());
+        assert!(rig.nothing_received(), "a 487 is settled with nothing sent");
+    }
+
+    /// A carrier that never settles it holds the stop only for the budget.
+    #[test]
+    fn a_stop_gives_up_on_an_unsettled_cancel_at_its_budget() {
+        let (mut rig, _agent_b, _caller, _sink) = stopped_while_placing_a_call("out-stop-3");
+        let inbound = Inbound::detached();
+
+        let budget = Duration::from_millis(300);
+        let began = Instant::now();
+        rig.with(|st, session, p| st.drain_cancelled_origination(session, &inbound, p, budget));
+
+        assert!(began.elapsed() >= budget);
+        assert!(began.elapsed() < Duration::from_secs(2));
+        assert!(
+            rig.st.origination.is_none(),
+            "dropped once the budget is spent"
+        );
+    }
+
+    #[test]
+    fn a_stops_steps_share_one_grace() {
+        let stop = StopRequest::default();
+        assert_eq!(stop.deadline(), None);
+        assert_eq!(stop.within(DEREGISTER_BUDGET), DEREGISTER_BUDGET);
+
+        let _serving = stop.serving();
+        stop.request();
+        let deadline = stop.deadline().expect("a stop has a deadline");
+        assert!(deadline <= Instant::now() + STOP_GRACE - EXIT_MARGIN);
+        assert!(stop.within(Duration::from_secs(60)) <= STOP_GRACE - EXIT_MARGIN);
+        assert_eq!(stop.within(Duration::from_secs(1)), Duration::from_secs(1));
+
+        stop.request();
+        assert_eq!(
+            stop.deadline(),
+            Some(deadline),
+            "a second signal does not move the deadline"
+        );
     }
 }
