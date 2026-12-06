@@ -114,7 +114,13 @@ it. Two things can trigger a dial-out:
   refusing it with `403`.
 
 Either way, the destination is the Request-URI's user part, dialed
-verbatim — no allow-list, no rewriting.
+verbatim — no allow-list, no rewriting. On the VoWiFi/VoLTE process the
+caller ID (the `From` user, `Call::remote_identity`) can choose the line:
+when it equals a line's configured `did` (specs/168-line-did), only lines
+with that DID are tried. No match keeps every line. In SIP server mode the
+`From` user is a registered handset's account, so it never chooses the line.
+Every candidate line busy with calls is answered `503` to a PBX, so it can try
+another trunk, and `486` to a registered handset, which shows it as busy.
 
 ```mermaid
 sequenceDiagram
@@ -123,9 +129,9 @@ sequenceDiagram
     participant Line as CS modem, or<br/>VoWiFi/VoLTE agent
 
     Caller->>Server: INVITE (destination)
-    Server->>Server: Validate destination,<br/>pick the first idle line
+    Server->>Server: Validate destination, narrow to<br/>lines with the caller's DID if any,<br/>pick the first idle one
     alt no idle line
-        Server-->>Caller: 503
+        Server-->>Caller: 503 (486 to a registered phone<br/>when every line is busy)
     else destination invalid
         Server-->>Caller: 484
     else a line is idle
@@ -247,10 +253,11 @@ sequenceDiagram
     Note over Bridge: Idle, waiting for next call
 ```
 
-The GSM caller's number is forwarded as the SIP DID via
-`P-Asserted-Identity` and `X-GSM-Caller-ID` headers, so when
-`[bridge].sip_destination` is empty the PBX's inbound routing rules decide
-the destination.
+The GSM caller's number is forwarded via `P-Asserted-Identity` and
+`X-GSM-Caller-ID` headers. The Request-URI user, which the PBX routes on as
+the DID, is one rule for every path (`sip::target::CallTarget`): the line's
+own `did` (VoWiFi/VoLTE only, specs/168-line-did), else
+`[bridge].sip_destination`, else the line's own number, else the caller's.
 
 ## VoWiFi call flow
 

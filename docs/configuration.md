@@ -36,7 +36,7 @@ The bridge reads a single TOML configuration file specified via `--config`.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `sip_destination` | string | `""` | Empty = DID passthrough |
+| `sip_destination` | string | `""` | Request-URI user of inbound calls sent to the PBX. Empty = DID passthrough: the line's own number, or the caller's number when the line's is unknown. A line's own `did` (`[[vowifi.line]]`, `[[volte.line]]`) takes priority over both |
 | `sip_dial_timeout_sec` | integer | 30 | Range: 5-120 |
 
 ### `[sms]`
@@ -453,6 +453,7 @@ network identity. Every field is optional except the matcher.
 | `imsi_override` | string | unset (read via AT+CIMI) | Diagnostic escape hatch: use this IMSI instead of reading it from the SIM |
 | `imei_override` | string | unset (read via AT+CGSN, or auto-generated for a `pcsc_reader` line) | Diagnostic escape hatch: use this IMEI instead of reading it from the modem |
 | `msisdn` | string | none | This line's phone number, shown in its alert notifications (specs/034-alert-identity). For `modem_serial` or PC/SC entries, it also takes priority over the IMS-learned number in the web UI; `modem_port`-only entries use the learned number there |
+| `did` | string | none | This line's DID (specs/168-line-did): an optional leading `+`, then digits. An inbound call reaches the PBX with it as the Request-URI user, ahead of `[bridge].sip_destination`, so the PBX can route each line's calls separately. A dial-out whose caller ID (the `From` user) is this DID is placed on this line; see [Choosing the line by DID](operations.md#choosing-the-line-by-did). Several lines may share one DID. Ignored in SIP server mode |
 | `reg_rejected_cooldown_sec` | integer | inherits `[vowifi].reg_rejected_cooldown_sec` | This line's reg-event `rejected` cooldown, `60..=86400` |
 | `call_waiting` | bool | inherits `[vowifi].call_waiting` | This line's call-waiting setting |
 | `propagate_hold` | bool | inherits `[vowifi].propagate_hold` | This line's hold-propagation setting |
@@ -521,6 +522,7 @@ Every field is optional except the matcher.
 | `pcscf` | string | unset (auto-discover) | This line's explicit P-CSCF address. Unset falls back to `pcscf_source_path`, then on-modem discovery — which does not work on every carrier |
 | `iface` | string | unset (auto-detect) | Host data interface bound to this line's IMS PDN. Unset auto-detects from the modem's own USB device |
 | `msisdn` | string | none | This line's own MSISDN, advertised in the P-Preferred-Identity. With `modem_serial`, it also takes priority over the IMS-learned number in the web UI; `modem_port`-only entries use the learned number there |
+| `did` | string | none | This line's DID (specs/168-line-did): an optional leading `+`, then digits. An inbound call reaches the PBX with it as the Request-URI user, ahead of `[bridge].sip_destination`, so the PBX can route each line's calls separately. A dial-out whose caller ID (the `From` user) is this DID is placed on this line; see [Choosing the line by DID](operations.md#choosing-the-line-by-did). Several lines may share one DID. Ignored in SIP server mode |
 | `reg_rejected_cooldown_sec` | integer | inherits `[volte].reg_rejected_cooldown_sec` | This line's reg-event `rejected` cooldown, `60..=86400` |
 | `call_waiting` | bool | inherits `[volte].call_waiting` | This line's call-waiting setting |
 | `propagate_hold` | bool | inherits `[volte].propagate_hold` | This line's hold-propagation setting |
@@ -593,6 +595,12 @@ The destination number is dialed exactly as given, on any idle line
 allow-list — restricting who may reach the bridge and what they may dial is
 left entirely to the PBX's dial plan, network access controls, and
 `[sip_server]` account credentials.
+
+On VoWiFi and VoLTE lines a PBX can choose the line: when the dial-out's
+caller ID is a line's `did`, only the lines with that DID are tried. See
+[Choosing the line by DID](operations.md#choosing-the-line-by-did). Not in SIP
+server mode: a registered handset's dial-out can use any line, whatever its
+account name.
 
 | Key | Type | Default | Description |
 |---|---|---|---|

@@ -196,6 +196,9 @@ pub struct ResolvedLine {
     /// `resolve_one_pcsc_line` blank that list on the per-line derived config,
     /// so any after-the-fact lookup would always return `None`.
     pub msisdn: Option<String>,
+    /// specs/168-line-did: this line's configured `did`, recorded here for the
+    /// same reason as `msisdn`.
+    pub did: Option<String>,
     pub config: VowifiConfig,
 }
 
@@ -459,6 +462,7 @@ fn resolve_one_line(index: u32, modem: &ProbedModem, base: &VowifiConfig) -> Res
         // Recorded from the matched override now, before `line_overrides` is
         // blanked on `config` above (specs/034-alert-identity).
         msisdn: over.and_then(|o| o.msisdn.clone()),
+        did: over.and_then(|o| o.did.clone()),
         config,
     }
 }
@@ -608,6 +612,7 @@ fn resolve_one_pcsc_line(
         // a PC/SC line is never reachable via `override_identifier`, so this
         // is the only path that gives it a phone number.
         msisdn: over.msisdn.clone(),
+        did: over.did.clone(),
         config,
     }
 }
@@ -786,6 +791,11 @@ pub struct LineResolutionEntry {
     /// file written by an older build still deserializes (reads back `None`).
     #[serde(default)]
     pub msisdn: Option<String>,
+    /// specs/168-line-did: this line's configured DID, carried to the SIP
+    /// agent that sends it to the PBX and matches dial-outs against it.
+    /// `#[serde(default)]` for the same reason as `msisdn`.
+    #[serde(default)]
+    pub did: Option<String>,
     pub config: VowifiConfig,
 }
 
@@ -808,6 +818,7 @@ impl From<&ResolvedLine> for LineResolutionEntry {
             pcsc_reader: line.pcsc_reader,
             configured_identifier: line.configured_identifier.clone(),
             msisdn: line.msisdn.clone(),
+            did: line.did.clone(),
             config: line.config.clone(),
         }
     }
@@ -965,6 +976,7 @@ mod tests {
             pcsc_reader: false,
             configured_identifier: None,
             msisdn: None,
+            did: None,
             config: VowifiConfig::default(),
         }
     }
@@ -1460,6 +1472,7 @@ mod tests {
             line_overrides: vec![VowifiLineOverride {
                 modem_port: Some("/dev/ttyUSB3".to_string()),
                 msisdn: Some("+919000000001".to_string()),
+                did: Some("+919000000009".to_string()),
                 ..Default::default()
             }],
             ..Default::default()
@@ -1479,6 +1492,11 @@ mod tests {
         // `line_overrides` would otherwise have made a later lookup fail.
         let entry = LineResolutionEntry::from(&result.lines[0]);
         assert_eq!(entry.configured_msisdn().as_deref(), Some("+919000000001"));
+        // specs/168-line-did: the DID takes the same path, through the JSON
+        // file the SIP agent reads its lines from.
+        let json = serde_json::to_string(&entry).expect("serializes");
+        let back: LineResolutionEntry = serde_json::from_str(&json).expect("reads back");
+        assert_eq!(back.did.as_deref(), Some("+919000000009"));
         assert!(
             entry.config.line_overrides.is_empty(),
             "guards the blocker: the per-line config carries no overrides to reconstruct from"

@@ -173,6 +173,7 @@ async fn test_details_from_the_provider_reach_the_daemons_snapshot() {
             ..Default::default()
         }),
         active_call_details: None,
+        did: None,
     }));
     reporter.report(
         AgentState {

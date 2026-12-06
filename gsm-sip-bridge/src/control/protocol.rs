@@ -146,6 +146,13 @@ pub struct AgentDetails {
     /// `Some(vec![])` means "no calls in progress".
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub active_call_details: Option<Vec<ActiveCallInfoWire>>,
+    /// specs/168-line-did: this line's configured DID, reported by its SIP
+    /// agent, the process that sends it to the PBX and picks dial-outs by it.
+    /// An empty string means the line has none and replaces an earlier value,
+    /// so a DID removed before the agent restarted leaves the web UI; `None`
+    /// (an agent that predates this field) leaves the last value as it was.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub did: Option<String>,
 }
 
 impl AgentDetails {
@@ -641,8 +648,10 @@ pub enum OutboundAttemptOutcome {
     Placed,
     RefusedNoIdleLine,
     /// Every line refused the dial-out because it is busy with calls
-    /// (specs/166 FR-014): answered `486`, not `503`. Distinct from
-    /// `RefusedNoIdleLine`, which is now "no line registered or reachable".
+    /// (specs/166 FR-014): answered `503` to a PBX trunk, so the PBX can try
+    /// another trunk, and `486` to a handset registered in SIP server mode
+    /// (specs/168-line-did). Distinct from `RefusedNoIdleLine`, which is now
+    /// "no line registered or reachable".
     RefusedAllLinesBusy,
     RefusedInvalidDestination,
     RefusedNetworkFailure,
@@ -988,6 +997,7 @@ mod tests {
                 sinr_db: None,
             }),
             active_call_details: None,
+            did: Some("+919000000009".into()),
         }
         .with_active_calls(vec![ActiveCallInfoWire {
             remote: "+919000000001".into(),

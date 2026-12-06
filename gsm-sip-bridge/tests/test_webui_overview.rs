@@ -90,6 +90,7 @@ async fn a_vowifi_line_matches_what_its_agents_reported() {
                 sinr_db: Some(9),
             }),
             active_call_details: None,
+            did: None,
         }),
     ));
     apply_report(&report(
@@ -101,7 +102,12 @@ async fn a_vowifi_line_matches_what_its_agents_reported() {
             ..Default::default()
         },
         Some(
-            AgentDetails::default().with_active_calls(vec![ActiveCallInfoWire {
+            AgentDetails {
+                // specs/168-line-did: the SIP agent reports the line's DID.
+                did: Some("+919000000009".into()),
+                ..Default::default()
+            }
+            .with_active_calls(vec![ActiveCallInfoWire {
                 remote: "+919000000001".into(),
                 direction: CallDirectionWire::Outbound,
                 started_at_unix: 1_999_999_500,
@@ -133,6 +139,7 @@ async fn a_vowifi_line_matches_what_its_agents_reported() {
     assert_eq!(l["transport"], "vowifi");
     assert_eq!(l["registration_state"], "registered");
     assert_eq!(l["msisdn"], "+919000000000");
+    assert_eq!(l["did"], "+919000000009");
     assert_eq!(l["tunnel_up"], true);
     assert_eq!(l["child_sa_up"], true);
     assert_eq!(l["gm_connection_up"], true);
