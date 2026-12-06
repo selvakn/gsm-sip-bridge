@@ -1350,6 +1350,12 @@ pub struct VowifiLineOverride {
     /// notifications. Mirrors `VolteLineOverride::msisdn`. Optional; unset ⇒
     /// alerts for this line show `unknown` in the phone field.
     pub msisdn: Option<String>,
+    /// specs/168-line-did: this line's DID. An inbound call is sent to the PBX
+    /// with it as the Request-URI user (ahead of `[bridge].sip_destination`),
+    /// and a dial-out whose caller ID is this DID is placed on this line. An
+    /// optional leading `+`, then digits; matched ignoring the `+`.
+    #[serde(default)]
+    pub did: Option<String>,
     /// Overrides `VowifiConfig::reg_rejected_cooldown_sec` for this line.
     #[serde(default)]
     pub reg_rejected_cooldown_sec: Option<u64>,
@@ -1564,6 +1570,11 @@ pub struct VolteLineOverride {
     pub iface: Option<String>,
     /// This line's own MSISDN, advertised in the P-Preferred-Identity.
     pub msisdn: Option<String>,
+    /// specs/168-line-did: this line's DID. An inbound call is sent to the PBX
+    /// with it as the Request-URI user (ahead of `[bridge].sip_destination`),
+    /// and a dial-out whose caller ID is this DID is placed on this line. An
+    /// optional leading `+`, then digits; matched ignoring the `+`.
+    pub did: Option<String>,
     /// Overrides `VolteConfig::reg_rejected_cooldown_sec` for this line.
     pub reg_rejected_cooldown_sec: Option<u64>,
     /// Overrides `VolteConfig::call_waiting` for this line.
@@ -1954,6 +1965,41 @@ mod tests {
             c.vowifi.line_overrides[0].msisdn.as_deref(),
             Some("+919000000001")
         );
+    }
+
+    /// specs/168-line-did: `did` on both kinds of IMS line, with or without a
+    /// leading `+`; anything else is refused at load, naming the key.
+    #[test]
+    fn a_line_did_parses_and_must_be_digits() {
+        let c = parse(&format!(
+            "{MINIMAL_TOML}\n[[vowifi.line]]\nmodem_serial = \"abc123def456\"\ndid = \"+919000000001\"\n\
+             [[volte.line]]\nmodem_serial = \"def456abc123\"\ndid = \"919000000002\"\n"
+        ));
+        assert_eq!(
+            c.vowifi.line_overrides[0].did.as_deref(),
+            Some("+919000000001")
+        );
+        assert_eq!(
+            c.volte.line_overrides[0].did.as_deref(),
+            Some("919000000002")
+        );
+
+        for (section, did) in [
+            ("vowifi", "line1"),
+            ("vowifi", "+"),
+            ("volte", ""),
+            ("volte", "91900*0001"),
+        ] {
+            let err = try_parse(&format!(
+                "{MINIMAL_TOML}\n[[{section}.line]]\nmodem_serial = \"abc123def456\"\ndid = \"{did}\"\n"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains(&format!("{section}.line.did")),
+                "{did:?}: {err}"
+            );
+        }
     }
 
     #[test]

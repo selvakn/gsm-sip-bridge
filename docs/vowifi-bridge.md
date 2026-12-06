@@ -217,7 +217,7 @@ What makes two calls possible:
 - **Agent B** serves each control connection and each dial-out on its own thread.
 - **PJSIP** needs room: each bridged call holds two PJSUA calls, so a line with call waiting needs four. The image builds PJSIP with `PJSUA_MAX_CALLS 64` (`docker/pjsip-config-site.h`); Agent B checks at start that its lines fit and refuses to start, naming both numbers, if they do not.
 
-Logs to look for: `offering a waiting call`, `declining inbound call: the line already has two calls`, `phone hold`, `sending hold re-INVITE`, `carrier accepted hold`, `carrier refused hold`, `hold re-INVITE glare; retrying`. Status and the web UI list each call on a line, and mark a held one. A dial-out refused because every line is busy is answered `486` and counted as `refused_all_lines_busy`, with call waiting on or off.
+Logs to look for: `offering a waiting call`, `declining inbound call: the line already has two calls`, `phone hold`, `sending hold re-INVITE`, `carrier accepted hold`, `carrier refused hold`, `hold re-INVITE glare; retrying`. Status and the web UI list each call on a line, and mark a held one. A dial-out refused because every line is busy is answered `486` and counted as `refused_all_lines_busy`, with call waiting on or off; when the caller ID chose the lines by their `did` (specs/168-line-did), it is answered `503` instead, so the PBX can try another trunk.
 
 ## What's verified vs. what needs real hardware
 

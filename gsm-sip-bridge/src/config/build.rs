@@ -804,6 +804,16 @@ fn digits(s: &str, key: &str, len: std::ops::RangeInclusive<usize>) -> BridgeRes
     Ok(())
 }
 
+/// A line's `did` (specs/168-line-did): an optional leading `+`, then 1 to
+/// 32 digits. Digits only, so it is a valid SIP URI user part as it stands
+/// and compares with a caller ID the same way however a PBX writes it.
+fn line_did(did: Option<String>, key: &str) -> BridgeResult<Option<String>> {
+    if let Some(value) = &did {
+        digits(value.strip_prefix('+').unwrap_or(value), key, 1..=32)?;
+    }
+    Ok(did)
+}
+
 fn build_vowifi(raw: RawVowifi) -> BridgeResult<VowifiConfig> {
     let mut line_overrides = Vec::with_capacity(raw.line.len());
     for (i, l) in raw.line.into_iter().enumerate() {
@@ -859,6 +869,7 @@ fn build_vowifi(raw: RawVowifi) -> BridgeResult<VowifiConfig> {
             imei_override: l.imei_override,
             pcsc_reader: l.pcsc_reader,
             msisdn: l.msisdn,
+            did: line_did(l.did, "vowifi.line.did")?,
             reg_rejected_cooldown_sec: l
                 .reg_rejected_cooldown_sec
                 .map(|v| {
@@ -1078,6 +1089,7 @@ fn build_volte(raw: RawVolte, vowifi: &VowifiConfig) -> BridgeResult<VolteConfig
             pcscf: l.pcscf,
             iface: l.iface,
             msisdn: l.msisdn,
+            did: line_did(l.did, "volte.line.did")?,
             reg_rejected_cooldown_sec: l
                 .reg_rejected_cooldown_sec
                 .map(|v| {

@@ -515,8 +515,16 @@
         line.health_reasons.map(function (r) { return REASONS[r] || r; }).join(" · ") }));
     }
 
+    body.push(el("div", { class: "row" }, el("span", { class: "k", text: "Number" }), numberEl));
+    if (line.did) {
+      // The line's DID: the number the PBX sees on its calls, and the caller
+      // ID that sends a PBX's dial-out through this line. Shown in full: it is
+      // a routing label for the PBX, not the line's phone number.
+      body.push(el("div", { class: "row", title: "Inbound calls reach the PBX on this DID; a dial-out with it as caller ID uses this line" },
+        el("span", { class: "k", text: "DID" }),
+        el("span", { text: line.did })));
+    }
     body.push(
-      el("div", { class: "row" }, el("span", { class: "k", text: "Number" }), numberEl),
       el("div", { class: "row" }, el("span", { class: "k", text: "Registration" }),
         el("span", null, line.registration_state || "unknown")));
     if (line.expires_at) {

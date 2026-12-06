@@ -106,6 +106,8 @@ pub struct BridgeLine {
     /// independently.
     pub settings: VolteSettings,
     pub msisdn: Option<String>,
+    /// specs/168-line-did: this line's `[[volte.line]].did`.
+    pub did: Option<String>,
     /// This line's `[[volte.line]].reg_rejected_cooldown_sec` override;
     /// `None` uses `[volte]`'s value.
     pub reg_rejected_cooldown_sec: Option<u64>,
@@ -438,6 +440,7 @@ impl BridgeLine {
             // specs/034-alert-identity: the VoLTE line's configured MSISDN,
             // shown when forwarding this line's SMS to Discord.
             msisdn: self.msisdn.clone().filter(|m| !m.is_empty()),
+            did: self.did.clone().filter(|d| !d.is_empty()),
             call_waiting: self.call_waiting.unwrap_or(volte_call_waiting),
         }
     }
@@ -472,6 +475,7 @@ fn write_manifest(lines: &[BridgeLine]) {
                 veth_telephony_addr: l.veth_telephony_addr.clone(),
                 pcscf: l.settings.pcscf.map(|a| a.to_string()).unwrap_or_default(),
                 msisdn: l.msisdn.clone().unwrap_or_default(),
+                did: l.did.clone().unwrap_or_default(),
                 reg_rejected_cooldown_sec: l.reg_rejected_cooldown_sec,
                 call_waiting: l.call_waiting,
                 propagate_hold: l.propagate_hold,
@@ -733,6 +737,7 @@ mod tests {
             card_id: "ec20-test".to_string(),
             settings: super::super::VolteSettings::default(),
             msisdn: None,
+            did: None,
             reg_rejected_cooldown_sec: None,
             call_waiting: None,
             propagate_hold: None,

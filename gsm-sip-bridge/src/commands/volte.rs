@@ -704,6 +704,7 @@ fn volte_bridge_single_line(
         settings,
         msisdn: args.msisdn.clone(),
         // The diagnostic single-line path has no `[[volte.line]]` to read.
+        did: None,
         reg_rejected_cooldown_sec: None,
         call_waiting: None,
         propagate_hold: None,
@@ -778,6 +779,7 @@ pub(crate) fn volte_bridge_manifest_lines(
             } else {
                 Some(entry.msisdn.clone())
             },
+            did: Some(entry.did.clone()).filter(|d| !d.is_empty()),
             reg_rejected_cooldown_sec: entry.reg_rejected_cooldown_sec,
             call_waiting: entry.call_waiting,
             propagate_hold: entry.propagate_hold,
@@ -995,6 +997,7 @@ pub(crate) fn handle_volte_carrier_agent_command(
         } else {
             Some(entry.msisdn.clone())
         },
+        did: Some(entry.did.clone()).filter(|d| !d.is_empty()),
         reg_rejected_cooldown_sec: entry.reg_rejected_cooldown_sec,
         call_waiting: entry.call_waiting,
         propagate_hold: entry.propagate_hold,
