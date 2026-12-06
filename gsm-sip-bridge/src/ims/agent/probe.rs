@@ -43,7 +43,7 @@ pub fn probe_inbound(
     let mut session = crate::ims::register_session(cfg)?;
     if session.status != 200 {
         let (status, reason) = (session.status, session.reason.clone());
-        session.unregister();
+        session.unregister(cfg);
         session.cleanup();
         return Err(BridgeError::Ims(format!(
             "registration failed, so nothing could be delivered to us: {status} {reason}"
@@ -108,7 +108,7 @@ pub fn probe_inbound(
     }
 
     drop(inbound);
-    session.unregister();
+    session.unregister(cfg);
     session.cleanup();
     Ok(report)
 }

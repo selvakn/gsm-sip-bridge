@@ -138,6 +138,7 @@ impl SmsHarness {
             call_waiting: false,
             propagate_hold: true,
             pcscf_source: None,
+            stop: Default::default(),
         };
         operation(&mut self.session, &params, &mut self.reports, &self.sink);
     }

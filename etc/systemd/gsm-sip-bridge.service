@@ -1,0 +1,54 @@
+# Sample systemd unit for running gsm-sip-bridge on the host, without Docker.
+# See docs/operations.md, "Running under systemd", for what the host needs
+# first and how to install this file.
+#
+# Paths match the Docker image: the binary at /usr/local/bin/gsm-sip-bridge,
+# the config at /etc/gsm-sip-bridge/config.toml. Change ExecStart if yours
+# differ; the supervisor runs its subcommands from the same binary it was
+# started as (GSM_SIP_BRIDGE_BIN overrides that).
+
+[Unit]
+Description=gsm-sip-bridge GSM/VoWiFi/VoLTE to SIP gateway
+Documentation=https://github.com/selvakn/gsm-sip-bridge/blob/main/docs/operations.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/gsm-sip-bridge --config /etc/gsm-sip-bridge/config.toml supervise
+# Secrets only, in .env.example's format (KEY=value); keep it mode 0600.
+# config.toml refers to them as "env:VAR_NAME".
+EnvironmentFile=/etc/gsm-sip-bridge/env
+# Tracing filter for the supervisor and its children; for example
+# info,gsm_sip_bridge::ims::agent=debug when chasing an IMS problem.
+Environment=RUST_LOG=info
+
+# The default store location ([sms].db_path); config.toml.example's
+# /data/store.db is the Docker volume.
+StateDirectory=gsm-sip-bridge
+WorkingDirectory=/var/lib/gsm-sip-bridge
+
+# Network namespaces, XFRM state and tunnel devices need root; in Docker
+# this is `privileged: true`. No PrivateTmp: each IMS agent logs to
+# /tmp/ims-agent-N.out, which is where docs/operations.md sends you.
+User=root
+
+# Only the supervisor gets the SIGTERM. It stops its children in order:
+# each IMS agent ends its calls and de-registers while its tunnel is still
+# up, then each IKE_SA is terminated, then charon and the rest. The default,
+# control-group, signals every process at once, so charon and the agents are
+# gone before the supervisor can do any of that. Whatever is still running
+# once the supervisor exits is killed.
+KillMode=mixed
+# Above the longest stop the supervisor can take (supervise::shutdown::
+# STOP_UPPER_BOUND, 164 s: its 130 s teardown budget, sized for the default
+# 8 lines, plus up to 16 s for the IMS agents, 13 s for the daemon's drain
+# and 5 s for the SIP agent), like stop_grace_period in docker-compose.yml.
+TimeoutStopSec=180
+
+# Like `restart: unless-stopped` in docker-compose.yml.
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -196,9 +196,13 @@ fn a_reg_event_rejection_ends_both_calls() {
     {
         let ended = std::cell::RefCell::new(&mut ended);
         let st = &mut rig.st;
-        st.end_calls_on_rejection(&mut rig.session, &|call| {
-            ended.borrow_mut().push(call.call_id.clone())
-        });
+        st.end_every_call(
+            &mut rig.session,
+            crate::ims::lifecycle::EndedBy::RegistrationLost,
+            crate::vowifi::control::reason::REGISTRATION_REJECTED,
+            "ending call: the network rejected our registration",
+            &|call| ended.borrow_mut().push(call.call_id.clone()),
+        );
     }
     ended.sort();
     assert_eq!(ended, ["c1", "c2"]);
@@ -251,6 +255,24 @@ fn a_reg_event_rejection_while_a_call_rings_stops_the_ring() {
         );
     });
     assert_eq!(rig.st.ring_stop, None);
+}
+
+/// The agent asked to stop while a call rings: the ring wait is told to stop
+/// it, so the loop can end the rest and de-register within the grace.
+#[test]
+fn a_stop_while_a_call_rings_stops_the_ring() {
+    let mut rig = Rig::new();
+    let stop = rig.stop.clone();
+    let _serving = stop.serving();
+    stop.request();
+    while_ringing(&mut rig, |ring, session| {
+        ring.tick(session);
+        assert_eq!(
+            ring.stop_ringing(),
+            Some(crate::vowifi::control::reason::BRIDGE_SHUTDOWN)
+        );
+    });
+    assert!(stop.requested(), "the loop still sees the stop afterwards");
 }
 
 /// The attachment lost while a waiting call rings: the connected call ends,

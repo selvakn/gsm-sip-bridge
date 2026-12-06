@@ -686,6 +686,11 @@ impl super::inbound::RingService for RingLoop<'_, '_> {
             self.defer(e);
         }
         if let Some(p) = self.params {
+            // The agent is stopping: the ringing call ends with the rest, so
+            // the wait returns and the loop can end them and de-register.
+            if p.stop.requested() && self.state.ring_stop.is_none() {
+                self.state.ring_stop = Some(crate::vowifi::control::reason::BRIDGE_SHUTDOWN);
+            }
             super::send_recorded_report_acks(session, p, &mut self.state.reports);
             self.state.service_calls(session, self.link, p);
         }

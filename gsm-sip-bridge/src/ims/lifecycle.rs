@@ -93,6 +93,9 @@ pub enum EndedBy {
     /// (specs/049) — distinct from every other cause so it is diagnosable
     /// after the fact, rather than looking like an ordinary hangup.
     SessionTimerExpired,
+    /// The bridge stopped, or restarted this line's agent, with the call up:
+    /// the agent ends it before de-registering rather than dying under it.
+    Shutdown,
 }
 
 impl EndedBy {
@@ -104,6 +107,7 @@ impl EndedBy {
             EndedBy::RegistrationLost => "registration_lost",
             EndedBy::SetupFailed => "bridge_setup_failed",
             EndedBy::SessionTimerExpired => "session_timer_expired",
+            EndedBy::Shutdown => "bridge_shutdown",
         }
     }
 
@@ -121,6 +125,7 @@ impl EndedBy {
             EndedBy::RegistrationLost => reason::TRANSPORT_ERROR,
             EndedBy::SetupFailed => reason::VETH_LEG_FAILED,
             EndedBy::SessionTimerExpired => reason::SESSION_TIMER_EXPIRED,
+            EndedBy::Shutdown => reason::BRIDGE_SHUTDOWN,
         }
     }
 }
@@ -697,6 +702,7 @@ mod tests {
             EndedBy::Pbx,
             EndedBy::AttachmentLost,
             EndedBy::SessionTimerExpired,
+            EndedBy::Shutdown,
         ] {
             assert_eq!(e.control_reason(), e.as_str(), "{e:?}");
         }

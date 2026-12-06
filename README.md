@@ -94,6 +94,9 @@ username = "bridge-account"
 password = "env:SIP_PASSWORD"
 ```
 
+To run on the host without Docker, there is a sample systemd unit: see
+[Running under systemd](docs/operations.md#running-under-systemd).
+
 Turn on what you need with `[vowifi]`, `[volte]`, `[outbound]` and `[webui]`.
 [`sample_configs/`](sample_configs/README.md) has a ready-made config for each
 common setup, and the [configuration reference](docs/configuration.md) covers

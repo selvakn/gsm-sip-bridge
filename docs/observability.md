@@ -249,6 +249,7 @@ Each time an agent exits, the supervisor saves what the run left behind (#239):
 | What | Where |
 |---|---|
 | Why it exited, and the restart delay | `[supervise] line N: vowifi-ims-agent exited[ (stalled on the modem) \| (AT+CSIM failure) \| (SIM card out of reach)]; restarting in Ns` |
+| That it exited because the bridge is stopping (no restart, no SIM reset or alert; every supervised child says the same) | `[supervise] line N: vowifi-ims-agent exited; the bridge is stopping, not restarting` |
 | The stall watchdog's report, when the watchdog stopped it | `[supervise] line N: watchdog report (run kept in /tmp/ims-agent-N.stall.out): … watchdog: the dispatch loop has made no progress activity=… phase=… stalled_secs=… budget_secs=… last_at_command=… last_at_command_age_secs=…` |
 | The agent's closing error, when the run ended with one | `[supervise] line N: the agent's last error: …` |
 | The run's log, whatever ended it | `/tmp/ims-agent-N.prev.out`, replaced at the next exit |

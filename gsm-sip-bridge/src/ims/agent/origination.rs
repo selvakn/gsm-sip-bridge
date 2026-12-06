@@ -36,7 +36,7 @@ use super::{OUTBOUND_INVITE_TIMEOUT, OUTBOUND_RING_TIMEOUT};
 /// (legitimate, RFC 3261 §9.1) chance of a `200 OK` racing in from before
 /// the CANCEL arrived at the carrier. Short: a carrier that hasn't reacted
 /// to a CANCEL within a few seconds isn't going to.
-const CANCEL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const CANCEL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long to keep retrying a CANCEL that could not be sent (the transport was
 /// momentarily unavailable) before giving up. Generous: an INVITE we could not
@@ -521,6 +521,11 @@ impl PendingOrigination {
         let call_id = self.call_id.clone();
         origination_failed(&mut self.control, &call_id, reason);
         self.stop_early_relay();
+    }
+
+    /// This attempt's `Call-ID`, for a log line.
+    pub(super) fn call_id(&self) -> &str {
+        &self.call_id
     }
 
     /// Whether a CANCEL for this attempt is still outstanding — it must then

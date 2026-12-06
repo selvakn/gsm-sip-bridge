@@ -29,6 +29,76 @@ message naming the `-swu` image. The full image is published on demand, not on
 every release. Build either locally with `make docker-build` or
 `make docker-build-swu`.
 
+## Running under systemd
+
+The Docker Compose stack is the default. To run the bridge on the host
+instead, use the sample unit
+[`etc/systemd/gsm-sip-bridge.service`](../etc/systemd/gsm-sip-bridge.service).
+It runs `gsm-sip-bridge supervise`, the same entry point as the container, and
+does not start Prometheus, Grafana or sqlite-web.
+
+**What the host needs.** The image provides these, so on the host you
+install them yourself:
+
+- The binary, built as in [development.md](development.md) (`make build`).
+  The sample runs `/usr/local/bin/gsm-sip-bridge`; for another location
+  change `ExecStart`. The supervisor runs its subcommands (each line's IMS
+  agent, `volte-cleanup`, the daemon) from the same binary it was started
+  as, so nothing else needs the path; `GSM_SIP_BRIDGE_BIN` overrides it.
+- For VoWiFi: strongSwan's `charon` and `swanctl`, with the configuration
+  from `docker/strongswan/`, and pcscd with the vpcd driver
+  (`/etc/reader.conf.d/vpcd`, see `[vowifi].pcscd` in
+  [configuration.md](configuration.md)). The runtime stage at the end of
+  `docker/Dockerfile` lists where each file goes.
+- `iproute2` (`ip netns`, `ip xfrm`, `ip link`), and ModemManager kept off
+  the modems (see
+  [ModemManager interfering with AT sessions](#modemmanager-interfering-with-at-sessions)).
+
+**Install.**
+
+```
+sudo install -D -m 644 etc/systemd/gsm-sip-bridge.service /etc/systemd/system/gsm-sip-bridge.service
+sudo install -D -m 600 .env.example /etc/gsm-sip-bridge/env    # then set the secrets
+sudo install -D -m 644 config.toml.example /etc/gsm-sip-bridge/config.toml
+sudo systemctl daemon-reload
+sudo systemctl enable --now gsm-sip-bridge
+```
+
+`/etc/gsm-sip-bridge/env` holds the secrets in `.env.example`'s `KEY=value`
+form; `config.toml` refers to them as `env:VAR_NAME`. Keep secrets there, not
+in the unit's `Environment=` lines: the unit is readable by every user on the
+host. The store goes to `/var/lib/gsm-sip-bridge/store.db`, which the unit
+creates; `config.toml.example` points `[sms].db_path` at `/data/store.db`,
+the Docker volume, so change it or remove it.
+
+**Logs.** The supervisor logs to the journal (`journalctl -u
+gsm-sip-bridge`). Each line's IMS agent logs to `/tmp/ims-agent-N.out` and
+charon to `/tmp/charon.log`, as in the container. Set `RUST_LOG` in the unit,
+or in a drop-in, to change what is logged.
+
+**Stopping.** Keep `KillMode=mixed` and `TimeoutStopSec=180` from the sample.
+With `mixed` only the supervisor gets the `SIGTERM`, and it stops its
+children in order: each line's IMS agent ends its calls and de-registers
+while its tunnel is still up, then each IKE_SA is terminated, then charon and
+the rest. systemd's default, `control-group`, sends every process the
+`SIGTERM` at once. The supervisor then logs, in the same second,
+
+```
+[supervise] teardown: could not release IKE_SA ims0: ...: Connection reset by peer
+```
+
+the agents' logs end without `de-registered`, and the carrier keeps the old
+registration and IKE_SA until they expire. `TimeoutStopSec` must stay above
+the longest stop the supervisor can take, 164 s (its 130 s teardown
+budget, sized so that the default 8 lines' device deletes and IKE_SA
+terminates fit in it even when each runs to its timeout, plus up to 16 s
+for the IMS agents, 13 s for the daemon's drain and 5 s for the SIP agent,
+which a large deployment cannot use up), as
+`stop_grace_period` does in
+`docker-compose.yml`. A test pins both settings.
+
+**Updating.** Replace the binary, then `sudo systemctl restart gsm-sip-bridge`.
+
 ## CLI Card Management
 
 The `card` subcommands talk to the running daemon over its control socket (default: `/tmp/gsm-sip-bridge.sock`). The daemon must be running.
@@ -667,16 +737,26 @@ container's leftover mount namespace was reaped on its own, typically ~2.5
 minutes later.
 
 **Since specs/041-shutdown-resource-cleanup, a graceful stop deletes the
-device explicitly** — waiting for every child to exit, terminating each
-line's IKE_SA, flushing this deployment's own XFRM state, then `ip link del`
-on the tunnel interface and the veth pair before deleting the namespace (see
-`supervise::shutdown` and the log markers below). Restarting after a normal
+device explicitly** — stopping each line's IMS agent first (it ends its
+calls with a `BYE` and de-registers through the tunnel, logging
+`de-registered`, or a warning saying why the binding is left to expire;
+when the network challenges the de-REGISTER, as T2 does, the SIM answers it
+first, logged as `the network challenged the de-registration`; an outbound
+call still being placed is cancelled, and an answer that crosses the CANCEL
+is still acknowledged and hung up before the de-REGISTER; the agent gets
+15 s for all of it, and the supervisor waits for the agents together, up to
+16 s, whatever the size of the deployment), terminating each line's IKE_SA, waiting for every other child to exit,
+flushing this deployment's own XFRM state, then `ip link del` on the tunnel
+interface and the veth pair before deleting the namespace, and last waiting
+for the circuit-switched daemon's drain (up to 13 s) and the SIP agent (up
+to 5 s), which, like the agents' wait, a large deployment cannot cut short
+(see `supervise::shutdown` and the log markers below). Restarting after a normal
 `docker compose stop`/`restart` should no longer show this at all; if it
 does, something in that sequence did not complete, and where to look depends
 on how the previous run ended:
 
 - **The previous run's stop is still in progress.** `stop_grace_period` in
-  `docker-compose.yml` (60s by default) should be long enough; if the
+  `docker-compose.yml` (180s) should be long enough; if the
   supervisor's log shows `[supervise] teardown: out of time, skipping ...`,
   the stop allowance ran out mid-teardown and the fallback prioritised
   releasing devices over waiting — check what it reported it could not

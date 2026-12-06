@@ -386,6 +386,7 @@ pub fn start(
                         if let Some(entry) = state.volte_lines.iter_mut().find(|l| l.index == idx) {
                             entry.carrier_agent_handles.push(handle.clone());
                         }
+                        let watching = state.watched_exits.watch();
                         drop(state);
                         drop(guard);
                         // Poll is_alive() rather than block on wait(): a real
@@ -436,7 +437,19 @@ pub fn start(
                             );
                             signalled = true;
                         }
-                        println!("[supervise] volte line {idx}: volte-carrier-agent exited; restarting in 15s");
+                        let stop = super::orchestrate::stopping(&shutting_down, None);
+                        println!(
+                            "{}",
+                            super::orchestrate::exit_line(
+                                &format!("volte line {idx}: volte-carrier-agent"),
+                                stop,
+                                Duration::from_secs(15)
+                            )
+                        );
+                        drop(watching);
+                        if stop {
+                            return;
+                        }
                     }
                     Err(e) => {
                         drop(guard);
@@ -471,7 +484,11 @@ pub fn start(
             ])) {
                 Ok(handle) => {
                     let handle = std::sync::Arc::new(handle);
-                    started.lock().unwrap().volte_bridge_supervisor = Some(handle.clone());
+                    let watching = {
+                        let mut state = started.lock().unwrap();
+                        state.volte_bridge_supervisor = Some(handle.clone());
+                        state.watched_exits.watch()
+                    };
                     drop(guard);
                     // See the volte-carrier-agent loop above: poll is_alive(),
                     // don't block on wait(), so this handle (which the shutdown
@@ -480,7 +497,19 @@ pub fn start(
                     while runner.is_alive(&handle) {
                         runner.sleep(Duration::from_secs(1));
                     }
-                    println!("[supervise] volte-bridge exited; restarting in 15s");
+                    let stop = super::orchestrate::stopping(&shutting_down, None);
+                    println!(
+                        "{}",
+                        super::orchestrate::exit_line(
+                            "volte-bridge",
+                            stop,
+                            Duration::from_secs(15)
+                        )
+                    );
+                    drop(watching);
+                    if stop {
+                        return;
+                    }
                 }
                 Err(e) => {
                     drop(guard);
