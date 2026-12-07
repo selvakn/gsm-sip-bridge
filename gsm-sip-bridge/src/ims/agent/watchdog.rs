@@ -201,7 +201,7 @@ impl Phase {
             // Modem open + a full initial registration, which is renewal's work
             // plus PLMN derivation and the SIM's SMS counter. See
             // `startup_budget_covers_a_registration_after_plmn_derivation`.
-            Phase::Startup => Duration::from_secs(630),
+            Phase::Startup => Duration::from_secs(640),
             // One OPTIONS round trip plus a reconnect attempt.
             Phase::GmProbe => Duration::from_secs(30),
             // See `derived_renewal_worst_case`: 465 s since modem AKA got
@@ -747,9 +747,10 @@ mod tests {
         // EF_AD and READ BINARY with its wrong-`Le` retry, then the `AT+COPS?`
         // fallback.
         let plmn = crate::modules::at_commander::DEFAULT_OPEN_BOUND + at * (1 + 1 + 3 + 1);
-        // The line's first registration also reads the SIM's SMS counter:
-        // SELECT EF_SMSS and READ BINARY with its wrong-`Le` retry.
-        let sms_counter = at * (1 + 2);
+        // The line's first registration also reads the SIM's SMS counter: the
+        // USIM selected afresh (two selects, #254), then SELECT EF_SMSS and
+        // READ BINARY with its wrong-`Le` retry.
+        let sms_counter = at * (2 + 1 + 2);
         let worst = derived_renewal_worst_case() + plmn + sms_counter;
         let budget = Phase::Startup
             .budget()
