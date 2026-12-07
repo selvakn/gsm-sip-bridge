@@ -36,14 +36,14 @@ dependencies = [
 
 [[package]]
 name = "amr-safe"
-version = "8.26.0"
+version = "8.27.0"
 dependencies = [
  "amr-sys",
 ]
 
 [[package]]
 name = "amr-sys"
-version = "8.26.0"
+version = "8.27.0"
 dependencies = [
  "pkg-config",
 ]
@@ -222,7 +222,7 @@ dependencies = [
  "regex",
  "rustc-hash",
  "shlex",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -715,7 +715,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "gsm-sip-bridge"
-version = "8.26.0"
+version = "8.27.0"
 dependencies = [
  "alsa",
  "amr-safe",
@@ -1475,7 +1475,7 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
 name = "pjsua-safe"
-version = "8.26.0"
+version = "8.27.0"
 dependencies = [
  "libc",
  "pjsua-sys",
@@ -1484,7 +1484,7 @@ dependencies = [
 
 [[package]]
 name = "pjsua-sys"
-version = "8.26.0"
+version = "8.27.0"
 dependencies = [
  "bindgen",
  "pkg-config",
@@ -1967,9 +1967,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -2078,7 +2078,7 @@ checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
 name = "siptest"
-version = "8.26.0"
+version = "8.27.0"
 dependencies = [
  "axum",
  "clap",
