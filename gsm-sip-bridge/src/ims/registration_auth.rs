@@ -8,8 +8,8 @@
 //! each pass and does everything else itself, which keeps one reader on the Gm
 //! connection and one owner of the registration.
 //!
-//! A card-reader line also checks, on the same kind of thread, whether a SIM
-//! it lost touch with is back ([`CardCheck`], #233).
+//! A line also checks, on the same kind of thread, whether a SIM it lost touch
+//! with is back ([`CardCheck`]; #233 for a card reader, specs/170 for a modem).
 
 use crate::error::{BridgeError, BridgeResult};
 use crate::ims::sip_client::{extract_challenge, parse_digest_challenge, DigestChallenge};
@@ -22,15 +22,15 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// How long a modem line's challenge may wait for the SIM before the attempt
-/// is abandoned and the registration falls back to a full one. Generous: a
-/// modem that is busy with something else can keep the serial line for a
-/// while. A card-reader line's challenge has its own, shorter deadline
-/// ([`CardTiming`]).
+/// The bound on a single attempt started by [`Reauthentication::spawn`]: the
+/// de-registration on stop, which also stops waiting at its own, much shorter
+/// budget. Generous: a modem that is busy with something else can keep the
+/// serial line for a while. A refresh's challenge has its own, shorter
+/// deadline on every line ([`CardTiming`], specs/170).
 pub(crate) const WORK_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// How long a card-reader line keeps putting the same challenge to a SIM it
-/// cannot reach (#233, research D2). Well inside the network's wait for the
+/// How long a line keeps putting the same challenge to a SIM it cannot reach
+/// (#233, research D2; a modem line too since specs/170). Well inside the network's wait for the
 /// answer (the registrar's reg-await-auth timer, TS 24.229 §5.4.1.2.1), so an
 /// answer found late in the window is still accepted.
 pub(crate) const CARD_RETRY_WINDOW: Duration = Duration::from_secs(30);
@@ -52,7 +52,7 @@ pub(crate) const CARD_ATTEMPT_BOUND: Duration = Duration::from_secs(15);
 /// card's wait short without polling the reader constantly.
 pub(crate) const CARD_CHECK_MAX_BACKOFF: Duration = Duration::from_secs(60);
 
-/// How a card-reader line deals with a SIM it cannot reach (#233). Held by the
+/// How a line deals with a SIM it cannot reach (#233, specs/170). Held by the
 /// agent's `ReauthEnv`; the tests shorten it. Not operator-configurable.
 #[derive(Clone, Debug)]
 pub(crate) struct CardTiming {
@@ -140,8 +140,9 @@ pub(crate) struct SimWorker<T> {
 /// A running (or finished) answer to one challenge.
 pub(crate) type Reauthentication = SimWorker<Answer>;
 
-/// A running (or finished) check that a card-reader line's SIM can be reached:
-/// opening it reads its IMSI, and nothing more. No AKA, no network traffic.
+/// A running (or finished) check that a line's SIM can be reached: opening it
+/// reads its IMSI (and on a modem line asks whether the SIM is ready), and
+/// nothing more. No AKA, no network traffic.
 pub(crate) type CardCheck = SimWorker<()>;
 
 /// Sets its flag when dropped: at the end of the worker thread, including when
@@ -220,8 +221,8 @@ impl<T> Drop for SimWorker<T> {
 impl Reauthentication {
     /// Starts answering `job` on a thread of its own, with one attempt and
     /// [`WORK_TIMEOUT`] to finish it. `open` yields the SIM; in production it
-    /// is [`open_card`](crate::ims::open_card) (through the agent's
-    /// `ReauthEnv`), a test supplies one that does not need hardware.
+    /// is [`open_card`](crate::ims::open_card), for the de-registration on
+    /// stop. A test supplies one that does not need hardware.
     pub(crate) fn spawn<F>(job: ChallengeJob, open: F) -> Self
     where
         F: FnOnce(&ImsRegisterConfig) -> BridgeResult<OpenedCard> + Send + 'static,
@@ -235,13 +236,15 @@ impl Reauthentication {
 }
 
 impl Reauthentication {
-    /// A card-reader line's answer to `job` (#233). While the card cannot be
-    /// reached, the same challenge is put to it again every `retry_interval`
-    /// for `retry_window`. The network is still waiting for the answer
-    /// meanwhile, and asking again is safe: pcscd reports a reset before the
-    /// command reaches the card, and a card that did answer before the link
-    /// dropped now reports a sequence mismatch, which the line resynchronises
-    /// as usual.
+    /// A line's answer to `job` (#233, specs/170). While the SIM cannot be
+    /// reached ([`BridgeError::is_sim_out_of_reach`]: a card-reader line's
+    /// card, or a modem line's modem or its SIM), the same challenge is put to
+    /// it again every `retry_interval` for `retry_window`. The network is
+    /// still waiting for the answer meanwhile, and asking again is safe:
+    /// pcscd reports a reset before the command reaches the card, a modem
+    /// that is missing or out of step never received the command, and a SIM
+    /// that did answer before the link dropped now reports a sequence
+    /// mismatch, which the line resynchronises as usual.
     ///
     /// Each attempt opens the card afresh and releases it before the pause.
     /// The attempts run one after the other: a command stuck inside the card
@@ -263,7 +266,7 @@ impl Reauthentication {
                 loop {
                     match answer_once(&job, &open, cancelled, &challenge) {
                         Err(e)
-                            if e.is_card_unreachable()
+                            if e.is_sim_out_of_reach()
                                 && !cancelled.load(Ordering::SeqCst)
                                 && Instant::now() + timing.retry_interval < window_end =>
                         {
@@ -485,6 +488,20 @@ pub(crate) mod gated {
         replies: Vec<String>,
         delay: Duration,
     ) -> Opener {
+        sim_when(reachable, |_| scripted::reset_error(), replies, delay)
+    }
+
+    /// A SIM whose `n`th opening (from 0) fails with `unreachable(n)` until
+    /// `reachable(n)` holds, then answers `replies` in turn. A modem line's
+    /// SIM is this with a modem failure (specs/170): mocked because CI has no
+    /// modem; the real serial error typing is tested in
+    /// `modules::at_commander`.
+    pub(crate) fn sim_when(
+        reachable: impl Fn(usize) -> bool + Send + Sync + 'static,
+        unreachable: fn(usize) -> BridgeError,
+        replies: Vec<String>,
+        delay: Duration,
+    ) -> Opener {
         let script = Arc::new(Mutex::new(replies));
         let opens = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&opens);
@@ -493,7 +510,7 @@ pub(crate) mod gated {
             if reachable(n) {
                 Ok(scripted::Sim::opened(&script, delay))
             } else {
-                Err(scripted::reset_error())
+                Err(unreachable(n))
             }
         };
         (Box::new(open), opens)
@@ -502,6 +519,16 @@ pub(crate) mod gated {
     /// A card that is out of reach for its first `failures` openings.
     pub(crate) fn card_after(failures: usize, replies: Vec<String>, delay: Duration) -> Opener {
         card_when(move |n| n >= failures, replies, delay)
+    }
+
+    /// A modem SIM whose first `failures` openings fail with `unreachable(n)`.
+    pub(crate) fn modem_after(
+        failures: usize,
+        unreachable: fn(usize) -> BridgeError,
+        replies: Vec<String>,
+        delay: Duration,
+    ) -> Opener {
+        sim_when(move |n| n >= failures, unreachable, replies, delay)
     }
 }
 

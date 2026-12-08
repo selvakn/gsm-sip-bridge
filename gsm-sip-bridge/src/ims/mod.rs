@@ -1275,9 +1275,67 @@ pub(crate) fn log_aka_timings(
 
 /// Opens the line's SIM, whichever way it is reached. On a modem line it also
 /// selects the USIM; a card-reader line selects inside each AKA instead (see
-/// [`OpenedCard`]). The initial registration and a background
-/// re-authentication both start here.
+/// [`OpenedCard`]). The initial registration and the de-registration on stop
+/// start here; a refresh's re-authentication uses [`open_card_for_reauth`].
+///
+/// A modem's port is opened waiting out another holder for up to
+/// [`MODEM_OPEN_MAX_WAIT`] (and a missing node with it).
 pub(crate) fn open_card(cfg: &ImsRegisterConfig) -> BridgeResult<OpenedCard> {
+    open_card_with(cfg, || {
+        open_modem_waiting(
+            &cfg.modem_port.to_string_lossy(),
+            MODEM_OPEN_MAX_WAIT,
+            MODEM_OPEN_RETRY_INTERVAL,
+            || AtCommander::open(&cfg.modem_port),
+            |e: &BridgeError| !e.is_port_out_of_step(),
+            std::time::Instant::now,
+            std::thread::sleep,
+        )
+    })
+}
+
+/// [`open_card`] for a refresh's re-authentication, which runs off the
+/// dispatch loop and does its own waiting (specs/170): the same challenge is
+/// put to the SIM again every few seconds while it is out of reach, and the
+/// line then checks it on a backoff. So a modem's port is opened once, with
+/// no wait of its own, and a modem that answers but whose SIM is not ready yet
+/// (typically for a few seconds after the modem was re-attached) is
+/// [`BridgeError::SimNotReady`], out of reach like a missing port. A
+/// card-reader line opens its card exactly as [`open_card`] does.
+pub(crate) fn open_card_for_reauth(cfg: &ImsRegisterConfig) -> BridgeResult<OpenedCard> {
+    open_card_with(cfg, || {
+        let mut at = AtCommander::open(&cfg.modem_port)?;
+        require_sim_ready(&mut at)?;
+        Ok(at)
+    })
+}
+
+/// `Err(SimNotReady)` unless the modem reports its SIM ready (`AT+CPIN?` is
+/// `READY`). An error reply to the query (`+CME ERROR: 10`, SIM not inserted;
+/// `14`, SIM busy) is the SIM not being ready too. A failure to talk to the
+/// modem at all keeps its own error.
+fn require_sim_ready(at: &mut AtCommander) -> BridgeResult<()> {
+    let status = match at.send_command("AT+CPIN?")? {
+        crate::modules::at_commander::AtResponse::Ok(lines) => lines
+            .iter()
+            .find_map(|l| l.strip_prefix("+CPIN:").map(|s| s.trim().to_string()))
+            .unwrap_or_else(|| "no status in the reply".to_string()),
+        crate::modules::at_commander::AtResponse::Error(e)
+        | crate::modules::at_commander::AtResponse::CmeError(_, e) => e,
+    };
+    if status == "READY" {
+        return Ok(());
+    }
+    Err(BridgeError::SimNotReady(format!(
+        "the modem's SIM is not ready: {status}"
+    )))
+}
+
+/// [`open_card`]'s body, with the modem line's port opened by `open_modem`.
+fn open_card_with(
+    cfg: &ImsRegisterConfig,
+    open_modem: impl FnOnce() -> BridgeResult<AtCommander>,
+) -> BridgeResult<OpenedCard> {
     let started = std::time::Instant::now();
     // A pcsc_reader line's SIM sits in a real PC/SC reader, not the modem at
     // `modem_port` (specs/023-omnikey-pcsc-vowifi). Only one `AtCommander` is
@@ -1307,15 +1365,7 @@ pub(crate) fn open_card(cfg: &ImsRegisterConfig) -> BridgeResult<OpenedCard> {
         reader_aid = Some(reader.aid().to_vec());
         card = Box::new(reader);
     } else {
-        let mut at = open_modem_waiting(
-            &cfg.modem_port.to_string_lossy(),
-            MODEM_OPEN_MAX_WAIT,
-            MODEM_OPEN_RETRY_INTERVAL,
-            || AtCommander::open(&cfg.modem_port),
-            |e: &BridgeError| !e.is_port_out_of_step(),
-            std::time::Instant::now,
-            std::thread::sleep,
-        )?;
+        let mut at = open_modem()?;
         imsi = match &cfg.imsi {
             Some(imsi) => imsi.clone(),
             None => at.query_imsi()?,
@@ -3020,5 +3070,47 @@ mod tests {
         // A new registration that negotiated different offers replaces it.
         let fresh = test_session_with_sa(None, addr, Some("v2"));
         assert_eq!(fresh.security_verify(), Some("v2"));
+    }
+
+    // --- specs/170: a modem whose SIM is not ready is out of reach ----------
+
+    /// A commander over a scripted modem that answers `AT+CPIN?` with `reply`.
+    /// A socket stands in for the serial port, which CI does not have; the
+    /// commander, its worker and its sync are the real ones.
+    fn modem_answering_cpin(reply: &'static str) -> AtCommander {
+        use crate::modules::at_worker::test_modem;
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        ours.set_read_timeout(Some(std::time::Duration::from_millis(500)))
+            .expect("read timeout");
+        test_modem::spawn(
+            theirs,
+            test_modem::Script::default().reply("AT+CPIN?", std::time::Duration::ZERO, reply),
+        );
+        AtCommander::start_for_test(ours, std::time::Duration::from_secs(2)).expect("open")
+    }
+
+    #[test]
+    fn a_ready_sim_passes_the_check() {
+        let mut at = modem_answering_cpin("\r\n+CPIN: READY\r\n\r\nOK\r\n");
+        require_sim_ready(&mut at).expect("ready");
+    }
+
+    #[test]
+    fn a_sim_that_is_not_ready_is_out_of_reach() {
+        for (reply, status) in [
+            ("\r\n+CPIN: SIM PIN\r\n\r\nOK\r\n", "SIM PIN"),
+            ("\r\n+CME ERROR: 14\r\n", "14"),
+            ("\r\n+CME ERROR: 10\r\n", "10"),
+            ("\r\nERROR\r\n", "ERROR"),
+        ] {
+            let mut at = modem_answering_cpin(reply);
+            let e = require_sim_ready(&mut at).expect_err(reply);
+            assert!(matches!(e, BridgeError::SimNotReady(_)), "{reply}: {e:?}");
+            assert!(e.is_sim_out_of_reach(), "{reply}");
+            assert_eq!(
+                e.to_string(),
+                format!("discovery error: the modem's SIM is not ready: {status}")
+            );
+        }
     }
 }

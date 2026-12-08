@@ -1318,13 +1318,16 @@ pub(crate) fn serve_inbound(p: InboundParams) -> BridgeResult<()> {
     // Every way out of the loop, a stop included, ends the registration
     // through the loop's own queue: the client reader is still running and
     // would take the answer from under a direct read.
-    // A challenge is answered by the SIM, opened the way a challenged
-    // refresh opens it.
+    // A challenge is answered by the SIM, opened the way a registration
+    // opens it: one attempt within the stop's budget, which waits out another
+    // holder of a modem's port (specs/170 keeps the refresh's own opener,
+    // which does not, for the refresh).
+    let open_card: registration_refresh::OpenCard = Arc::new(crate::ims::open_card);
     stop::deregister(
         &mut session,
         &inbound,
         reg_cfg,
-        &registration_refresh::ReauthEnv::default().open_card,
+        &open_card,
         stop.within(stop::DEREGISTER_BUDGET),
     );
     session.cleanup();

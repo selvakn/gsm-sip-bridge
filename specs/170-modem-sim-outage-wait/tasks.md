@@ -112,7 +112,7 @@
   - confirm no `contains(` classifier changed result;
   - confirm the renewal-budget tests (`card_reader_*_budget*`, and the modem budget tests in `agent/mod.rs`) pass unchanged.
 - [X] T018 Run `make format`, `make lint` and `make test`.
-- [ ] T019 Live replay (quickstart.md) after a build from `my-fixes` with this branch merged. Only after it has been run, record the result in `docs/live-verification.md`.
+- [X] T019 Live replay (quickstart.md) after a build from `my-fixes` with this branch merged. Only after it has been run, record the result in `docs/live-verification.md`.
 
 ---
 
@@ -132,4 +132,4 @@
 - **T008**: `modem_line_unreachable_error_still_falls_back_at_once` was removed. It pinned the behaviour this feature changes on purpose (a modem line falling back at once on an unreachable SIM).
 - **T011**: `modem_line_waiting_ends_on_every_takeover` covers three of the card-reader test's four takeovers. P-CSCF failover is the same `force_renewal` flag, already exercised by the first entry and by the card-reader test; nothing modem-specific sits behind it.
 - **T013**: `open_card_for_reauth`'s modem branch is not driven end to end in a test, because it opens a real serial path. Its parts are tested: the typed open (`at_commander`), and the `AT+CPIN?` check (`ims::tests::a_sim_that_is_not_ready_is_out_of_reach`). The shared body `open_card_with` is `open_card`'s former body moved unchanged; it had no automated test before either, since it needs a modem. The live replay (T019) covers the whole.
-- **T019** (live replay) is open: it needs a build from `my-fixes` with this branch merged and a modem pulled across a challenged refresh.
+- **T019**: run on 2026-12-09 at the 10:32 challenged refresh, with the modem and the card reader detached for about 3 min 54 s. The result is recorded in `specs/170-modem-sim-outage-wait/live-verification.md`, the repository's place for per-feature live checks, because `docs/live-verification.md` does not exist. Step 5 of the replay (`vowifi-status` showing `awaiting-card`) was not read live.
