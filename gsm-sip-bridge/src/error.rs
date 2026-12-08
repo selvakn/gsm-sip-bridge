@@ -65,6 +65,33 @@ pub enum BridgeError {
     /// [`BridgeError::is_port_open_stalled`].
     #[error("discovery error: AT command timeout: {0}")]
     PortOpenStalled(String),
+    /// A modem AT port whose device node does not exist (`ENOENT`): the modem
+    /// is unplugged, or its USB interface is being re-enumerated
+    /// (specs/170). Built only by `AtCommander::open_session_deciding`.
+    ///
+    /// Recognise it with [`BridgeError::is_sim_out_of_reach`], never by its
+    /// text. The text is exactly that of the `Discovery` error it replaces
+    /// (`failed to open serial <port>: No such file or directory`), so
+    /// `supervise::agent_exit` and every other text classifier read it as
+    /// before, and the open-retry loops still wait it out at registration.
+    #[error("discovery error: {0}")]
+    PortMissing(String),
+    /// A modem AT port held by another process: its `flock` or `TIOCEXCL`
+    /// could not be taken (specs/170). Built only by
+    /// `AtCommander::open_session_deciding`. The text is exactly that of the
+    /// `Discovery` error it replaces, and the open-retry loops still wait it
+    /// out (`vowifi-usim-bridge` mid-EAP holds the port for seconds).
+    #[error("discovery error: {0}")]
+    PortBusy(String),
+    /// A modem whose port answers but whose SIM is not ready: `AT+CPIN?`
+    /// reports anything but `READY`, or answers with an error (SIM busy or
+    /// not inserted, typically for a few seconds after the modem has been
+    /// re-attached). Built only by `ims::open_card_for_reauth`, the
+    /// background opener of a refresh's re-authentication (specs/170), so
+    /// the initial registration and `AT+CSIM failed`, which the supervisor
+    /// counts as a SIM fault, are unchanged.
+    #[error("discovery error: {0}")]
+    SimNotReady(String),
     /// An I/O failure that is not attributable to a more specific subsystem.
     ///
     /// This variant exists because `From<std::io::Error>` used to map *every*
@@ -113,6 +140,28 @@ impl BridgeError {
     /// (#239), as opposed to one that opened but failed its sync.
     pub fn is_port_open_stalled(&self) -> bool {
         matches!(self, BridgeError::PortOpenStalled(_))
+    }
+
+    /// Whether the line's SIM could not be reached at all, on either kind of
+    /// line (specs/170): a card-reader SIM that is unreachable (#233), or a
+    /// modem whose port is missing, busy, stalled on open or out of step, or
+    /// whose SIM is not ready. An answer from the SIM itself, and a reply out
+    /// of step on a channel that was in step, are not.
+    ///
+    /// A challenged refresh that meets it keeps the registration and waits
+    /// for the SIM. On a card-reader line it is true for exactly the errors
+    /// [`BridgeError::is_card_unreachable`] is true for, because a reader's
+    /// SIM access never opens a serial port.
+    pub fn is_sim_out_of_reach(&self) -> bool {
+        matches!(
+            self,
+            BridgeError::CardUnreachable(_)
+                | BridgeError::PortMissing(_)
+                | BridgeError::PortBusy(_)
+                | BridgeError::PortOpenStalled(_)
+                | BridgeError::PortOutOfStep(_)
+                | BridgeError::SimNotReady(_)
+        )
     }
 }
 
@@ -190,6 +239,85 @@ mod tests {
         ));
         // `modules/worker.rs` and `bin/gsm_echo.rs` test exactly this.
         assert!(e.to_string().contains("timeout"));
+    }
+
+    /// specs/170: a modem whose port is missing or busy, or whose SIM is not
+    /// ready, is out of reach like a card-reader SIM, and nothing else is.
+    #[test]
+    fn a_sim_out_of_reach_is_told_by_type_on_either_kind_of_line() {
+        let out_of_reach = [
+            BridgeError::CardUnreachable("x".into()),
+            BridgeError::PortMissing("x".into()),
+            BridgeError::PortBusy("x".into()),
+            BridgeError::PortOpenStalled("x".into()),
+            BridgeError::PortOutOfStep("x".into()),
+            BridgeError::SimNotReady("x".into()),
+        ];
+        for e in &out_of_reach {
+            assert!(e.is_sim_out_of_reach(), "{e:?}");
+        }
+        for e in [
+            BridgeError::Discovery("failed to open serial /dev/ttyUSB0: x".into()),
+            BridgeError::Ims("AT+CSIM failed: 0".into()),
+            BridgeError::Ims("unexpected +CSIM reply: []".into()),
+            BridgeError::Ims("SIM card unreachable: x".into()),
+        ] {
+            assert!(!e.is_sim_out_of_reach(), "{e:?}");
+        }
+    }
+
+    /// specs/170: the card-reader-only predicates do not see a modem's
+    /// failures, and the open-retry loops still wait out a missing or busy
+    /// port (they decline only a port that is out of step).
+    #[test]
+    fn modem_out_of_reach_is_neither_card_unreachable_nor_out_of_step() {
+        for e in [
+            BridgeError::PortMissing("x".into()),
+            BridgeError::PortBusy("x".into()),
+            BridgeError::SimNotReady("x".into()),
+        ] {
+            assert!(!e.is_card_unreachable(), "{e:?}");
+            assert!(!e.is_port_out_of_step(), "{e:?}");
+        }
+    }
+
+    /// specs/170: a missing or busy port reads exactly as the `Discovery` it
+    /// replaces to every text classifier, and a SIM that is not ready reads
+    /// as neither an authentication failure, a timeout nor a SIM fault.
+    #[test]
+    fn modem_out_of_reach_reads_as_before_to_every_classifier() {
+        use crate::ims::session::map_registration_error;
+        let missing = "failed to open serial /dev/ttyUSB0: No such file or directory";
+        let busy =
+            "failed to open serial /dev/ttyUSB0: Unable to acquire exclusive lock on serial port";
+        for (typed, untyped) in [
+            (
+                BridgeError::PortMissing(missing.into()),
+                BridgeError::Discovery(missing.into()),
+            ),
+            (
+                BridgeError::PortBusy(busy.into()),
+                BridgeError::Discovery(busy.into()),
+            ),
+        ] {
+            assert_eq!(typed.to_string(), untyped.to_string());
+            assert_eq!(
+                map_registration_error(&typed),
+                map_registration_error(&untyped)
+            );
+        }
+        let not_ready = BridgeError::SimNotReady("the modem's SIM is not ready: SIM busy".into());
+        assert_eq!(
+            not_ready.to_string(),
+            "discovery error: the modem's SIM is not ready: SIM busy"
+        );
+        assert_eq!(
+            map_registration_error(&not_ready),
+            map_registration_error(&BridgeError::Discovery("x".into()))
+        );
+        assert!(!crate::supervise::sim_recovery::has_csim_failure(
+            &not_ready.to_string()
+        ));
     }
 
     /// A genuine config parse failure still reports as one.

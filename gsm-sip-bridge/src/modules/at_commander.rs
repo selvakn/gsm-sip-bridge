@@ -127,7 +127,90 @@ fn outstanding_opens() -> std::sync::MutexGuard<'static, Vec<OpenAttempt>> {
     OUTSTANDING_OPENS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-type OpenResult = Result<Box<dyn crate::modules::at_worker::AtPort>, String>;
+type OpenResult = Result<Box<dyn crate::modules::at_worker::AtPort>, OpenFailure>;
+
+/// Why a device open failed, kept past the opener so the port's absence and
+/// another holder's lock become typed errors (specs/170). `text` is the
+/// opener's own message, which the error's text carries as before.
+#[derive(Debug)]
+pub(crate) struct OpenFailure {
+    kind: OpenFailureKind,
+    text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenFailureKind {
+    /// The device node does not exist (`ENOENT`).
+    Missing,
+    /// Another process holds the port (`flock` or `TIOCEXCL`).
+    Busy,
+    /// Anything else.
+    Other,
+}
+
+impl OpenFailure {
+    #[cfg(test)]
+    pub(crate) fn missing(text: &str) -> Self {
+        Self {
+            kind: OpenFailureKind::Missing,
+            text: text.into(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn busy(text: &str) -> Self {
+        Self {
+            kind: OpenFailureKind::Busy,
+            text: text.into(),
+        }
+    }
+
+    /// The error for a failed open of `label`, in the words the untyped error
+    /// always had (`supervise::agent_exit` reads `failed to open serial`).
+    fn into_error(self, label: &str) -> BridgeError {
+        let text = format!("failed to open serial {label}: {}", self.text);
+        match self.kind {
+            OpenFailureKind::Missing => BridgeError::PortMissing(text),
+            OpenFailureKind::Busy => BridgeError::PortBusy(text),
+            OpenFailureKind::Other => BridgeError::Discovery(text),
+        }
+    }
+}
+
+impl From<serialport::Error> for OpenFailure {
+    /// `serialport` 4 reports a missing node as `Io(NotFound)` and a port
+    /// held by another process (its `flock`, or `EBUSY` from `TIOCEXCL`) as
+    /// `NoDevice`.
+    fn from(e: serialport::Error) -> Self {
+        let kind = match e.kind() {
+            serialport::ErrorKind::Io(std::io::ErrorKind::NotFound) => OpenFailureKind::Missing,
+            serialport::ErrorKind::NoDevice => OpenFailureKind::Busy,
+            _ => OpenFailureKind::Other,
+        };
+        Self {
+            kind,
+            text: e.to_string(),
+        }
+    }
+}
+
+impl From<&str> for OpenFailure {
+    fn from(text: &str) -> Self {
+        Self {
+            kind: OpenFailureKind::Other,
+            text: text.into(),
+        }
+    }
+}
+
+impl From<String> for OpenFailure {
+    fn from(text: String) -> Self {
+        Self {
+            kind: OpenFailureKind::Other,
+            text,
+        }
+    }
+}
 
 /// Who has an open's result. The caller's timeout decision and the thread's
 /// delivery both happen under [`OpenSlot::handoff`], so a port either reaches a
@@ -482,7 +565,7 @@ impl AtCommander {
                 .timeout(timeout)
                 .open()
                 .map(|port| Box::new(port) as Box<dyn crate::modules::at_worker::AtPort>)
-                .map_err(|e| e.to_string())
+                .map_err(OpenFailure::from)
         })
     }
 
@@ -586,8 +669,7 @@ impl AtCommander {
             }
         };
         drop(handoff);
-        let port = result
-            .map_err(|e| BridgeError::Discovery(format!("failed to open serial {label}: {e}")))?;
+        let port = result.map_err(|e| e.into_error(&label))?;
         Ok(crate::modules::at_worker::Session::new(
             port, timeout, label,
         ))
@@ -1714,7 +1796,7 @@ mod tests {
 
     use crate::modules::at_worker::AtPort;
 
-    type Opened = Result<Box<dyn AtPort>, String>;
+    type Opened = OpenResult;
 
     /// A port path of this test's own: the record of outstanding opens is
     /// process-wide, and tests run in parallel.
@@ -1842,6 +1924,74 @@ mod tests {
             )
         );
         assert!(!is_outstanding(&path));
+    }
+
+    /// specs/170: a missing node and another holder's lock are typed, with
+    /// the text the untyped error had, and any other failure stays untyped.
+    #[test]
+    fn a_missing_or_busy_port_is_typed_and_keeps_its_text() {
+        let path = test_port("typed");
+        let missing = "No such file or directory";
+        let busy = "Unable to acquire exclusive lock on serial port";
+        let Err(e) = AtCommander::open_session_with(&path, Duration::from_millis(100), move || {
+            Err(OpenFailure::missing(missing))
+        }) else {
+            panic!("a failed open must fail");
+        };
+        assert!(matches!(e, BridgeError::PortMissing(_)), "{e:?}");
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "discovery error: failed to open serial {}: {missing}",
+                path.display()
+            )
+        );
+        let Err(e) = AtCommander::open_session_with(&path, Duration::from_millis(100), move || {
+            Err(OpenFailure::busy(busy))
+        }) else {
+            panic!("a failed open must fail");
+        };
+        assert!(matches!(e, BridgeError::PortBusy(_)), "{e:?}");
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "discovery error: failed to open serial {}: {busy}",
+                path.display()
+            )
+        );
+        assert!(!is_outstanding(&path));
+    }
+
+    /// The kinds `serialport` gives a missing node and a held port.
+    #[test]
+    fn serialport_errors_map_to_their_open_failure_kind() {
+        use serialport::{Error, ErrorKind};
+        let kind = |e: Error| OpenFailure::from(e).kind;
+        assert_eq!(
+            kind(Error::new(
+                ErrorKind::Io(std::io::ErrorKind::NotFound),
+                "No such file or directory"
+            )),
+            OpenFailureKind::Missing
+        );
+        assert_eq!(
+            kind(Error::new(
+                ErrorKind::NoDevice,
+                "Unable to acquire exclusive lock on serial port"
+            )),
+            OpenFailureKind::Busy
+        );
+        assert_eq!(
+            kind(Error::new(
+                ErrorKind::Io(std::io::ErrorKind::PermissionDenied),
+                "Permission denied"
+            )),
+            OpenFailureKind::Other
+        );
+        assert_eq!(
+            kind(Error::new(ErrorKind::Unknown, "x")),
+            OpenFailureKind::Other
+        );
     }
 
     #[test]
