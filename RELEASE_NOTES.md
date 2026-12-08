@@ -1,5 +1,12 @@
 # Release Notes
 
+<!-- Rename this "## Unreleased" heading to the real "## vX.Y.Z" at release
+     time — publish.yml's notes extractor matches ^## v${TAG}$ exactly, so an
+     "Unreleased" heading is not picked up for the GitHub release. -->
+## Unreleased
+
+- **Keypresses on transcoded IMS calls are marked as new events** -- On a VoWiFi or VoLTE call that the bridge transcodes, the first RTP packet of each DTMF keypress sent on now carries the RTP marker bit, as RFC 4733 describes, so a carrier IVR can tell two presses of the same digit apart. Before, no keypress packet was marked, and a carrier IVR rejected a code the bridge had forwarded digit for digit. Calls the bridge forwards without transcoding already kept the PBX's own marking and are unchanged. Covered by unit tests, and seen on the wire on a live VoWiFi call; whether this changes how a carrier IVR reads a code is not yet shown.
+
 ## v8.27.0
 
 - **A DID per VoWiFi or VoLTE line, for inbound routing and for choosing the line of a dial-out** -- A new per-line `did` key in `[[vowifi.line]]` and `[[volte.line]]` (an optional `+`, then digits) works in both directions. Inbound, the line's calls reach the PBX with that DID as the Request-URI user, ahead of `[bridge].sip_destination`, so FreePBX can route each line to its own destination; without one, the destination is chosen as before (`sip_destination`, then the line's own number, then the caller's). Outbound, a dial-out whose caller ID (the `From` user) equals a line's DID is placed only on the lines with that DID, ignoring a leading `+`; with FreePBX, set the DID as the outbound caller ID of an extension, route or trunk. If no line has that DID, every line is tried as before. When every line with the DID is busy or out of service, the call is refused `503` and no other line is tried, so FreePBX can try the route's next trunk. The web UI shows each line's DID on its tile. Circuit-switched lines have no per-line settings and no `did`, and SIP server mode ignores `did`. Verified live with FreePBX on two VoWiFi lines: inbound calls reached the PBX on each line's DID, and on `sip_destination` for a line without one; dial-outs with each DID as caller ID went out on that line, and one without a matching DID used the usual line choice. The `503` fallback and VoLTE lines are covered by unit tests only.
