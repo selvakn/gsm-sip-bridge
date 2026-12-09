@@ -87,7 +87,7 @@ Gate: pass.
 | UDP and TCP | transport-independent; the in-place refresh reuses the live association |
 | error and rollback | a staged carry (reserved port, proposal) is dropped in `await_card`, as for a reader |
 | cancel / shutdown | `challenged` and `awaiting_card` cleared at stop (`agent/mod.rs:5327`); workers are not joined |
-| limits and off-by-one | the window check `now + interval < window_end` is unchanged; a modem attempt is ≤ 1 open bound, so the last attempt cannot overrun the window by more than one attempt bound (the existing `deadline = window + attempt_bound`) |
+| limits and off-by-one | the window check `now + interval < window_end` is unchanged; a modem attempt is ≤ 1 open bound, so the last attempt cannot overrun the window by more than one attempt bound (the existing `deadline = window + attempt_bound`), except that a modem attempt that has reached the SIM moves the deadline to that moment plus `modem_answer_bound` for its AKA commands (review follow-up, research correction) |
 | blocks the dispatch loop | no new blocking; today's modem challenge already ran off-loop |
 | docs, release notes, repo rules | `RELEASE_NOTES.md` under the next versioned heading (`.cursor/rules/release-notes.mdc`); `docs/live-verification.md` gets the live replay of SC-004 only after it has been run |
 

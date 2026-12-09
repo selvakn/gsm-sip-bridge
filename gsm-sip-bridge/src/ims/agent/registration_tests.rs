@@ -2498,6 +2498,29 @@ fn modem_line_waiting_ends_on_every_takeover() {
     }
 }
 
+/// The review case (specs/170): the modem comes back near the end of the
+/// retry window and its SIM takes longer over AKA than the window's slack
+/// leaves. The line waits for that answer and refreshes in place with it.
+#[test]
+fn modem_line_answer_from_a_modem_back_late_in_the_window_is_used() {
+    let start = Instant::now();
+    let (mut rig, _kernel, opens) = modem_rig(crate::ims::registration_auth::gated::sim_when(
+        move |_| start.elapsed() >= Duration::from_millis(220),
+        port_missing,
+        vec![success_reply()],
+        Duration::from_millis(350),
+    ));
+    challenge_the_refresh(&mut rig);
+    let (answer, _) = rig.next_register();
+    assert!(answer.contains("response=\"") && !answer.contains("last-response"));
+    assert!(
+        rig.st.awaiting_card.is_none(),
+        "the answer was not thrown away"
+    );
+    assert!(!rig.st.force_renewal);
+    assert!(opens.load(Ordering::SeqCst) >= 2);
+}
+
 /// An attempt stuck inside the modem ends the challenge at its deadline, and
 /// the line then waits instead of registering in full.
 #[test]

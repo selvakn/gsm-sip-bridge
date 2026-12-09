@@ -55,6 +55,8 @@ The retry loop (every 2 s for 30 s) and the check backoff (5 s doubling to 60 s)
 
 **Finding**: `CardTiming::default()`: window 30 s, interval 2 s, attempt bound 15 s, checks 5 s → 60 s. A healthy modem attempt is open + sync (≤ 7 s bound) plus 6–8 AT commands of ≤ 5 s each; on line 0's agent restart at 14:19:54 on 2026-12-08 the open, IMSI read and USIM selection took about 2.7 s together (`IMS transport ready` 14:19:54.92 → `selected USIM application` 14:19:57.66), well inside the 15 s bound.
 
+**Correction (review)**: the paragraph above counts the open and the selection but not the AKA itself. A modem SIM may take up to `AKA_RESPONSE_BUDGET` (20 s) for AUTHENTICATE and again for GET RESPONSE (#237), each waited for `command_wait` (the budget plus `WORKER_GRACE`) by the AT layer. An attempt that starts near the end of the window has only about 17 s left before `window + attempt_bound`, so a slow but valid answer was thrown away. Decision: once an attempt on a modem line has reached the SIM, the challenge's deadline moves to at least that moment plus `modem_answer_bound` = 2 × `command_wait(AKA_RESPONSE_BUDGET.timeout)` = 44 s. A modem that is absent never reaches that point, so its wait stays `window + attempt_bound`. A card reader keeps the fixed deadline: its SIM answers in well under a second, and its behaviour does not change. Alternative rejected: a larger fixed `attempt_bound` for modem lines, which would hold every stuck attempt, including one stuck before the SIM, that much longer.
+
 **Decision**: reuse `CardTiming` unchanged for both kinds of line (spec Assumptions). An attempt that overruns the bound is abandoned and its `finished_flag` gates the next one, as for a reader.
 
 ## D6. The SIM in the returning modem

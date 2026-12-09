@@ -64,6 +64,14 @@ fn open_bound(timeout: Duration) -> Duration {
     timeout + WORKER_GRACE
 }
 
+/// How long a caller waits for one command sent with this timeout before it
+/// takes the worker for stuck: the timeout plus [`WORKER_GRACE`]. For callers
+/// that must not give up on a command before the AT layer does
+/// (`ims::registration_auth`).
+pub(crate) fn command_wait(timeout: Duration) -> Duration {
+    timeout + WORKER_GRACE
+}
+
 /// [`open_bound`] at [`DEFAULT_TIMEOUT`], for the budget derivations that count
 /// a port open (`volte::sms`, `ims::agent::watchdog`).
 #[cfg(test)]
@@ -811,7 +819,7 @@ impl AtCommander {
         let Transport::Worker { tx, timeout, state } = &mut self.transport else {
             unreachable!("dispatch is only reached on the worker transport");
         };
-        let wait = budget.map_or(*timeout, |b| b.timeout) + WORKER_GRACE;
+        let wait = command_wait(budget.map_or(*timeout, |b| b.timeout));
         let Some(tx) = tx.as_ref() else {
             *state = ChannelState::Dead;
             return Err(BridgeError::Discovery(

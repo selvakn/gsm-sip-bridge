@@ -116,6 +116,14 @@
 
 ---
 
+## Review follow-up
+
+- [X] T020 A modem back near the end of the retry window could have a valid answer thrown away, because the fixed deadline (`window + attempt_bound`) left its AKA less than the 20 s budget of #237. In `gsm-sip-bridge/src/ims/registration_auth.rs`, an attempt on a modem line that has reached the SIM moves the challenge's deadline to that moment plus `CardTiming::modem_answer_bound` (2 × `at_commander::command_wait(AKA_RESPONSE_BUDGET.timeout)`). Tests:
+  - `a_modem_reached_late_in_the_window_gets_its_aka_time`;
+  - `only_a_modem_that_was_reached_extends_the_deadline` (a card reader and an absent modem keep the fixed deadline);
+  - `the_modem_answer_bound_covers_both_aka_commands_as_the_at_layer_waits`;
+  - `modem_line_answer_from_a_modem_back_late_in_the_window_is_used`.
+
 ## Dependencies & Execution Order
 
 - T002–T006 (foundational) → US1 (T007–T010) → US2 (T011–T014) → US3 → Polish.

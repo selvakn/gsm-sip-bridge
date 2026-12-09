@@ -105,7 +105,7 @@ The operator reads the logs and status of a modem line. Each step is visible, as
 
 - **FR-004**: When answering a challenge to a refresh on a modem line meets "out of reach", the line MUST reopen the modem and put the same challenge to the SIM again, repeatedly, within the same bounded retry window as a card-reader line (default 30 s), with an interval between attempts.
 - **FR-005**: The retry MUST run off the dispatch loop, so calls, notifications and other signalling keep being served throughout.
-- **FR-006**: The deadline by which an unanswered challenge is given up on a modem line MUST be the retry window plus one attempt's bound, not today's ten-minute limit. A single attempt MUST NOT wait for a missing device for longer than the retry interval.
+- **FR-006**: The deadline by which an unanswered challenge is given up on a modem line MUST be the retry window plus one attempt's bound, not today's ten-minute limit. A single attempt MUST NOT wait for a missing device for longer than the retry interval. An attempt that has reached the SIM (port open and in step, SIM ready, USIM selected) MUST then get the time its AKA commands are allowed (AUTHENTICATE and its GET RESPONSE, each under the AKA budget of #237), even past that deadline, so that a valid answer from a modem back late in the window is not thrown away (review follow-up).
 - **FR-007**: A sequence mismatch produced by a retried challenge MUST be handled by the existing resynchronisation path and its existing limit.
 
 **Keeping the registration while the modem is out (modem lines)**
