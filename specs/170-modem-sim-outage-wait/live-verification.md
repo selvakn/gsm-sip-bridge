@@ -68,7 +68,7 @@ From `/tmp/ims-agent-1.out`:
 - **Other ways the modem can be out of reach:** these were not produced live. They are covered by tests only:
   - a busy port;
   - an open that stalls;
-  - an AT channel out of step;
+  - a port that does not answer its sync on open;
   - a SIM not ready after the modem comes back.
 - **The registration margin was never reached.** The wait lasted 78 s, well inside the ~570 s left on the registration. So these two endings are covered by tests only:
   - the margin fallback, used when no call is up;

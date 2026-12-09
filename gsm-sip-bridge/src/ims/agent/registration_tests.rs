@@ -2179,9 +2179,10 @@ fn card_reader_margin_during_a_call_keeps_waiting_and_refreshes_in_place() {
 /// A path that asks for a full registration, by name.
 type Takeover = (&'static str, fn(&mut Rig));
 
-#[test]
-fn card_reader_waiting_ends_on_every_takeover() {
-    let takeovers: [Takeover; 4] = [
+/// Every path that asks for a full registration while a line waits for its
+/// SIM, shared by the card-reader and modem-line tests.
+fn takeovers() -> [Takeover; 4] {
+    [
         ("force_renewal", |r| r.st.force_renewal = true),
         ("refresh_fallback", |r| r.st.refresh_fallback = true),
         ("network deregistration", |r| {
@@ -2214,8 +2215,12 @@ fn card_reader_waiting_ends_on_every_takeover() {
                 "the failover asks for a full registration"
             );
         }),
-    ];
-    for (how, take_over) in takeovers {
+    ]
+}
+
+#[test]
+fn card_reader_waiting_ends_on_every_takeover() {
+    for (how, take_over) in takeovers() {
         let (mut rig, _kernel, _opens) =
             reader_rig_waiting(card_after(usize::MAX, vec![], Duration::ZERO));
         take_over(&mut rig);
@@ -2478,23 +2483,7 @@ fn modem_line_margin_during_a_call_keeps_waiting() {
 
 #[test]
 fn modem_line_waiting_ends_on_every_takeover() {
-    let takeovers: [Takeover; 3] = [
-        ("force_renewal", |r| r.st.force_renewal = true),
-        ("refresh_fallback", |r| r.st.refresh_fallback = true),
-        ("network deregistration", |r| {
-            let _ = r.st.on_network_deregistration(
-                Instant::now(),
-                false,
-                &Deregistration {
-                    event: DeregEvent::Unregistered,
-                    retry_after: None,
-                    scope: crate::ims::session::DeregScope::BindingRemoved,
-                },
-                Duration::from_secs(60),
-            );
-        }),
-    ];
-    for (how, take_over) in takeovers {
+    for (how, take_over) in takeovers() {
         let (mut rig, _kernel, _opens) = modem_rig_waiting(modem_after(
             usize::MAX,
             port_missing,
