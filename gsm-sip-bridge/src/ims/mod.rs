@@ -1172,9 +1172,11 @@ pub(crate) const MODEM_OPEN_MAX_WAIT: std::time::Duration = std::time::Duration:
 /// `failed to open serial /dev/ttyUSB0: Unable to acquire exclusive lock`,
 /// crash-looping until it happened to win a race.
 ///
-/// Only an error `retryable` accepts is waited out. A port whose modem did not
-/// answer its sync (#237, [`BridgeError::PortOutOfStep`]) is not another
-/// holder, and retrying it would cost a full sync bound per attempt.
+/// Only an error `wait_reason` gives a reason for is waited out, and the
+/// reason is what the wait logs ([`modem_wait_reason`] in production). A port
+/// whose modem did not answer its sync (#237, [`BridgeError::PortOutOfStep`])
+/// is not another holder, and retrying it would cost a full sync bound per
+/// attempt; nor is a port a stuck worker of this process holds (#261).
 ///
 /// The wait is measured on the clock against a deadline, not as the sum of
 /// its sleeps: an attempt can itself take up to the open's sync bound.
@@ -1186,7 +1188,7 @@ fn open_modem_waiting<T, E: std::fmt::Display>(
     max_wait: std::time::Duration,
     interval: std::time::Duration,
     mut open: impl FnMut() -> Result<T, E>,
-    retryable: impl Fn(&E) -> bool,
+    wait_reason: impl Fn(&E) -> Option<&'static str>,
     mut now: impl FnMut() -> std::time::Instant,
     mut sleep: impl FnMut(std::time::Duration),
 ) -> Result<T, E> {
@@ -1206,20 +1208,35 @@ fn open_modem_waiting<T, E: std::fmt::Display>(
                 return Ok(opened);
             }
             Err(e) => {
-                if !retryable(&e) || now() >= deadline {
+                let Some(reason) = wait_reason(&e) else {
+                    return Err(e);
+                };
+                if now() >= deadline {
                     return Err(e);
                 }
                 if !retried {
-                    tracing::warn!(
-                        port = %port,
-                        error = %e,
-                        "modem serial busy (vowifi-usim-bridge is probably mid-EAP); waiting"
-                    );
+                    tracing::warn!(port = %port, error = %e, "{reason}");
                 }
                 retried = true;
                 sleep(interval);
             }
         }
+    }
+}
+
+/// Why a failed open of a modem port is worth waiting out, in the words the
+/// wait logs, or `None` when waiting cannot free it: the modem did not come
+/// into step (#237, #239), or a stuck worker of this process holds the port
+/// (#261). Only a lock held by another process is blamed on
+/// `vowifi-usim-bridge`.
+fn modem_wait_reason(e: &BridgeError) -> Option<&'static str> {
+    match e {
+        e if e.is_port_out_of_step() => None,
+        BridgeError::PortBusy(_) => {
+            Some("modem serial busy (vowifi-usim-bridge is probably mid-EAP); waiting")
+        }
+        BridgeError::PortMissing(_) => Some("modem serial port is missing; waiting for it"),
+        _ => Some("modem serial could not be opened; waiting"),
     }
 }
 
@@ -1287,7 +1304,7 @@ pub(crate) fn open_card(cfg: &ImsRegisterConfig) -> BridgeResult<OpenedCard> {
             MODEM_OPEN_MAX_WAIT,
             MODEM_OPEN_RETRY_INTERVAL,
             || AtCommander::open(&cfg.modem_port),
-            |e: &BridgeError| !e.is_port_out_of_step(),
+            modem_wait_reason,
             std::time::Instant::now,
             std::thread::sleep,
         )
@@ -1509,7 +1526,7 @@ pub(crate) fn write_sms_counter(
             MODEM_OPEN_MAX_WAIT,
             MODEM_OPEN_RETRY_INTERVAL,
             || AtCommander::open(&cfg.modem_port),
-            |e: &BridgeError| !e.is_port_out_of_step(),
+            modem_wait_reason,
             std::time::Instant::now,
             std::thread::sleep,
         )?)
@@ -2776,7 +2793,7 @@ mod tests {
                     Ok("commander")
                 }
             },
-            |_| true,
+            |_| Some("waiting"),
             std::time::Instant::now,
             |d| slept.push(d),
         );
@@ -2800,7 +2817,7 @@ mod tests {
                 attempts += 1;
                 Err("No such file or directory")
             },
-            |_| true,
+            |_| Some("waiting"),
             || clock.now(),
             |d| {
                 clock.advance(d);
@@ -2819,12 +2836,37 @@ mod tests {
             std::time::Duration::from_secs(30),
             std::time::Duration::from_secs(2),
             || Ok::<_, String>("commander"),
-            |_| true,
+            |_| Some("waiting"),
             std::time::Instant::now,
             |d| slept.push(d),
         );
         assert_eq!(opened, Ok("commander"));
         assert!(slept.is_empty(), "a free port must not delay registration");
+    }
+
+    /// #261: only another process's lock is blamed on `vowifi-usim-bridge`,
+    /// and a port only a restart frees is not waited for.
+    #[test]
+    fn a_modem_open_is_waited_for_with_the_reason_it_failed() {
+        let mid_eap = "modem serial busy (vowifi-usim-bridge is probably mid-EAP); waiting";
+        assert_eq!(
+            modem_wait_reason(&BridgeError::PortBusy("x".into())),
+            Some(mid_eap)
+        );
+        let missing = modem_wait_reason(&BridgeError::PortMissing("x".into()));
+        assert!(
+            missing.is_some_and(|r| !r.contains("mid-EAP")),
+            "{missing:?}"
+        );
+        let other = modem_wait_reason(&BridgeError::Discovery("x".into()));
+        assert!(other.is_some_and(|r| !r.contains("mid-EAP")), "{other:?}");
+        for e in [
+            BridgeError::PortStranded("x".into()),
+            BridgeError::PortOutOfStep("x".into()),
+            BridgeError::PortOpenStalled("x".into()),
+        ] {
+            assert_eq!(modem_wait_reason(&e), None, "{e:?}");
+        }
     }
 
     /// A clock that moves only when a test moves it.
@@ -2865,7 +2907,7 @@ mod tests {
                 attempts += 1;
                 Err(BridgeError::PortOutOfStep("x".into()))
             },
-            |e: &BridgeError| !e.is_port_out_of_step(),
+            modem_wait_reason,
             std::time::Instant::now,
             |d| slept.push(d),
         );
@@ -2890,7 +2932,7 @@ mod tests {
                 clock.advance(std::time::Duration::from_millis(50));
                 Err("Unable to acquire exclusive lock on serial port")
             },
-            |_| true,
+            |_| Some("waiting"),
             || clock.now(),
             |d| clock.advance(d),
         );

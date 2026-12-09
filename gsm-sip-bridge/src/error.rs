@@ -83,6 +83,20 @@ pub enum BridgeError {
     /// out (`vowifi-usim-bridge` mid-EAP holds the port for seconds).
     #[error("discovery error: {0}")]
     PortBusy(String),
+    /// A modem AT port whose lock is held by this very process: an AT worker
+    /// whose owner let go of it is stuck in `read(2)` past every bound a
+    /// worker's command can take, and keeps the port and its `flock` until
+    /// the process exits (`modules::at_worker`, #261). Built only by
+    /// `AtCommander::open_session_deciding`, from a lock failure that would
+    /// otherwise be [`BridgeError::PortBusy`].
+    ///
+    /// Waiting cannot free the port, so [`BridgeError::is_port_out_of_step`]
+    /// is true for it and no open-retry loop waits it out, and it is not
+    /// [`BridgeError::is_sim_out_of_reach`]. The agent exits when a
+    /// registration meets it, so the supervisor restarts the line. Recognise
+    /// it with [`BridgeError::is_port_stranded`].
+    #[error("discovery error: {0}")]
+    PortStranded(String),
     /// A modem whose port answers but whose SIM is not ready: `AT+CPIN?`
     /// reports anything but `READY`, or answers with an error (SIM busy or
     /// not inserted, typically for a few seconds after the modem has been
@@ -125,15 +139,24 @@ impl BridgeError {
         matches!(self, BridgeError::CardUnreachable(_))
     }
 
-    /// Whether this is a modem port that did not come into step in time:
-    /// its sync on open failed (#237), or its device open did not return
-    /// (#239). Either way the modem is not answering, rather than locked by
-    /// another holder, so an open-retry loop must not retry it.
+    /// Whether this is a modem port that waiting will not free: its sync on
+    /// open failed (#237), its device open did not return (#239), or a stuck
+    /// worker of this process holds it (#261). The modem is not answering, or
+    /// the lock is our own, rather than held for a while by another program,
+    /// so an open-retry loop must not retry it.
     pub fn is_port_out_of_step(&self) -> bool {
         matches!(
             self,
-            BridgeError::PortOutOfStep(_) | BridgeError::PortOpenStalled(_)
+            BridgeError::PortOutOfStep(_)
+                | BridgeError::PortOpenStalled(_)
+                | BridgeError::PortStranded(_)
         )
+    }
+
+    /// Whether a modem port is held by a stuck AT worker of this process
+    /// (#261): nothing short of restarting the process frees it.
+    pub fn is_port_stranded(&self) -> bool {
+        matches!(self, BridgeError::PortStranded(_))
     }
 
     /// Whether this is a modem port whose device open did not return in time
@@ -170,6 +193,19 @@ pub type BridgeResult<T> = Result<T, BridgeError>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #261: a port held by a stuck worker of this process is not retried by
+    /// any open-retry loop, and is not a SIM to wait for.
+    #[test]
+    fn a_stranded_port_is_not_retried_and_not_waited_for() {
+        let e = BridgeError::PortStranded("failed to open serial /dev/ttyUSB0: stuck".into());
+        assert!(e.is_port_stranded());
+        assert!(e.is_port_out_of_step());
+        assert!(!e.is_sim_out_of_reach());
+        assert!(!e.is_card_unreachable());
+        assert!(!BridgeError::PortBusy("x".into()).is_port_stranded());
+        assert!(!BridgeError::PortOutOfStep("x".into()).is_port_stranded());
+    }
 
     /// The regression this encodes: an I/O failure must not tell the operator
     /// their configuration is wrong.
@@ -317,6 +353,19 @@ mod tests {
         );
         assert!(!crate::supervise::sim_recovery::has_csim_failure(
             &not_ready.to_string()
+        ));
+        // #261: reads as the busy lock it replaces.
+        let stranded = BridgeError::PortStranded(
+            "failed to open serial /dev/ttyUSB0: an AT worker of this process is stuck on the \
+             port and holds its lock; this line needs to be restarted"
+                .into(),
+        );
+        assert_eq!(
+            map_registration_error(&stranded),
+            map_registration_error(&BridgeError::Discovery(busy.into()))
+        );
+        assert!(!crate::supervise::sim_recovery::has_csim_failure(
+            &stranded.to_string()
         ));
     }
 

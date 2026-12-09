@@ -135,6 +135,70 @@ fn outstanding_opens() -> std::sync::MutexGuard<'static, Vec<OpenAttempt>> {
     OUTSTANDING_OPENS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// How long a worker may still be running after its owner let go of it
+/// before it counts as stuck (#261): the longest response budget a worker
+/// command is given (the SMS bulk listing's 30 s, `sms::reader`), plus
+/// [`WORKER_GRACE`]. A worker that was merely slow has finished its command,
+/// seen its channel closed and exited by then, releasing the port.
+const STRANDED_AFTER: Duration = Duration::from_secs(30 + WORKER_GRACE.as_secs());
+
+/// A port worker of this process that has not exited (#261).
+struct LiveWorker {
+    /// The port, as the open labels it (`open_session_deciding`).
+    label: String,
+    id: u64,
+    /// When its owner let go of it: dropped the handle, gave up on its sync,
+    /// or replaced it with a reopen. `None` while it is owned.
+    released_at: Option<Instant>,
+}
+
+/// Every port worker that has not exited. A worker removes its own entry when
+/// its thread ends, so an entry that was released long ago is a worker stuck
+/// in `read(2)`, still holding its port's `flock`.
+static LIVE_WORKERS: Mutex<Vec<LiveWorker>> = Mutex::new(Vec::new());
+
+static NEXT_WORKER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn live_workers() -> std::sync::MutexGuard<'static, Vec<LiveWorker>> {
+    LIVE_WORKERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether a worker of this process, released at least `after` ago, still
+/// holds `label`.
+fn stranded_worker_holds(label: &str, after: Duration) -> bool {
+    live_workers()
+        .iter()
+        .any(|w| w.label == label && w.released_at.is_some_and(|at| at.elapsed() >= after))
+}
+
+/// The owner's claim on a worker. Dropping it, or [`WorkerLease::release`],
+/// records when the owner let go (the first time only).
+struct WorkerLease(u64);
+
+impl WorkerLease {
+    fn release(&self) {
+        if let Some(w) = live_workers().iter_mut().find(|w| w.id == self.0) {
+            w.released_at.get_or_insert_with(Instant::now);
+        }
+    }
+}
+
+impl Drop for WorkerLease {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Held by the worker thread: removes the worker's entry when the thread
+/// ends, however it ends.
+struct WorkerExit(u64);
+
+impl Drop for WorkerExit {
+    fn drop(&mut self) {
+        live_workers().retain(|w| w.id != self.0);
+    }
+}
+
 type OpenResult = Result<Box<dyn crate::modules::at_worker::AtPort>, OpenFailure>;
 
 /// Why a device open failed, kept past the opener so the port's absence and
@@ -305,6 +369,8 @@ enum Transport {
         /// replacement — see `try_reopen`. A `None` here means no worker can be
         /// reached, which `dispatch` treats as dead.
         tx: Option<std::sync::mpsc::Sender<crate::modules::at_worker::Request>>,
+        /// This worker's entry in [`LIVE_WORKERS`]; released with `tx`.
+        lease: WorkerLease,
         timeout: Duration,
         /// Set once a command has timed out. The next command resyncs before
         /// doing anything else; if that fails the channel is dead and every
@@ -538,9 +604,21 @@ impl AtCommander {
     ) -> BridgeResult<Transport> {
         let label = session.label().to_string();
         let (tx, worker_rx) = std::sync::mpsc::channel();
+        let id = NEXT_WORKER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Recorded before the thread starts, so its exit always finds it.
+        live_workers().push(LiveWorker {
+            label: label.clone(),
+            id,
+            released_at: None,
+        });
+        let lease = WorkerLease(id);
+        let exit = WorkerExit(id);
         std::thread::Builder::new()
             .name(thread_name)
-            .spawn(move || crate::modules::at_worker::run(session, worker_rx))
+            .spawn(move || {
+                let _exit = exit;
+                crate::modules::at_worker::run(session, worker_rx)
+            })
             .map_err(|e| {
                 BridgeError::Discovery(format!("could not start the AT port worker: {e}"))
             })?;
@@ -551,6 +629,7 @@ impl AtCommander {
             && matches!(reply_rx.recv_timeout(timeout + WORKER_GRACE), Ok(Ok(())));
         if !synced {
             drop(tx);
+            lease.release();
             return Err(BridgeError::PortOutOfStep(format!(
                 "{label} did not answer its sync within {} ms",
                 timeout.as_millis()
@@ -558,6 +637,7 @@ impl AtCommander {
         }
         Ok(Transport::Worker {
             tx: Some(tx),
+            lease,
             timeout,
             state: ChannelState::Healthy,
         })
@@ -677,7 +757,16 @@ impl AtCommander {
             }
         };
         drop(handoff);
-        let port = result.map_err(|e| e.into_error(&label))?;
+        let port = result.map_err(|e| {
+            if e.kind == OpenFailureKind::Busy && stranded_worker_holds(&label, STRANDED_AFTER) {
+                BridgeError::PortStranded(format!(
+                    "failed to open serial {label}: an AT worker of this process is stuck on \
+                     the port and holds its lock; this line needs to be restarted"
+                ))
+            } else {
+                e.into_error(&label)
+            }
+        })?;
         Ok(crate::modules::at_worker::Session::new(
             port, timeout, label,
         ))
@@ -816,7 +905,10 @@ impl AtCommander {
         reply_rx: std::sync::mpsc::Receiver<BridgeResult<T>>,
         budget: Option<ResponseBudget>,
     ) -> BridgeResult<T> {
-        let Transport::Worker { tx, timeout, state } = &mut self.transport else {
+        let Transport::Worker {
+            tx, timeout, state, ..
+        } = &mut self.transport
+        else {
             unreachable!("dispatch is only reached on the worker transport");
         };
         let wait = command_wait(budget.map_or(*timeout, |b| b.timeout));
@@ -935,14 +1027,19 @@ impl AtCommander {
     /// are for. What this rescues is the worker that was merely slow — it has
     /// since gone back to waiting, and now unwinds cleanly.
     fn try_reopen(&mut self) -> bool {
-        let (Some(path), Transport::Worker { timeout, tx, .. }) =
-            (self.path.clone(), &mut self.transport)
+        let (
+            Some(path),
+            Transport::Worker {
+                timeout, tx, lease, ..
+            },
+        ) = (self.path.clone(), &mut self.transport)
         else {
             return false;
         };
         let timeout = *timeout;
         // Release our end of the channel and let the old worker unwind.
         drop(tx.take());
+        lease.release();
 
         let Some(session) = reopen_retrying(
             &path,
@@ -1968,6 +2065,117 @@ mod tests {
             )
         );
         assert!(!is_outstanding(&path));
+    }
+
+    /// An entry for a worker of this process on `label`, released `ago`
+    /// (`None`: still owned). Returns its id, for [`forget_worker`].
+    fn record_worker(label: &str, ago: Option<Duration>) -> u64 {
+        let id = NEXT_WORKER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        live_workers().push(LiveWorker {
+            label: label.into(),
+            id,
+            released_at: ago.map(|d| Instant::now().checked_sub(d).expect("uptime")),
+        });
+        id
+    }
+
+    fn forget_worker(id: u64) {
+        live_workers().retain(|w| w.id != id);
+    }
+
+    fn busy_open(path: &Path) -> BridgeError {
+        let Err(e) = AtCommander::open_session_with(path, Duration::from_millis(100), || {
+            Err(OpenFailure::busy(
+                "Unable to acquire exclusive lock on serial port",
+            ))
+        }) else {
+            panic!("a failed open must fail");
+        };
+        e
+    }
+
+    /// #261: the port's lock is our own, held by a worker released longer
+    /// ago than any command it runs can take. The open says so, and no
+    /// open-retry loop waits it out.
+    #[test]
+    fn a_lock_held_by_a_stuck_worker_of_this_process_is_reported_as_such() {
+        let path = test_port("stranded");
+        let label = path.display().to_string();
+        let id = record_worker(&label, Some(STRANDED_AFTER + Duration::from_secs(1)));
+        let e = busy_open(&path);
+        forget_worker(id);
+        assert!(e.is_port_stranded(), "{e:?}");
+        assert!(e.is_port_out_of_step(), "not retried");
+        let text = e.to_string();
+        assert!(
+            text.starts_with(&format!("discovery error: failed to open serial {label}: ")),
+            "{text}"
+        );
+        assert!(text.contains("this line needs to be restarted"), "{text}");
+    }
+
+    /// A worker still owned, or released recently enough that it may be
+    /// finishing its command, or on another port, leaves the lock a busy
+    /// port, waited out as before.
+    #[test]
+    fn a_lock_is_busy_unless_a_stuck_worker_holds_that_port() {
+        let path = test_port("not-stranded");
+        let label = path.display().to_string();
+        for (what, label, ago) in [
+            ("owned", label.clone(), None),
+            (
+                "recently released",
+                label.clone(),
+                Some(Duration::from_secs(1)),
+            ),
+            (
+                "another port",
+                test_port("elsewhere").display().to_string(),
+                Some(STRANDED_AFTER + Duration::from_secs(1)),
+            ),
+        ] {
+            let id = record_worker(&label, ago);
+            let e = busy_open(&path);
+            forget_worker(id);
+            assert!(matches!(e, BridgeError::PortBusy(_)), "{what}: {e:?}");
+        }
+    }
+
+    /// A worker is recorded while it runs, released when its handle is
+    /// dropped, and gone once its thread has ended.
+    #[test]
+    fn a_workers_entry_follows_its_handle_and_its_thread() {
+        use crate::modules::at_worker::test_modem;
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        ours.set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("read timeout");
+        let _events = test_modem::spawn(theirs, test_modem::Script::default());
+        let at = AtCommander::start_for_test(ours, Duration::from_secs(2)).expect("open");
+        let Transport::Worker { lease, .. } = &at.transport else {
+            panic!("a worker transport");
+        };
+        let id = lease.0;
+        let entry = |id: u64| {
+            live_workers()
+                .iter()
+                .find(|w| w.id == id)
+                .map(|w| w.released_at.is_some())
+        };
+        assert_eq!(entry(id), Some(false), "recorded and owned");
+        drop(at);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while entry(id).is_some() {
+            assert!(Instant::now() < deadline, "the worker's entry outlived it");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_stuck_worker_is_one_released_past_its_longest_command() {
+        let longest = crate::sms::reader::BULK_LIST_BUDGET
+            .timeout
+            .max(crate::modules::usim::AKA_RESPONSE_BUDGET.timeout);
+        assert!(STRANDED_AFTER >= command_wait(longest));
     }
 
     /// The kinds `serialport` gives a missing node and a held port.

@@ -25,6 +25,13 @@
 //! [`Session::sync`] exists to avoid paying that price whenever the worker
 //! was merely slow rather than truly stuck.
 //!
+//! The process knows when it has paid it (#261): `AtCommander` records every
+//! live worker and when its owner let go of it. An open of a port whose lock
+//! is held by a worker released longer ago than any command can take fails at
+//! once with `BridgeError::PortStranded` instead of being waited out as
+//! another program's lock, and the IMS agent exits when a registration meets
+//! it, so the supervisor restarts it and the `flock` goes with the process.
+//!
 //! # Why the read buffer lives here, and why it is not enough
 //!
 //! It used to be a `BufReader` constructed per command and dropped on return,

@@ -2629,6 +2629,51 @@ fn modem_line_unreachable_failures_still_count() {
     }
 }
 
+fn stranded_port() -> BridgeError {
+    BridgeError::PortStranded(
+        "failed to open serial /dev/ttyUSB0: an AT worker of this process is stuck on the port \
+         and holds its lock; this line needs to be restarted"
+            .into(),
+    )
+}
+
+/// #261: a modem port held by a stuck worker of this agent ends the agent on
+/// the first full registration that meets it, not after the whole budget.
+#[test]
+fn a_stranded_modem_port_exits_the_agent_at_once() {
+    let mut rig = Rig::new();
+    let target = rig.session.pcscf_addr.ip();
+    let Err(e) = rig.st.on_full_renewal_failure(
+        target,
+        &RegisterFailure::from(stranded_port()),
+        true,
+        false,
+    ) else {
+        panic!("the agent kept running on a port only a restart frees");
+    };
+    let text = e.to_string();
+    assert!(text.contains("stuck on the port"), "{text}");
+    assert!(text.contains("exiting so the supervisor"), "{text}");
+    assert_eq!(rig.st.consecutive_renewal_failures, 0, "not a budget exit");
+    assert!(!rig.st.pool.is_marked(target, SystemTime::now()));
+}
+
+/// #261: a refresh whose modem port is stranded does not wait for the modem
+/// (waiting cannot free it) and registers in full, which then ends the agent.
+#[test]
+fn modem_line_stranded_port_is_not_waited_for() {
+    let (mut rig, _kernel, opens) = modem_rig(modem_after(
+        usize::MAX,
+        |_| stranded_port(),
+        vec![],
+        Duration::ZERO,
+    ));
+    challenge_the_refresh(&mut rig);
+    drive_until(&mut rig, "a full registration", |r| r.st.force_renewal);
+    assert!(rig.st.awaiting_card.is_none());
+    assert_eq!(opens.load(Ordering::SeqCst), 1, "not retried");
+}
+
 #[test]
 fn card_reader_success_after_exempt_failures_clears_the_ladder() {
     let mut rig = Rig::new();

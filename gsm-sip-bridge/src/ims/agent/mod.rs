@@ -3142,8 +3142,11 @@ impl LoopState {
     /// A full registration through `target` failed. On a card-reader line, a
     /// failure that is only the card being out of reach (at open, or during
     /// the AKA) is retried without counting toward the exit budget and
-    /// without marking the P-CSCF (#233). Every other failure, and every
-    /// failure on a modem line, takes [`Self::on_renewal_failure`] as before.
+    /// without marking the P-CSCF (#233). A modem port held by a stuck AT
+    /// worker of this agent ends the agent at once (#261): only a restart
+    /// frees the port, so the rest of the budget would only keep the line
+    /// down longer. Every other failure takes [`Self::on_renewal_failure`] as
+    /// before.
     fn on_full_renewal_failure(
         &mut self,
         target: IpAddr,
@@ -3151,6 +3154,13 @@ impl LoopState {
         routed: bool,
         pcsc_reader: bool,
     ) -> BridgeResult<()> {
+        if failure.error.is_port_stranded() {
+            return Err(BridgeError::Ims(format!(
+                "registration renewal failed: {}; exiting so the supervisor can restart this \
+                 line and free the port",
+                failure.error
+            )));
+        }
         if pcsc_reader && failure.error.is_card_unreachable() {
             let retry_in = self.backoff;
             self.schedule_card_retry();
