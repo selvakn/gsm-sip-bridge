@@ -2718,6 +2718,81 @@ fn a_card_reader_line_registers_without_a_port_wait() {
     assert!(rig.st.port_wait.is_none());
 }
 
+/// #261 review: a registration that finds its port taken again right after
+/// the wait goes back to waiting, once in a row; anything else, and the same
+/// thing straight after, fails as usual.
+#[test]
+fn a_port_taken_again_is_handed_back_to_the_wait_once() {
+    let mut rig = Rig::new();
+    let busy = || BridgeError::PortBusy("failed to open serial /dev/ttyUSB0: locked".into());
+    assert!(rig.st.give_port_back(&busy(), false), "handed back");
+    assert!(!rig.st.give_port_back(&busy(), false), "not twice in a row");
+    assert!(
+        rig.st.give_port_back(&port_missing(0), false),
+        "again after a counted one"
+    );
+    rig.st.on_renewal_success();
+    assert!(rig.st.give_port_back(&busy(), false), "a success resets it");
+    rig.st.port_given_back = false;
+    for (what, e, pcsc_reader) in [
+        ("card reader", busy(), true),
+        ("stranded", stranded_port(), false),
+        ("out of step", port_out_of_step(0), false),
+        (
+            "rejected",
+            BridgeError::Ims("renewal REGISTER rejected: 403".into()),
+            false,
+        ),
+    ] {
+        assert!(!rig.st.give_port_back(&e, pcsc_reader), "{what}");
+    }
+}
+
+/// #261 review: while the port is waited for, the line still reports the
+/// registration that is serving its calls, not "renewing".
+#[test]
+fn a_line_waiting_for_its_port_stays_registered() {
+    let mut rig = super::test_rig::Rig::new();
+    rig.st.reauth_env.wait_for_port = Arc::new(|_| {
+        std::thread::sleep(Duration::from_millis(500));
+        Ok(())
+    });
+    rig.with(|st, session, p| {
+        {
+            let mut status = p.status.lock().unwrap();
+            status.state = crate::ims::RegistrationState::Registered;
+            status.expires_at = Some(SystemTime::now() + Duration::from_secs(3600));
+        }
+        assert!(!st.modem_port_ready(session, p).unwrap(), "still waiting");
+        let status = p.status.lock().unwrap();
+        assert_eq!(status.state, crate::ims::RegistrationState::Registered);
+        assert!(status.health_at(SystemTime::now()).registered);
+    });
+}
+
+/// A failed wait is recorded as the registration's failure, on the budget.
+#[test]
+fn a_failed_port_wait_is_recorded_as_a_failed_registration() {
+    let mut rig = super::test_rig::Rig::new();
+    rig.st.reauth_env.wait_for_port = Arc::new(|_| Err(port_missing(0)));
+    rig.with(|st, session, p| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while st.consecutive_renewal_failures == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the failed wait was never recorded"
+            );
+            assert!(!st.modem_port_ready(session, p).unwrap());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            p.status.lock().unwrap().state,
+            crate::ims::RegistrationState::Failed
+        );
+    });
+    assert_eq!(rig.st.consecutive_renewal_failures, 1);
+}
+
 #[test]
 fn the_port_wait_bound_covers_a_last_attempt_begun_at_the_end_of_the_wait() {
     let attempt =

@@ -2765,6 +2765,9 @@ struct LoopState {
     /// on a thread of its own so the loop keeps serving calls (#261). See
     /// [`LoopState::modem_port_gate`].
     port_wait: Option<crate::ims::registration_auth::SimWorker<()>>,
+    /// The last full registration handed its turn back to the port wait
+    /// ([`LoopState::give_port_back`]).
+    port_given_back: bool,
     /// Final error answers to in-place refreshes since the last accepted one.
     refresh_rejections: u32,
     /// Set after [`registration_refresh::REJECTIONS_BEFORE_FALLBACK`] rejections
@@ -2832,6 +2835,7 @@ impl LoopState {
             retired_gm: Vec::new(),
             reauth_env: registration_refresh::ReauthEnv::default(),
             port_wait: None,
+            port_given_back: false,
             refresh_rejections: 0,
             refresh_fallback: false,
             refresh_repaired: false,
@@ -2967,6 +2971,7 @@ impl LoopState {
         self.last_registered = Instant::now();
         self.early_loss_counted = false;
         self.rejection = None;
+        self.port_given_back = false;
         self.backoff = RETRY_INITIAL_BACKOFF;
         self.consecutive_renewal_failures = 0;
         self.next_renewal_attempt = None;
@@ -3154,6 +3159,63 @@ impl LoopState {
     fn schedule_card_retry(&mut self) {
         self.next_renewal_attempt = Some(Instant::now() + self.backoff);
         self.backoff = next_backoff(self.backoff, RETRY_MAX_BACKOFF);
+    }
+
+    /// [`Self::modem_port_gate`] for `on_idle_tick`: `Ok(true)` when the full
+    /// registration may start now, `Ok(false)` while the port is still being
+    /// waited for or after the wait failed, which is then recorded as this
+    /// registration's failure, as the same error from inside it was. The
+    /// line's registration state is left as it is while waiting: the current
+    /// registration still serves calls (#261 review).
+    fn modem_port_ready(
+        &mut self,
+        session: &crate::ims::RegisteredSession,
+        p: &DispatchParams,
+    ) -> BridgeResult<bool> {
+        let e = match self.modem_port_gate(p.reg_cfg, Instant::now()) {
+            PortGate::Ready => return Ok(true),
+            PortGate::Waiting => return Ok(false),
+            PortGate::Failed(e) => e,
+        };
+        self.rejection = None;
+        self.port_given_back = false;
+        tracing::warn!(
+            error = %e,
+            retry_in_secs = self.backoff.as_secs(),
+            "registration renewal failed, retrying with backoff"
+        );
+        p.obs
+            .report_registration_attempt(map_registration_error(&e));
+        p.obs.set_registered(false);
+        let mut guard = p.status.lock().unwrap_or_else(|e| e.into_inner());
+        guard.state = crate::ims::RegistrationState::Failed;
+        guard.last_failure = Some((SystemTime::now(), e.to_string()));
+        drop(guard);
+        self.on_full_renewal_failure(
+            session.pcscf_addr.ip(),
+            &RegisterFailure::from(e),
+            false,
+            p.reg_cfg.pcsc_reader,
+        )
+        .map(|()| false)
+    }
+
+    /// Whether a full registration that failed with `e` goes back to waiting
+    /// for its port instead of failing (#261 review). The registration opens
+    /// a modem's port once, without waiting
+    /// ([`crate::ims::open_card_without_waiting`]), right after the
+    /// background wait found it free; another program can still take it in
+    /// between, or the node can drop out again. That is not a failed
+    /// registration but the port being contended, so it is handed back to the
+    /// background wait instead of being waited out on the loop. Once in a
+    /// row: if the port is taken again straight after the next wait too, the
+    /// failure counts as usual, so the re-attach hook cannot run in a loop.
+    fn give_port_back(&mut self, e: &BridgeError, pcsc_reader: bool) -> bool {
+        let contended =
+            !pcsc_reader && matches!(e, BridgeError::PortBusy(_) | BridgeError::PortMissing(_));
+        let give_back = contended && !self.port_given_back;
+        self.port_given_back = give_back;
+        give_back
     }
 
     /// Whether a full registration may start: on a modem line, only once its
@@ -5407,37 +5469,8 @@ impl LoopState {
                 return Ok(());
             }
         }
-        // A modem line's port is waited for off the loop, so calls keep being
-        // served meanwhile (#261 defect 3). A failed wait is this
-        // registration's failure, as the same error from inside it was.
-        match self.modem_port_gate(p.reg_cfg, Instant::now()) {
-            PortGate::Ready => {}
-            PortGate::Waiting => {
-                p.status.lock().unwrap_or_else(|e| e.into_inner()).state =
-                    crate::ims::RegistrationState::Renewing;
-                return Ok(());
-            }
-            PortGate::Failed(e) => {
-                self.rejection = None;
-                tracing::warn!(
-                    error = %e,
-                    retry_in_secs = self.backoff.as_secs(),
-                    "registration renewal failed, retrying with backoff"
-                );
-                p.obs
-                    .report_registration_attempt(map_registration_error(&e));
-                p.obs.set_registered(false);
-                let mut guard = p.status.lock().unwrap_or_else(|e| e.into_inner());
-                guard.state = crate::ims::RegistrationState::Failed;
-                guard.last_failure = Some((SystemTime::now(), e.to_string()));
-                drop(guard);
-                return self.on_full_renewal_failure(
-                    session.pcscf_addr.ip(),
-                    &RegisterFailure::from(e),
-                    false,
-                    p.reg_cfg.pcsc_reader,
-                );
-            }
+        if !self.modem_port_ready(session, p)? {
+            return Ok(());
         }
         // The rejection cooldown's one attempt (FR-011): from here on a
         // failure lands on the ordinary ladder, which the rejection reset.
@@ -5452,8 +5485,12 @@ impl LoopState {
         // while holding the lock would otherwise stall this loop outside any
         // budget, which is precisely the second route to the 2026-08-16 outage.
         let _phase = p.progress.phase_guard(watchdog::Phase::Renewal);
-        p.status.lock().unwrap_or_else(|e| e.into_inner()).state =
-            crate::ims::RegistrationState::Renewing;
+        // Renewing only now, when the blocking registration starts: the
+        // port wait before it leaves the line's state alone (#261 review).
+        let state_before = std::mem::replace(
+            &mut p.status.lock().unwrap_or_else(|e| e.into_inner()).state,
+            crate::ims::RegistrationState::Renewing,
+        );
         // Hold the modem lock across the whole renewal: the hook re-attaches
         // (drives the modem) and `attempt_renewal` re-reads the IMEI over the
         // AT port. Serialises with the cellular SMS reader that shares that
@@ -5538,6 +5575,14 @@ impl LoopState {
         }
         let target = self.pool.select(SystemTime::now()).addr;
         match attempt_renewal(&p.reg_cfg.with_pcscf(target)) {
+            Err(failure) if self.give_port_back(&failure.error, p.reg_cfg.pcsc_reader) => {
+                tracing::info!(
+                    error = %failure.error,
+                    "the modem port was taken again before the registration could open it; \
+                     waiting for it in the background"
+                );
+                p.status.lock().unwrap_or_else(|e| e.into_inner()).state = state_before;
+            }
             Ok(new_session) => {
                 self.pool.on_registered(target);
                 tracing::info!(pcscf = %target, outcome = "registered", "registration through P-CSCF");

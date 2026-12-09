@@ -1224,11 +1224,22 @@ fn open_modem_waiting<T, E: std::fmt::Display>(
     }
 }
 
+/// [`open_card`] with one bounded open of a modem's port instead of the wait
+/// for a held or missing one: an agent's full registration, which waited for
+/// the port off its loop first ([`wait_for_modem_port`], #261). A port taken
+/// again in between fails at once, as `PortBusy` or `PortMissing`, and the
+/// agent goes back to waiting in the background. A card-reader line opens its
+/// card exactly as [`open_card`] does.
+pub(crate) fn open_card_without_waiting(cfg: &ImsRegisterConfig) -> BridgeResult<OpenedCard> {
+    open_card_with(cfg, || AtCommander::open(&cfg.modem_port))
+}
+
 /// Waits for a modem line's port to open, as [`open_card`] does, and closes
 /// it again (#261 defect 3). Runs on a thread of its own before a full
 /// registration, so the agent's loop keeps serving calls while the port is
 /// held by `vowifi-usim-bridge`, the SMS sweep, or is missing for a moment;
-/// the registration's own open then normally finds it free.
+/// the registration's own open, which does not wait
+/// ([`open_card_without_waiting`]), then normally finds it free.
 pub(crate) fn wait_for_modem_port(cfg: &ImsRegisterConfig) -> BridgeResult<()> {
     open_modem_waiting(
         &cfg.modem_port.to_string_lossy(),
@@ -1615,13 +1626,24 @@ pub(crate) fn register_session_with(
     cfg: &ImsRegisterConfig,
     read_sms_counter: bool,
 ) -> BridgeResult<RegisteredSession> {
+    register_session_opening(cfg, read_sms_counter, open_card)
+}
+
+/// [`register_session_with`], opening the SIM with `open`: [`open_card`], or
+/// [`open_card_without_waiting`] for a full registration whose port the agent
+/// has already waited for off its loop (#261).
+pub(crate) fn register_session_opening(
+    cfg: &ImsRegisterConfig,
+    read_sms_counter: bool,
+    open: fn(&ImsRegisterConfig) -> BridgeResult<OpenedCard>,
+) -> BridgeResult<RegisteredSession> {
     let OpenedCard {
         mut card,
         imsi,
         imei,
         opened,
         aid,
-    } = open_card(cfg)?;
+    } = open(cfg)?;
     let (smsc, sms_counter) = read_sim_sms_settings(card.as_mut(), &aid, read_sms_counter);
 
     let realm = format!("ims.mnc{}.mcc{}.3gppnetwork.org", cfg.mnc, cfg.mcc);
@@ -2869,6 +2891,26 @@ mod tests {
         );
         assert_eq!(opened, Ok("commander"));
         assert!(slept.is_empty(), "a free port must not delay registration");
+    }
+
+    /// #261 review: a full registration's own open does not wait for a
+    /// missing port (`open_card` would, for 30 s); the agent hands that back
+    /// to its background wait.
+    #[test]
+    fn a_full_registrations_open_does_not_wait_for_the_port() {
+        let mut cfg = test_register_config();
+        cfg.modem_port = "/nonexistent/at-open-test/no-wait".into();
+        cfg.pcsc_reader = false;
+        let started = std::time::Instant::now();
+        let Err(e) = open_card_without_waiting(&cfg) else {
+            panic!("a missing port opened");
+        };
+        assert!(matches!(e, BridgeError::PortMissing(_)), "{e:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     /// #261: only another process's lock is blamed on `vowifi-usim-bridge`,
