@@ -192,6 +192,18 @@ pub(crate) const RETRY_MAX_BACKOFF: Duration = Duration::from_secs(120);
 /// out of reach is not counted: exiting buys an `AT+CFUN` power cycle, which a
 /// card reader cannot use (#233, [`LoopState::on_full_renewal_failure`]).
 const MAX_CONSECUTIVE_RENEWAL_FAILURES: u32 = 6;
+
+/// Where a full registration stands on its modem port (#261 defect 3); see
+/// `LoopState::modem_port_gate`.
+#[derive(Debug)]
+enum PortGate {
+    /// The port could be opened, or the line needs none: register now.
+    Ready,
+    /// The port is still being waited for, off the loop.
+    Waiting,
+    /// The wait failed; this is the registration's failure.
+    Failed(BridgeError),
+}
 /// How long a fresh registration must last before the network dropping it
 /// reads as a new event rather than as that registration having failed.
 ///
@@ -2738,9 +2750,9 @@ struct LoopState {
     registration_refresh: Option<registration_refresh::PendingRegister>,
     /// A challenge to the refresh that the SIM is answering on its own thread.
     challenged: Option<registration_refresh::Challenged>,
-    /// A card-reader line is waiting for a SIM it could not reach, keeping its
-    /// registration meanwhile (#233). Never set on a modem line. Never set
-    /// together with `challenged`: entering the wait consumes the challenge,
+    /// The line is waiting for a SIM it could not reach, keeping its
+    /// registration meanwhile: a card-reader line's card (#233), a modem
+    /// line's modem (specs/170). Never set together with `challenged`: entering the wait consumes the challenge,
     /// and no REGISTER (so no new challenge) goes out while it lasts. Cleared
     /// when the card answers, and before any full registration.
     awaiting_card: Option<registration_refresh::AwaitingCard>,
@@ -2749,6 +2761,10 @@ struct LoopState {
     retired_gm: Vec<registration_refresh::RetiredLeg>,
     /// The SIM and kernel a re-authentication uses; see [`registration_refresh::ReauthEnv`].
     reauth_env: registration_refresh::ReauthEnv,
+    /// A modem line's wait for its port before a full registration, running
+    /// on a thread of its own so the loop keeps serving calls (#261). See
+    /// [`LoopState::modem_port_gate`].
+    port_wait: Option<crate::ims::registration_auth::SimWorker<()>>,
     /// Final error answers to in-place refreshes since the last accepted one.
     refresh_rejections: u32,
     /// Set after [`registration_refresh::REJECTIONS_BEFORE_FALLBACK`] rejections
@@ -2815,6 +2831,7 @@ impl LoopState {
             awaiting_card: None,
             retired_gm: Vec::new(),
             reauth_env: registration_refresh::ReauthEnv::default(),
+            port_wait: None,
             refresh_rejections: 0,
             refresh_fallback: false,
             refresh_repaired: false,
@@ -3137,6 +3154,45 @@ impl LoopState {
     fn schedule_card_retry(&mut self) {
         self.next_renewal_attempt = Some(Instant::now() + self.backoff);
         self.backoff = next_backoff(self.backoff, RETRY_MAX_BACKOFF);
+    }
+
+    /// Whether a full registration may start: on a modem line, only once its
+    /// port could be opened (#261 defect 3). The wait for a port that is held
+    /// by `vowifi-usim-bridge` or the SMS sweep, or missing for a moment, used
+    /// to run inside the registration, on this loop, for up to
+    /// [`crate::ims::MODEM_OPEN_MAX_WAIT`] per attempt, and every call that
+    /// arrived meanwhile was refused. It now runs on a thread of its own:
+    /// the first pass starts it and every pass until it ends returns
+    /// [`PortGate::Waiting`]. A wait that fails, or outlives
+    /// [`crate::ims::MODEM_PORT_WAIT_BOUND`], is the registration's failure,
+    /// exactly as the same error from inside it was. A card-reader line's
+    /// open does not wait, so it is always [`PortGate::Ready`].
+    fn modem_port_gate(&mut self, cfg: &ImsRegisterConfig, now: Instant) -> PortGate {
+        if cfg.pcsc_reader {
+            return PortGate::Ready;
+        }
+        let Some(wait) = self.port_wait.take() else {
+            let wait_for_port = Arc::clone(&self.reauth_env.wait_for_port);
+            let cfg = cfg.clone();
+            self.port_wait = Some(crate::ims::registration_auth::SimWorker::spawn_bounded(
+                crate::ims::MODEM_PORT_WAIT_BOUND,
+                move || wait_for_port(&cfg),
+            ));
+            return PortGate::Waiting;
+        };
+        match wait.poll() {
+            Some(Ok(())) => PortGate::Ready,
+            Some(Err(e)) => PortGate::Failed(e),
+            None if wait.overdue(now) => PortGate::Failed(BridgeError::PortOpenStalled(format!(
+                "{} could not be opened within {} s",
+                cfg.modem_port.display(),
+                crate::ims::MODEM_PORT_WAIT_BOUND.as_secs()
+            ))),
+            None => {
+                self.port_wait = Some(wait);
+                PortGate::Waiting
+            }
+        }
     }
 
     /// A full registration through `target` failed. On a card-reader line, a
@@ -5312,12 +5368,15 @@ impl LoopState {
         // renegotiate a Gm SA that has gone dead underneath the connection
         // (R6). A scheduled renewal (`due`) proceeds as before.
         if !due && !self.force_renewal {
+            // No full registration is coming, so neither is a port wait's use.
+            self.port_wait = None;
             return Ok(());
         }
         // An ordinary refresh runs in place on the live connection and is
         // driven every pass by `drive_registration_refresh`; it is never held
         // for a call. Only the disruptive full re-registration below is.
         if self.in_place_refresh_possible(session, expires_at) {
+            self.port_wait = None;
             return Ok(());
         }
         // Renewal is genuinely due. Hold it if a call is in progress, or an
@@ -5346,6 +5405,38 @@ impl LoopState {
         if let Some(next_attempt) = self.next_renewal_attempt {
             if Instant::now() < next_attempt {
                 return Ok(());
+            }
+        }
+        // A modem line's port is waited for off the loop, so calls keep being
+        // served meanwhile (#261 defect 3). A failed wait is this
+        // registration's failure, as the same error from inside it was.
+        match self.modem_port_gate(p.reg_cfg, Instant::now()) {
+            PortGate::Ready => {}
+            PortGate::Waiting => {
+                p.status.lock().unwrap_or_else(|e| e.into_inner()).state =
+                    crate::ims::RegistrationState::Renewing;
+                return Ok(());
+            }
+            PortGate::Failed(e) => {
+                self.rejection = None;
+                tracing::warn!(
+                    error = %e,
+                    retry_in_secs = self.backoff.as_secs(),
+                    "registration renewal failed, retrying with backoff"
+                );
+                p.obs
+                    .report_registration_attempt(map_registration_error(&e));
+                p.obs.set_registered(false);
+                let mut guard = p.status.lock().unwrap_or_else(|e| e.into_inner());
+                guard.state = crate::ims::RegistrationState::Failed;
+                guard.last_failure = Some((SystemTime::now(), e.to_string()));
+                drop(guard);
+                return self.on_full_renewal_failure(
+                    session.pcscf_addr.ip(),
+                    &RegisterFailure::from(e),
+                    false,
+                    p.reg_cfg.pcsc_reader,
+                );
             }
         }
         // The rejection cooldown's one attempt (FR-011): from here on a

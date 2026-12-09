@@ -1224,6 +1224,33 @@ fn open_modem_waiting<T, E: std::fmt::Display>(
     }
 }
 
+/// Waits for a modem line's port to open, as [`open_card`] does, and closes
+/// it again (#261 defect 3). Runs on a thread of its own before a full
+/// registration, so the agent's loop keeps serving calls while the port is
+/// held by `vowifi-usim-bridge`, the SMS sweep, or is missing for a moment;
+/// the registration's own open then normally finds it free.
+pub(crate) fn wait_for_modem_port(cfg: &ImsRegisterConfig) -> BridgeResult<()> {
+    open_modem_waiting(
+        &cfg.modem_port.to_string_lossy(),
+        MODEM_OPEN_MAX_WAIT,
+        MODEM_OPEN_RETRY_INTERVAL,
+        || AtCommander::open(&cfg.modem_port),
+        modem_wait_reason,
+        std::time::Instant::now,
+        std::thread::sleep,
+    )
+    .map(drop)
+}
+
+/// How long the loop waits for [`wait_for_modem_port`] before it gives up on
+/// it: the whole wait, plus a last attempt begun just before its end, which
+/// takes at most its bounded device open and its sync (#239, #237).
+pub(crate) const MODEM_PORT_WAIT_BOUND: std::time::Duration = std::time::Duration::from_secs(
+    MODEM_OPEN_MAX_WAIT.as_secs()
+        + 2 * (crate::modules::at_commander::DEFAULT_TIMEOUT.as_secs()
+            + crate::modules::at_commander::WORKER_GRACE.as_secs()),
+);
+
 /// Why a failed open of a modem port is worth waiting out, in the words the
 /// wait logs, or `None` when waiting cannot free it: the modem did not come
 /// into step (#237, #239), or a stuck worker of this process holds the port

@@ -1206,6 +1206,7 @@ impl Rig {
         let table = kernel.clone();
         rig.st.reauth_env = registration_refresh::ReauthEnv {
             open_card: Arc::new(card(replies, sim_delay)),
+            wait_for_port: Arc::new(|_| Ok(())),
             xfrm: Arc::new(move || Box::new(table.clone())),
             timing: crate::ims::registration_auth::CardTiming::default(),
         };
@@ -2627,6 +2628,102 @@ fn modem_line_unreachable_failures_still_count() {
             "failure {n}"
         );
     }
+}
+
+// --- a modem line's port is waited for off the loop (#261 defect 3) -------
+
+/// Polls the gate until it stops waiting, failing past `within`.
+fn gate_until_settled(rig: &mut Rig, within: Duration) -> super::PortGate {
+    let deadline = Instant::now() + within;
+    loop {
+        match rig.st.modem_port_gate(&rig.cfg.clone(), Instant::now()) {
+            super::PortGate::Waiting => {
+                assert!(Instant::now() < deadline, "the port wait never ended");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            settled => return settled,
+        }
+    }
+}
+
+/// The 2026-12-08 case: the port is held for a while. The loop is not held
+/// with it; it hears "waiting" at once and registers once the port is free.
+#[test]
+fn a_modem_lines_port_is_waited_for_off_the_loop() {
+    let mut rig = Rig::new();
+    let waits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&waits);
+    rig.st.reauth_env.wait_for_port = Arc::new(move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(300));
+        Ok(())
+    });
+    let started = Instant::now();
+    let first = rig.st.modem_port_gate(&rig.cfg.clone(), Instant::now());
+    assert!(matches!(first, super::PortGate::Waiting), "{first:?}");
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "the loop waited for the port: {:?}",
+        started.elapsed()
+    );
+    let settled = gate_until_settled(&mut rig, Duration::from_secs(3));
+    assert!(matches!(settled, super::PortGate::Ready), "{settled:?}");
+    assert_eq!(
+        waits.load(Ordering::SeqCst),
+        1,
+        "one wait, not one per pass"
+    );
+    assert!(rig.st.port_wait.is_none());
+}
+
+/// A wait that fails is the registration's failure, with the wait's error.
+#[test]
+fn a_failed_port_wait_is_the_registrations_failure() {
+    let mut rig = Rig::new();
+    rig.st.reauth_env.wait_for_port = Arc::new(|_| Err(port_missing(0)));
+    let settled = gate_until_settled(&mut rig, Duration::from_secs(3));
+    let super::PortGate::Failed(e) = settled else {
+        panic!("{settled:?}");
+    };
+    assert!(matches!(e, BridgeError::PortMissing(_)), "{e:?}");
+    assert!(rig.st.port_wait.is_none(), "the next attempt starts afresh");
+}
+
+/// A wait stuck past its bound is given up on as a port that did not open.
+#[test]
+fn a_port_wait_past_its_bound_fails_as_a_stalled_open() {
+    let mut rig = Rig::new();
+    rig.st.reauth_env.wait_for_port = Arc::new(|_| {
+        std::thread::sleep(Duration::from_secs(5));
+        Ok(())
+    });
+    let first = rig.st.modem_port_gate(&rig.cfg.clone(), Instant::now());
+    assert!(matches!(first, super::PortGate::Waiting), "{first:?}");
+    let later = Instant::now() + crate::ims::MODEM_PORT_WAIT_BOUND + Duration::from_secs(1);
+    let settled = rig.st.modem_port_gate(&rig.cfg.clone(), later);
+    let super::PortGate::Failed(e) = settled else {
+        panic!("{settled:?}");
+    };
+    assert!(e.is_port_open_stalled(), "{e:?}");
+}
+
+/// A card-reader line's open does not wait: no port wait is started.
+#[test]
+fn a_card_reader_line_registers_without_a_port_wait() {
+    let mut rig = Rig::new();
+    rig.cfg.pcsc_reader = true;
+    rig.st.reauth_env.wait_for_port = Arc::new(|_| panic!("a card reader has no port"));
+    let gate = rig.st.modem_port_gate(&rig.cfg.clone(), Instant::now());
+    assert!(matches!(gate, super::PortGate::Ready), "{gate:?}");
+    assert!(rig.st.port_wait.is_none());
+}
+
+#[test]
+fn the_port_wait_bound_covers_a_last_attempt_begun_at_the_end_of_the_wait() {
+    let attempt =
+        crate::modules::at_commander::command_wait(crate::modules::at_commander::DEFAULT_TIMEOUT)
+            * 2;
+    assert!(crate::ims::MODEM_PORT_WAIT_BOUND >= crate::ims::MODEM_OPEN_MAX_WAIT + attempt);
 }
 
 fn stranded_port() -> BridgeError {

@@ -239,6 +239,17 @@ impl<T: Send + 'static> SimWorker<T> {
     }
 }
 
+impl<T: Send + 'static> SimWorker<T> {
+    /// Runs `work` on a thread of its own, to be given up on after `bound`:
+    /// any blocking SIM or modem step the loop must not wait in itself.
+    pub(crate) fn spawn_bounded<W>(bound: Duration, work: W) -> Self
+    where
+        W: FnOnce() -> BridgeResult<T> + Send + 'static,
+    {
+        Self::start(bound, move |_| work())
+    }
+}
+
 impl<T> SimWorker<T> {
     /// The result if the thread has finished, without waiting for it.
     pub(crate) fn poll(&self) -> Option<BridgeResult<T>> {

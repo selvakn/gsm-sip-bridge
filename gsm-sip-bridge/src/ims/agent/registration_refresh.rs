@@ -1179,18 +1179,22 @@ impl LoopState {
 #[derive(Clone)]
 pub(super) struct ReauthEnv {
     pub(super) open_card: OpenCard,
+    /// Waits for a modem line's port before a full registration (#261).
+    pub(super) wait_for_port: WaitForPort,
     pub(super) xfrm: XfrmFactory,
     pub(super) timing: CardTiming,
 }
 
 pub(super) type OpenCard =
     Arc<dyn Fn(&ImsRegisterConfig) -> BridgeResult<crate::ims::OpenedCard> + Send + Sync>;
+pub(super) type WaitForPort = Arc<dyn Fn(&ImsRegisterConfig) -> BridgeResult<()> + Send + Sync>;
 pub(super) type XfrmFactory = Arc<dyn Fn() -> Box<dyn XfrmBackend> + Send + Sync>;
 
 impl Default for ReauthEnv {
     fn default() -> Self {
         Self {
             open_card: Arc::new(crate::ims::open_card_for_reauth),
+            wait_for_port: Arc::new(crate::ims::wait_for_modem_port),
             xfrm: Arc::new(|| Box::new(IpXfrm)),
             timing: CardTiming::default(),
         }

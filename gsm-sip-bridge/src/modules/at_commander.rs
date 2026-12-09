@@ -53,7 +53,7 @@ const RADIO_CYCLE_DELAY: Duration = Duration::from_secs(4);
 /// always answers first and this outer wait never fires. It exists only to
 /// catch the case the worker cannot report itself: its own `read(2)` never
 /// returning.
-const WORKER_GRACE: Duration = Duration::from_secs(2);
+pub(crate) const WORKER_GRACE: Duration = Duration::from_secs(2);
 
 /// How long a caller waits for the device open of a port with this timeout
 /// (#239): the same `timeout + WORKER_GRACE` the open's sync waits, so a failed
