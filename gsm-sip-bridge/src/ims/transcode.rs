@@ -413,13 +413,30 @@ impl RtpSender {
     /// AMR-NB, 16kHz for AMR-WB and L16) — the two directions can therefore
     /// step by different amounts.
     fn send(&mut self, socket: &UdpSocket, payload: &[u8], samples: u32) -> io::Result<()> {
-        let pkt = rtp::build_packet(
+        self.send_marked(socket, payload, samples, false)
+    }
+
+    /// [`Self::send`] with the RTP marker bit set when `marker` is true:
+    /// RFC 4733 §2.2.2 marks the first packet of a new event with it, and
+    /// a far end that keys event starts on it may otherwise merge or miss
+    /// digits.
+    fn send_marked(
+        &mut self,
+        socket: &UdpSocket,
+        payload: &[u8],
+        samples: u32,
+        marker: bool,
+    ) -> io::Result<()> {
+        let mut pkt = rtp::build_packet(
             self.seq,
             self.timestamp,
             self.ssrc,
             self.payload_type,
             payload,
         );
+        if marker {
+            pkt[1] |= 0x80;
+        }
         self.seq = self.seq.wrapping_add(1);
         self.timestamp = self.timestamp.wrapping_add(samples);
         socket.send(&pkt).map(|_| ())
@@ -871,8 +888,10 @@ fn relay_direction(
                 let mut event = pkt.payload.to_vec();
                 rtp::rescale_event_duration(&mut event, src_event_clock, dst_event_clock);
                 // 0 samples: repeated packets for one event share a timestamp: it
-                // is only bumped, above, when a new event starts.
-                if let Err(e) = dtmf_sender.send(&dst, &event, 0) {
+                // is only bumped, above, when a new event starts. The first
+                // packet of a new event carries the marker bit (RFC 4733
+                // §2.2.2); its repeats and end packets do not.
+                if let Err(e) = dtmf_sender.send_marked(&dst, &event, 0, new_keypress) {
                     tracing::warn!(error = %e, direction, "transcoding relay: DTMF forward failed");
                     return;
                 }
@@ -1393,6 +1412,11 @@ mod tests {
             "the event is forwarded with its 8 kHz duration (160) re-counted \
              in the veth leg's 16 kHz event clock (320)"
         );
+        assert_ne!(
+            buf[1] & 0x80,
+            0,
+            "RFC 4733 §2.2.2: the first packet of a new event carries the marker bit"
+        );
 
         // A retransmission of the same event (RFC 4733 §2.5.1.1: repeated
         // packets share one timestamp) must reuse the same output timestamp.
@@ -1406,6 +1430,11 @@ mod tests {
             repeat_ts, first_ts,
             "repeated packets for one keypress must keep a single output timestamp"
         );
+        assert_eq!(
+            buf[1] & 0x80,
+            0,
+            "a repeat of the same event must not be marked as a new one"
+        );
 
         // A genuinely new keypress (a new source timestamp) must advance it.
         let digit_2 = [2u8, 10, 0, 160];
@@ -1417,6 +1446,11 @@ mod tests {
         assert_ne!(
             second_ts, first_ts,
             "a new keypress must not reuse the previous one's timestamp"
+        );
+        assert_ne!(
+            buf[1] & 0x80,
+            0,
+            "each new keypress starts with the marker bit"
         );
 
         stop.store(true, Ordering::Relaxed);
