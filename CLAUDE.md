@@ -1,7 +1,7 @@
 <!-- SPECKIT START -->
 For additional context about technologies to be used, project structure,
 shell commands, and other important information, read the current plan at
-`specs/168-line-did/plan.md`.
+`specs/169-dtmf-marker-bit/plan.md`.
 <!-- SPECKIT END -->
 
 ## Pre-commit Checklist
