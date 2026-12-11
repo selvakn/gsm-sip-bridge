@@ -249,7 +249,8 @@ fn category_config(config: &AlertsConfig, category: AlertCategory) -> &CategoryA
     }
 }
 
-/// Files an alert transition on the web UI's event timeline.
+/// Files an alert transition: [`record_condition`] for the categories that
+/// have a condition to be in.
 ///
 /// `Sms` and `MissedCall` are one-shot notifications, not conditions that
 /// start and stop, so they have no place on a timeline of incidents (FR-050).
@@ -265,13 +266,34 @@ pub fn record_event(event: &CriticalEvent) {
     ) {
         return;
     }
-    crate::store::events::record_alert(
-        event.category.as_str(),
+    record_condition(
+        event.category,
         event.unit_id.as_deref(),
         event.kind == CriticalEventKind::Failure,
         &event.description,
         event.at,
     );
+}
+
+/// Records that an incident is open (`raised`) or over, in both places the
+/// web UI reads: the event timeline and `CRITICAL_EVENT_ACTIVE`.
+///
+/// This follows the condition, never the Discord delivery: a notice that is
+/// disabled, has no webhook or fails to send says nothing about whether the
+/// line is still down (#262). Safe to call again for a state already recorded.
+pub fn record_condition(
+    category: AlertCategory,
+    unit_id: Option<&str>,
+    raised: bool,
+    detail: &str,
+    at: Timestamp,
+) {
+    if let Some(unit_id) = unit_id {
+        crate::metrics::CRITICAL_EVENT_ACTIVE
+            .with_label_values(&[category.as_str(), unit_id])
+            .set(if raised { 1.0 } else { 0.0 });
+    }
+    crate::store::events::record_alert(category.as_str(), unit_id, raised, detail, at);
 }
 
 /// Files `event` on the timeline ([`record_event`]) and then [`deliver`]s it,
@@ -303,10 +325,10 @@ pub fn spawn_dispatch(
     handle.spawn(async move { deliver(&client, &config, event).await });
 }
 
-/// The Discord side of an alert, and nothing on the timeline: resolves
-/// enabled/webhook (FR-007/FR-008/FR-014), sends via `client` if applicable,
-/// and records the outcome in `CRITICAL_ALERTS_TOTAL`/`CRITICAL_EVENT_ACTIVE`
-/// plus a structured log line. Intended to be spawned (fire-and-forget, never
+/// The Discord side of an alert, and nothing about the incident's state:
+/// resolves enabled/webhook (FR-007/FR-008/FR-014), sends via `client` if
+/// applicable, and records the outcome in `CRITICAL_ALERTS_TOTAL` plus a
+/// structured log line. Intended to be spawned (fire-and-forget, never
 /// awaited by a call/SMS/AT-command hot path — FR-011), with the event already
 /// filed by [`record_event`]. Returns the outcome so a caller that needs to
 /// react to delivery success/failure (e.g. `metrics::ingest`'s
@@ -334,30 +356,6 @@ pub async fn deliver(
     crate::metrics::CRITICAL_ALERTS_TOTAL
         .with_label_values(&[event.category.as_str(), outcome.as_label()])
         .inc();
-    // Sms/MissedCall are one-shot events with no ongoing health state
-    // (data-model.md) — the active gauge only makes sense for the three
-    // categories that track a healthy/unhealthy condition over time.
-    let tracks_ongoing_health = matches!(
-        event.category,
-        AlertCategory::ModuleLifecycle
-            | AlertCategory::RegistrationLoss
-            | AlertCategory::TunnelFailure
-            | AlertCategory::LineDiscoveryFailed
-            | AlertCategory::GmConnectionLost
-            | AlertCategory::PcscfPoolExhausted
-    );
-    if tracks_ongoing_health {
-        if let Some(unit_id) = &event.unit_id {
-            let active = match event.kind {
-                CriticalEventKind::Failure => 1.0,
-                CriticalEventKind::Recovered => 0.0,
-            };
-            crate::metrics::CRITICAL_EVENT_ACTIVE
-                .with_label_values(&[event.category.as_str(), unit_id])
-                .set(active);
-        }
-    }
-
     match &outcome {
         AlertOutcome::Sent(status) => tracing::info!(
             category = event.category.as_str(),
