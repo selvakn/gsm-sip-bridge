@@ -822,8 +822,8 @@ impl LoopState {
         if self.challenged.is_some() {
             return self.drive_challenge(session, p, link, now);
         }
-        // Waiting for a card-reader SIM: no REGISTER goes out until the card
-        // answers, then the refresh below goes out at once (#233).
+        // Waiting for the SIM: no REGISTER goes out until it answers, then
+        // the refresh below goes out at once (#233, specs/170).
         if self.awaiting_card.is_some() && !self.drive_awaiting_card(p, now)? {
             return Ok(());
         }
@@ -1174,23 +1174,27 @@ impl LoopState {
 /// and the kernel's XFRM tables. Production uses the real ones; the tests
 /// substitute a SIM that answers from a script and a table that follows the
 /// kernel's rules, because CI has neither a modem nor `CAP_NET_ADMIN`. Nothing
-/// else about the procedure is replaced. `timing` is how a card-reader line
-/// deals with a SIM it cannot reach (#233); the tests shorten it.
+/// else about the procedure is replaced. `timing` is how a line deals with a
+/// SIM it cannot reach (#233, specs/170); the tests shorten it.
 #[derive(Clone)]
 pub(super) struct ReauthEnv {
     pub(super) open_card: OpenCard,
+    /// Waits for a modem line's port before a full registration (#261).
+    pub(super) wait_for_port: WaitForPort,
     pub(super) xfrm: XfrmFactory,
     pub(super) timing: CardTiming,
 }
 
 pub(super) type OpenCard =
     Arc<dyn Fn(&ImsRegisterConfig) -> BridgeResult<crate::ims::OpenedCard> + Send + Sync>;
+pub(super) type WaitForPort = Arc<dyn Fn(&ImsRegisterConfig) -> BridgeResult<()> + Send + Sync>;
 pub(super) type XfrmFactory = Arc<dyn Fn() -> Box<dyn XfrmBackend> + Send + Sync>;
 
 impl Default for ReauthEnv {
     fn default() -> Self {
         Self {
-            open_card: Arc::new(crate::ims::open_card),
+            open_card: Arc::new(crate::ims::open_card_for_reauth),
+            wait_for_port: Arc::new(crate::ims::wait_for_modem_port),
             xfrm: Arc::new(|| Box::new(IpXfrm)),
             timing: CardTiming::default(),
         }
@@ -1206,9 +1210,10 @@ const DRAIN: Duration = TRANSACTION_TIMEOUT;
 /// No pending call can hold a retired leg longer than this.
 const DRAIN_LIMIT: Duration = Duration::from_secs(600);
 
-/// A card-reader line gave up a challenge because its SIM could not be reached,
-/// and keeps the registration the network already granted while it waits for
-/// the card (#233). It checks the card locally on a doubling backoff and sends
+/// A line gave up a challenge because its SIM could not be reached, and keeps
+/// the registration the network already granted while it waits for the SIM: a
+/// card-reader line for its card (#233), a modem line for its modem
+/// (specs/170). It checks the SIM locally on a doubling backoff and sends
 /// a fresh in-place refresh once the card answers. It registers in full only
 /// when the registration is about to end with no call in progress, or when
 /// another path asks for a full registration. See `drive_awaiting_card`.
@@ -1309,17 +1314,16 @@ impl LoopState {
             "the network challenged the refresh; answering in the background"
         );
         self.challenged = Some(Challenged {
+            // Every line puts the same challenge to its SIM again while the SIM
+            // is out of reach: a card-reader line's card (#233), or a modem
+            // line's modem (specs/170).
             work: {
                 let open = Arc::clone(&self.reauth_env.open_card);
-                if p.reg_cfg.pcsc_reader {
-                    Reauthentication::spawn_retrying(
-                        job,
-                        move |cfg| open(cfg),
-                        self.reauth_env.timing.clone(),
-                    )
-                } else {
-                    Reauthentication::spawn(job, move |cfg| open(cfg))
-                }
+                Reauthentication::spawn_retrying(
+                    job,
+                    move |cfg| open(cfg),
+                    self.reauth_env.timing.clone(),
+                )
             },
             offers: response
                 .headers_all("Security-Server")
@@ -1337,10 +1341,10 @@ impl LoopState {
     }
 
     /// Runs once per pass while the SIM works: takes the answer when it is in,
-    /// and gives up on one that takes too long. A modem line then registers in
-    /// full. A card-reader line whose card could not be reached (or did not
-    /// answer by the end of its retry window) keeps the registration and waits
-    /// for the card instead (#233).
+    /// and gives up on one that takes too long. A line whose SIM could not be
+    /// reached (or did not answer by the end of its retry window) keeps the
+    /// registration and waits for it: a card-reader line's card (#233), a
+    /// modem line's modem (specs/170). Any other failure registers in full.
     fn drive_challenge(
         &mut self,
         session: &mut RegisteredSession,
@@ -1353,14 +1357,10 @@ impl LoopState {
         };
         let Some(result) = challenged.work.poll() else {
             if challenged.work.overdue(now) {
-                if p.reg_cfg.pcsc_reader {
-                    let previous = challenged.work.finished_flag();
-                    drop(challenged);
-                    self.await_card(p, now, Some(previous), "the SIM did not answer in time");
-                    return Ok(());
-                }
-                return self
-                    .fall_back_to_full("the SIM did not answer the challenge in time".into());
+                let previous = challenged.work.finished_flag();
+                drop(challenged);
+                self.await_card(p, now, Some(previous), "the SIM did not answer in time");
+                return Ok(());
             }
             self.challenged = Some(challenged);
             return Ok(());
@@ -1371,7 +1371,7 @@ impl LoopState {
             work: _,
         } = challenged;
         match result {
-            Err(e) if p.reg_cfg.pcsc_reader && e.is_card_unreachable() => {
+            Err(e) if e.is_sim_out_of_reach() => {
                 self.await_card(p, now, None, &e.to_string());
                 Ok(())
             }
@@ -1582,9 +1582,9 @@ impl LoopState {
         });
     }
 
-    /// A card-reader line's challenge ran out of time to reach the SIM: drop
-    /// the challenge (the carry's reserved port with it) but keep the
-    /// registration, and wait for the card (#233). `force_renewal` is left as
+    /// A line's challenge ran out of time to reach the SIM: drop the challenge
+    /// (the carry's reserved port with it) but keep the registration, and wait
+    /// for the SIM (#233; on a modem line, for its modem, specs/170). `force_renewal` is left as
     /// it is. `previous` is the abandoned worker's done flag, when it may still
     /// be inside the card.
     fn await_card(
@@ -1620,7 +1620,7 @@ impl LoopState {
         });
     }
 
-    /// Runs once per pass while a card-reader line waits for its SIM (#233).
+    /// Runs once per pass while a line waits for its SIM (#233, specs/170).
     /// `true` when the card answered and the in-place refresh should go out
     /// now. Otherwise the pass ends here: no REGISTER goes out while the line
     /// waits, because each would spend one of the network's authentication
@@ -1679,7 +1679,7 @@ impl LoopState {
                     );
                     return Ok(true);
                 }
-                Some(Err(e)) if e.is_card_unreachable() => {
+                Some(Err(e)) if e.is_sim_out_of_reach() => {
                     tracing::debug!(error = %e, "the SIM is still out of reach");
                     waiting.schedule_next(now, &timing);
                 }

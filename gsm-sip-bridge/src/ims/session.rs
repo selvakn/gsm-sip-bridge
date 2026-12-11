@@ -323,10 +323,19 @@ pub(crate) fn next_backoff(current: Duration, max: Duration) -> Duration {
 /// `session`/`status` itself; the caller swaps them in only on success, so a
 /// failed attempt leaves the still-valid old session in place until it
 /// actually expires or a later retry succeeds.
+///
+/// The SIM is opened without waiting for a held or missing modem port: the
+/// agent has waited for it off its loop just before, and hands a port taken
+/// again in between back to that wait (#261).
 pub(crate) fn attempt_renewal(
     reg_cfg: &ImsRegisterConfig,
 ) -> Result<super::RegisteredSession, RegisterFailure> {
-    register_checked(reg_cfg, "renewal REGISTER rejected")
+    register_checked_opening(
+        reg_cfg,
+        "renewal REGISTER rejected",
+        false,
+        super::open_card_without_waiting,
+    )
 }
 
 /// A registration attempt that did not end in `200`, with what P-CSCF
@@ -358,15 +367,7 @@ impl std::fmt::Display for RegisterFailure {
 /// One full registration through `reg_cfg`'s P-CSCF; anything but a `200`
 /// final response is a [`RegisterFailure`] whose message starts with
 /// `rejected` (the session is cleaned up first). `Retry-After` is read before
-/// the cleanup discards the response.
-pub(crate) fn register_checked(
-    reg_cfg: &ImsRegisterConfig,
-    rejected: &str,
-) -> Result<super::RegisteredSession, RegisterFailure> {
-    register_checked_with(reg_cfg, rejected, false)
-}
-
-/// [`register_checked`], also reading the SIM's SMS counter when
+/// the cleanup discards the response. Also reads the SIM's SMS counter when
 /// `read_sms_counter` (`super::register_session_with`): the line's first
 /// registration.
 pub(crate) fn register_checked_with(
@@ -374,7 +375,18 @@ pub(crate) fn register_checked_with(
     rejected: &str,
     read_sms_counter: bool,
 ) -> Result<super::RegisteredSession, RegisterFailure> {
-    let mut new_session = super::register_session_with(reg_cfg, read_sms_counter)?;
+    register_checked_opening(reg_cfg, rejected, read_sms_counter, super::open_card)
+}
+
+/// [`register_checked_with`], opening the SIM with `open`
+/// (`super::register_session_opening`).
+fn register_checked_opening(
+    reg_cfg: &ImsRegisterConfig,
+    rejected: &str,
+    read_sms_counter: bool,
+    open: fn(&ImsRegisterConfig) -> BridgeResult<super::OpenedCard>,
+) -> Result<super::RegisteredSession, RegisterFailure> {
+    let mut new_session = super::register_session_opening(reg_cfg, read_sms_counter, open)?;
     if new_session.status != 200 {
         let status = new_session.status;
         let reason = new_session.reason.clone();

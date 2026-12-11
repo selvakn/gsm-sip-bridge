@@ -1172,9 +1172,11 @@ pub(crate) const MODEM_OPEN_MAX_WAIT: std::time::Duration = std::time::Duration:
 /// `failed to open serial /dev/ttyUSB0: Unable to acquire exclusive lock`,
 /// crash-looping until it happened to win a race.
 ///
-/// Only an error `retryable` accepts is waited out. A port whose modem did not
-/// answer its sync (#237, [`BridgeError::PortOutOfStep`]) is not another
-/// holder, and retrying it would cost a full sync bound per attempt.
+/// Only an error `wait_reason` gives a reason for is waited out, and the
+/// reason is what the wait logs ([`modem_wait_reason`] in production). A port
+/// whose modem did not answer its sync (#237, [`BridgeError::PortOutOfStep`])
+/// is not another holder, and retrying it would cost a full sync bound per
+/// attempt; nor is a port a stuck worker of this process holds (#261).
 ///
 /// The wait is measured on the clock against a deadline, not as the sum of
 /// its sleeps: an attempt can itself take up to the open's sync bound.
@@ -1186,7 +1188,7 @@ fn open_modem_waiting<T, E: std::fmt::Display>(
     max_wait: std::time::Duration,
     interval: std::time::Duration,
     mut open: impl FnMut() -> Result<T, E>,
-    retryable: impl Fn(&E) -> bool,
+    wait_reason: impl Fn(&E) -> Option<&'static str>,
     mut now: impl FnMut() -> std::time::Instant,
     mut sleep: impl FnMut(std::time::Duration),
 ) -> Result<T, E> {
@@ -1206,20 +1208,73 @@ fn open_modem_waiting<T, E: std::fmt::Display>(
                 return Ok(opened);
             }
             Err(e) => {
-                if !retryable(&e) || now() >= deadline {
+                let Some(reason) = wait_reason(&e) else {
+                    return Err(e);
+                };
+                if now() >= deadline {
                     return Err(e);
                 }
                 if !retried {
-                    tracing::warn!(
-                        port = %port,
-                        error = %e,
-                        "modem serial busy (vowifi-usim-bridge is probably mid-EAP); waiting"
-                    );
+                    tracing::warn!(port = %port, error = %e, "{reason}");
                 }
                 retried = true;
                 sleep(interval);
             }
         }
+    }
+}
+
+/// [`open_card`] with one bounded open of a modem's port instead of the wait
+/// for a held or missing one: an agent's full registration, which waited for
+/// the port off its loop first ([`wait_for_modem_port`], #261). A port taken
+/// again in between fails at once, as `PortBusy` or `PortMissing`, and the
+/// agent goes back to waiting in the background. A card-reader line opens its
+/// card exactly as [`open_card`] does.
+pub(crate) fn open_card_without_waiting(cfg: &ImsRegisterConfig) -> BridgeResult<OpenedCard> {
+    open_card_with(cfg, || AtCommander::open(&cfg.modem_port))
+}
+
+/// Waits for a modem line's port to open, as [`open_card`] does, and closes
+/// it again (#261 defect 3). Runs on a thread of its own before a full
+/// registration, so the agent's loop keeps serving calls while the port is
+/// held by `vowifi-usim-bridge`, the SMS sweep, or is missing for a moment;
+/// the registration's own open, which does not wait
+/// ([`open_card_without_waiting`]), then normally finds it free.
+pub(crate) fn wait_for_modem_port(cfg: &ImsRegisterConfig) -> BridgeResult<()> {
+    open_modem_waiting(
+        &cfg.modem_port.to_string_lossy(),
+        MODEM_OPEN_MAX_WAIT,
+        MODEM_OPEN_RETRY_INTERVAL,
+        || AtCommander::open(&cfg.modem_port),
+        modem_wait_reason,
+        std::time::Instant::now,
+        std::thread::sleep,
+    )
+    .map(drop)
+}
+
+/// How long the loop waits for [`wait_for_modem_port`] before it gives up on
+/// it: the whole wait, plus a last attempt begun just before its end, which
+/// takes at most its bounded device open and its sync (#239, #237).
+pub(crate) const MODEM_PORT_WAIT_BOUND: std::time::Duration = std::time::Duration::from_secs(
+    MODEM_OPEN_MAX_WAIT.as_secs()
+        + 2 * (crate::modules::at_commander::DEFAULT_TIMEOUT.as_secs()
+            + crate::modules::at_commander::WORKER_GRACE.as_secs()),
+);
+
+/// Why a failed open of a modem port is worth waiting out, in the words the
+/// wait logs, or `None` when waiting cannot free it: the modem did not come
+/// into step (#237, #239), or a stuck worker of this process holds the port
+/// (#261). Only a lock held by another process is blamed on
+/// `vowifi-usim-bridge`.
+fn modem_wait_reason(e: &BridgeError) -> Option<&'static str> {
+    match e {
+        e if e.is_port_out_of_step() => None,
+        BridgeError::PortBusy(_) => {
+            Some("modem serial busy (vowifi-usim-bridge is probably mid-EAP); waiting")
+        }
+        BridgeError::PortMissing(_) => Some("modem serial port is missing; waiting for it"),
+        _ => Some("modem serial could not be opened; waiting"),
     }
 }
 
@@ -1275,9 +1330,67 @@ pub(crate) fn log_aka_timings(
 
 /// Opens the line's SIM, whichever way it is reached. On a modem line it also
 /// selects the USIM; a card-reader line selects inside each AKA instead (see
-/// [`OpenedCard`]). The initial registration and a background
-/// re-authentication both start here.
+/// [`OpenedCard`]). The initial registration and the de-registration on stop
+/// start here; a refresh's re-authentication uses [`open_card_for_reauth`].
+///
+/// A modem's port is opened waiting out another holder for up to
+/// [`MODEM_OPEN_MAX_WAIT`] (and a missing node with it).
 pub(crate) fn open_card(cfg: &ImsRegisterConfig) -> BridgeResult<OpenedCard> {
+    open_card_with(cfg, || {
+        open_modem_waiting(
+            &cfg.modem_port.to_string_lossy(),
+            MODEM_OPEN_MAX_WAIT,
+            MODEM_OPEN_RETRY_INTERVAL,
+            || AtCommander::open(&cfg.modem_port),
+            modem_wait_reason,
+            std::time::Instant::now,
+            std::thread::sleep,
+        )
+    })
+}
+
+/// [`open_card`] for a refresh's re-authentication, which runs off the
+/// dispatch loop and does its own waiting (specs/170): the same challenge is
+/// put to the SIM again every few seconds while it is out of reach, and the
+/// line then checks it on a backoff. So a modem's port is opened once, with
+/// no wait of its own, and a modem that answers but whose SIM is not ready yet
+/// (typically for a few seconds after the modem was re-attached) is
+/// [`BridgeError::SimNotReady`], out of reach like a missing port. A
+/// card-reader line opens its card exactly as [`open_card`] does.
+pub(crate) fn open_card_for_reauth(cfg: &ImsRegisterConfig) -> BridgeResult<OpenedCard> {
+    open_card_with(cfg, || {
+        let mut at = AtCommander::open(&cfg.modem_port)?;
+        require_sim_ready(&mut at)?;
+        Ok(at)
+    })
+}
+
+/// `Err(SimNotReady)` unless the modem reports its SIM ready (`AT+CPIN?` is
+/// `READY`). An error reply to the query (`+CME ERROR: 10`, SIM not inserted;
+/// `14`, SIM busy) is the SIM not being ready too. A failure to talk to the
+/// modem at all keeps its own error.
+fn require_sim_ready(at: &mut AtCommander) -> BridgeResult<()> {
+    let status = match at.send_command("AT+CPIN?")? {
+        crate::modules::at_commander::AtResponse::Ok(lines) => lines
+            .iter()
+            .find_map(|l| l.strip_prefix("+CPIN:").map(|s| s.trim().to_string()))
+            .unwrap_or_else(|| "no status in the reply".to_string()),
+        crate::modules::at_commander::AtResponse::Error(e)
+        | crate::modules::at_commander::AtResponse::CmeError(_, e) => e,
+    };
+    if status == "READY" {
+        return Ok(());
+    }
+    Err(BridgeError::SimNotReady(format!(
+        "the modem's SIM is not ready: {status}"
+    )))
+}
+
+/// [`open_card`]'s body, with the modem line's port opened by `open_modem`.
+fn open_card_with(
+    cfg: &ImsRegisterConfig,
+    open_modem: impl FnOnce() -> BridgeResult<AtCommander>,
+) -> BridgeResult<OpenedCard> {
     let started = std::time::Instant::now();
     // A pcsc_reader line's SIM sits in a real PC/SC reader, not the modem at
     // `modem_port` (specs/023-omnikey-pcsc-vowifi). Only one `AtCommander` is
@@ -1307,15 +1420,7 @@ pub(crate) fn open_card(cfg: &ImsRegisterConfig) -> BridgeResult<OpenedCard> {
         reader_aid = Some(reader.aid().to_vec());
         card = Box::new(reader);
     } else {
-        let mut at = open_modem_waiting(
-            &cfg.modem_port.to_string_lossy(),
-            MODEM_OPEN_MAX_WAIT,
-            MODEM_OPEN_RETRY_INTERVAL,
-            || AtCommander::open(&cfg.modem_port),
-            |e: &BridgeError| !e.is_port_out_of_step(),
-            std::time::Instant::now,
-            std::thread::sleep,
-        )?;
+        let mut at = open_modem()?;
         imsi = match &cfg.imsi {
             Some(imsi) => imsi.clone(),
             None => at.query_imsi()?,
@@ -1459,7 +1564,7 @@ pub(crate) fn write_sms_counter(
             MODEM_OPEN_MAX_WAIT,
             MODEM_OPEN_RETRY_INTERVAL,
             || AtCommander::open(&cfg.modem_port),
-            |e: &BridgeError| !e.is_port_out_of_step(),
+            modem_wait_reason,
             std::time::Instant::now,
             std::thread::sleep,
         )?)
@@ -1521,13 +1626,24 @@ pub(crate) fn register_session_with(
     cfg: &ImsRegisterConfig,
     read_sms_counter: bool,
 ) -> BridgeResult<RegisteredSession> {
+    register_session_opening(cfg, read_sms_counter, open_card)
+}
+
+/// [`register_session_with`], opening the SIM with `open`: [`open_card`], or
+/// [`open_card_without_waiting`] for a full registration whose port the agent
+/// has already waited for off its loop (#261).
+pub(crate) fn register_session_opening(
+    cfg: &ImsRegisterConfig,
+    read_sms_counter: bool,
+    open: fn(&ImsRegisterConfig) -> BridgeResult<OpenedCard>,
+) -> BridgeResult<RegisteredSession> {
     let OpenedCard {
         mut card,
         imsi,
         imei,
         opened,
         aid,
-    } = open_card(cfg)?;
+    } = open(cfg)?;
     let (smsc, sms_counter) = read_sim_sms_settings(card.as_mut(), &aid, read_sms_counter);
 
     let realm = format!("ims.mnc{}.mcc{}.3gppnetwork.org", cfg.mnc, cfg.mcc);
@@ -2726,7 +2842,7 @@ mod tests {
                     Ok("commander")
                 }
             },
-            |_| true,
+            |_| Some("waiting"),
             std::time::Instant::now,
             |d| slept.push(d),
         );
@@ -2750,7 +2866,7 @@ mod tests {
                 attempts += 1;
                 Err("No such file or directory")
             },
-            |_| true,
+            |_| Some("waiting"),
             || clock.now(),
             |d| {
                 clock.advance(d);
@@ -2769,12 +2885,57 @@ mod tests {
             std::time::Duration::from_secs(30),
             std::time::Duration::from_secs(2),
             || Ok::<_, String>("commander"),
-            |_| true,
+            |_| Some("waiting"),
             std::time::Instant::now,
             |d| slept.push(d),
         );
         assert_eq!(opened, Ok("commander"));
         assert!(slept.is_empty(), "a free port must not delay registration");
+    }
+
+    /// #261 review: a full registration's own open does not wait for a
+    /// missing port (`open_card` would, for 30 s); the agent hands that back
+    /// to its background wait.
+    #[test]
+    fn a_full_registrations_open_does_not_wait_for_the_port() {
+        let mut cfg = test_register_config();
+        cfg.modem_port = "/nonexistent/at-open-test/no-wait".into();
+        cfg.pcsc_reader = false;
+        let started = std::time::Instant::now();
+        let Err(e) = open_card_without_waiting(&cfg) else {
+            panic!("a missing port opened");
+        };
+        assert!(matches!(e, BridgeError::PortMissing(_)), "{e:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// #261: only another process's lock is blamed on `vowifi-usim-bridge`,
+    /// and a port only a restart frees is not waited for.
+    #[test]
+    fn a_modem_open_is_waited_for_with_the_reason_it_failed() {
+        let mid_eap = "modem serial busy (vowifi-usim-bridge is probably mid-EAP); waiting";
+        assert_eq!(
+            modem_wait_reason(&BridgeError::PortBusy("x".into())),
+            Some(mid_eap)
+        );
+        let missing = modem_wait_reason(&BridgeError::PortMissing("x".into()));
+        assert!(
+            missing.is_some_and(|r| !r.contains("mid-EAP")),
+            "{missing:?}"
+        );
+        let other = modem_wait_reason(&BridgeError::Discovery("x".into()));
+        assert!(other.is_some_and(|r| !r.contains("mid-EAP")), "{other:?}");
+        for e in [
+            BridgeError::PortStranded("x".into()),
+            BridgeError::PortOutOfStep("x".into()),
+            BridgeError::PortOpenStalled("x".into()),
+        ] {
+            assert_eq!(modem_wait_reason(&e), None, "{e:?}");
+        }
     }
 
     /// A clock that moves only when a test moves it.
@@ -2815,7 +2976,7 @@ mod tests {
                 attempts += 1;
                 Err(BridgeError::PortOutOfStep("x".into()))
             },
-            |e: &BridgeError| !e.is_port_out_of_step(),
+            modem_wait_reason,
             std::time::Instant::now,
             |d| slept.push(d),
         );
@@ -2840,7 +3001,7 @@ mod tests {
                 clock.advance(std::time::Duration::from_millis(50));
                 Err("Unable to acquire exclusive lock on serial port")
             },
-            |_| true,
+            |_| Some("waiting"),
             || clock.now(),
             |d| clock.advance(d),
         );
@@ -3020,5 +3181,47 @@ mod tests {
         // A new registration that negotiated different offers replaces it.
         let fresh = test_session_with_sa(None, addr, Some("v2"));
         assert_eq!(fresh.security_verify(), Some("v2"));
+    }
+
+    // --- specs/170: a modem whose SIM is not ready is out of reach ----------
+
+    /// A commander over a scripted modem that answers `AT+CPIN?` with `reply`.
+    /// A socket stands in for the serial port, which CI does not have; the
+    /// commander, its worker and its sync are the real ones.
+    fn modem_answering_cpin(reply: &'static str) -> AtCommander {
+        use crate::modules::at_worker::test_modem;
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        ours.set_read_timeout(Some(std::time::Duration::from_millis(500)))
+            .expect("read timeout");
+        test_modem::spawn(
+            theirs,
+            test_modem::Script::default().reply("AT+CPIN?", std::time::Duration::ZERO, reply),
+        );
+        AtCommander::start_for_test(ours, std::time::Duration::from_secs(2)).expect("open")
+    }
+
+    #[test]
+    fn a_ready_sim_passes_the_check() {
+        let mut at = modem_answering_cpin("\r\n+CPIN: READY\r\n\r\nOK\r\n");
+        require_sim_ready(&mut at).expect("ready");
+    }
+
+    #[test]
+    fn a_sim_that_is_not_ready_is_out_of_reach() {
+        for (reply, status) in [
+            ("\r\n+CPIN: SIM PIN\r\n\r\nOK\r\n", "SIM PIN"),
+            ("\r\n+CME ERROR: 14\r\n", "14"),
+            ("\r\n+CME ERROR: 10\r\n", "10"),
+            ("\r\nERROR\r\n", "ERROR"),
+        ] {
+            let mut at = modem_answering_cpin(reply);
+            let e = require_sim_ready(&mut at).expect_err(reply);
+            assert!(matches!(e, BridgeError::SimNotReady(_)), "{reply}: {e:?}");
+            assert!(e.is_sim_out_of_reach(), "{reply}");
+            assert_eq!(
+                e.to_string(),
+                format!("discovery error: the modem's SIM is not ready: {status}")
+            );
+        }
     }
 }

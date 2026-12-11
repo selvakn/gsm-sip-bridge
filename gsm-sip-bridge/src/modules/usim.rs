@@ -25,9 +25,11 @@ const SW_SUCCESS: &str = "9000";
 /// Giving up at 5 s threw away a correct answer, forced a full registration,
 /// and left the abandoned reply on the port for the next session. 20 s covers
 /// that with room; the registrar waits far longer for the authenticated
-/// REGISTER, and a refresh challenge runs on its own thread with a 600 s
-/// bound (`registration_auth::WORK_TIMEOUT`). Counted in the renewal
-/// watchdog's derivation (`ims::agent::watchdog`).
+/// REGISTER, and a refresh challenge runs on its own thread, bounded by the
+/// retry window plus one attempt's bound, and on a modem line by this budget
+/// for the AKA commands once the attempt has reached the SIM
+/// (`registration_auth::CardTiming`). Counted in the renewal watchdog's
+/// derivation (`ims::agent::watchdog`).
 pub(crate) const AKA_RESPONSE_BUDGET: ResponseBudget = ResponseBudget {
     max_lines: MAX_RESPONSE_LINES,
     timeout: Duration::from_secs(20),

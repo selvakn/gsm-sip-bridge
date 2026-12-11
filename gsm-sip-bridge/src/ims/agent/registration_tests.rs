@@ -1206,6 +1206,7 @@ impl Rig {
         let table = kernel.clone();
         rig.st.reauth_env = registration_refresh::ReauthEnv {
             open_card: Arc::new(card(replies, sim_delay)),
+            wait_for_port: Arc::new(|_| Ok(())),
             xfrm: Arc::new(move || Box::new(table.clone())),
             timing: crate::ims::registration_auth::CardTiming::default(),
         };
@@ -2059,17 +2060,6 @@ fn card_reader_card_error_is_not_retried() {
 }
 
 #[test]
-fn modem_line_unreachable_error_still_falls_back_at_once() {
-    let (mut rig, _kernel, opens) =
-        reader_rig(card_after(5, vec![success_reply()], Duration::ZERO));
-    rig.cfg.pcsc_reader = false;
-    challenge_the_refresh(&mut rig);
-    drive_until(&mut rig, "a full registration", |r| r.st.force_renewal);
-    assert_eq!(opens.load(Ordering::SeqCst), 1);
-    assert!(rig.st.awaiting_card.is_none());
-}
-
-#[test]
 fn card_reader_stuck_card_ends_the_challenge_at_its_deadline_and_blocks_the_next_check() {
     // The SIM takes 1.2 s inside the AKA: longer than the shortened window
     // plus its bound (500 ms).
@@ -2190,9 +2180,10 @@ fn card_reader_margin_during_a_call_keeps_waiting_and_refreshes_in_place() {
 /// A path that asks for a full registration, by name.
 type Takeover = (&'static str, fn(&mut Rig));
 
-#[test]
-fn card_reader_waiting_ends_on_every_takeover() {
-    let takeovers: [Takeover; 4] = [
+/// Every path that asks for a full registration while a line waits for its
+/// SIM, shared by the card-reader and modem-line tests.
+fn takeovers() -> [Takeover; 4] {
+    [
         ("force_renewal", |r| r.st.force_renewal = true),
         ("refresh_fallback", |r| r.st.refresh_fallback = true),
         ("network deregistration", |r| {
@@ -2225,8 +2216,12 @@ fn card_reader_waiting_ends_on_every_takeover() {
                 "the failover asks for a full registration"
             );
         }),
-    ];
-    for (how, take_over) in takeovers {
+    ]
+}
+
+#[test]
+fn card_reader_waiting_ends_on_every_takeover() {
+    for (how, take_over) in takeovers() {
         let (mut rig, _kernel, _opens) =
             reader_rig_waiting(card_after(usize::MAX, vec![], Duration::ZERO));
         take_over(&mut rig);
@@ -2242,6 +2237,318 @@ fn card_reader_check_card_error_falls_back() {
     let (mut rig, _kernel, _opens) =
         reader_rig_waiting(card_after(usize::MAX, vec![], Duration::ZERO));
     rig.st.reauth_env.open_card = Arc::new(|_| Err(BridgeError::Ims("card answered 6F00".into())));
+    drive_until(&mut rig, "a full registration", |r| r.st.force_renewal);
+    assert!(rig.st.awaiting_card.is_none());
+    assert_eq!(rig.st.last_refresh.as_ref().unwrap().1, "error");
+}
+
+// --- a modem line whose modem is out of reach during a challenged refresh ----
+// (specs/170: the card-reader behaviour of #233, on a modem line)
+
+use crate::ims::registration_auth::gated::modem_after;
+
+const PORT: &str = "/dev/ttyUSB0";
+
+fn port_missing(_: usize) -> BridgeError {
+    BridgeError::PortMissing(format!(
+        "failed to open serial {PORT}: No such file or directory"
+    ))
+}
+
+fn port_out_of_step(_: usize) -> BridgeError {
+    BridgeError::PortOutOfStep(format!("{PORT} did not answer its sync within 5000 ms"))
+}
+
+/// A held port on the first opening, then a SIM that is not ready yet.
+fn busy_then_not_ready(n: usize) -> BridgeError {
+    if n == 0 {
+        BridgeError::PortBusy(format!(
+            "failed to open serial {PORT}: Unable to acquire exclusive lock on serial port"
+        ))
+    } else {
+        BridgeError::SimNotReady("the modem's SIM is not ready: SIM busy".into())
+    }
+}
+
+/// A modem line on a registration with a Gm association, with the shortened
+/// card timing and `opener` as its SIM.
+fn modem_rig(opener: Opener) -> (Rig, Kernel, Arc<AtomicUsize>) {
+    let (mut rig, kernel, opens) = reader_rig(opener);
+    rig.cfg.pcsc_reader = false;
+    (rig, kernel, opens)
+}
+
+/// A modem line whose challenge ran out of time to reach the SIM, now waiting
+/// for the modem.
+fn modem_rig_waiting(opener: Opener) -> (Rig, Kernel, Arc<AtomicUsize>) {
+    let (mut rig, kernel, opens) = modem_rig(opener);
+    challenge_the_refresh(&mut rig);
+    drive_until(&mut rig, "waiting for the modem", |r| {
+        r.st.awaiting_card.is_some()
+    });
+    (rig, kernel, opens)
+}
+
+/// A modem that is missing until the returned flag is set.
+fn modem_until_flipped() -> (Opener, Arc<AtomicBool>) {
+    let back = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&back);
+    (
+        crate::ims::registration_auth::gated::sim_when(
+            move |_| flag.load(Ordering::SeqCst),
+            port_missing,
+            vec![success_reply()],
+            Duration::ZERO,
+        ),
+        back,
+    )
+}
+
+/// The 2026-12-08 case, short: the modem's node is gone for two attempts.
+#[test]
+fn modem_line_challenge_survives_a_missing_port() {
+    let (mut rig, _kernel, opens) = modem_rig(modem_after(
+        2,
+        port_missing,
+        vec![success_reply()],
+        Duration::ZERO,
+    ));
+    rig.st
+        .calls
+        .push(test_active_call("c1", "our-to-tag", CALLER_FROM));
+    challenge_the_refresh(&mut rig);
+    let (answer, _) = rig.next_register();
+    assert!(answer.contains("response=\""), "{answer}");
+    assert!(!answer.contains("last-response"), "the answer");
+    assert!(!rig.st.force_renewal, "no full registration");
+    assert!(rig.st.challenged.is_none());
+    assert!(rig.st.awaiting_card.is_none());
+    assert_eq!(opens.load(Ordering::SeqCst), 3);
+    assert!(rig.st.the_call().is_some(), "the call is untouched");
+}
+
+#[test]
+fn modem_line_port_out_of_step_is_retried() {
+    let (mut rig, _kernel, opens) = modem_rig(modem_after(
+        2,
+        port_out_of_step,
+        vec![success_reply()],
+        Duration::ZERO,
+    ));
+    challenge_the_refresh(&mut rig);
+    let (answer, _) = rig.next_register();
+    assert!(answer.contains("response=\"") && !answer.contains("last-response"));
+    assert!(!rig.st.force_renewal);
+    assert_eq!(opens.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn modem_line_busy_port_and_unready_sim_are_retried() {
+    let (mut rig, _kernel, opens) = modem_rig(modem_after(
+        2,
+        busy_then_not_ready,
+        vec![success_reply()],
+        Duration::ZERO,
+    ));
+    challenge_the_refresh(&mut rig);
+    let (answer, _) = rig.next_register();
+    assert!(answer.contains("response=\"") && !answer.contains("last-response"));
+    assert!(!rig.st.force_renewal);
+    assert_eq!(opens.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn modem_line_retry_that_finds_the_sqn_moved_resynchronises() {
+    let (mut rig, _kernel, _opens) = modem_rig(modem_after(
+        1,
+        port_missing,
+        vec![sync_failure_reply(), success_reply()],
+        Duration::ZERO,
+    ));
+    challenge_the_refresh(&mut rig);
+    let (resync, _) = rig.next_register();
+    assert!(resync.contains("auts=\""), "{resync}");
+    assert!(!rig.st.force_renewal);
+}
+
+#[test]
+fn modem_line_sim_error_is_not_retried() {
+    let (mut rig, _kernel, opens) = modem_rig(modem_after(
+        0,
+        port_missing,
+        vec!["6982".into()],
+        Duration::ZERO,
+    ));
+    challenge_the_refresh(&mut rig);
+    drive_until(&mut rig, "a full registration", |r| r.st.force_renewal);
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+    assert!(rig.st.awaiting_card.is_none());
+    assert!(rig.received().is_none(), "no answer was sent");
+}
+
+/// `AT+CSIM failed` is the supervisor's SIM-fault signal, not an outage.
+#[test]
+fn modem_line_csim_failure_is_not_retried() {
+    let (mut rig, _kernel, opens) = modem_rig(modem_after(
+        usize::MAX,
+        |_| BridgeError::Ims("AT+CSIM failed: 0".into()),
+        vec![],
+        Duration::ZERO,
+    ));
+    challenge_the_refresh(&mut rig);
+    drive_until(&mut rig, "a full registration", |r| r.st.force_renewal);
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+    assert!(rig.st.awaiting_card.is_none());
+}
+
+/// The 2026-12-08 case as it happened: the modem is out past the window.
+#[test]
+fn modem_line_outage_past_the_window_keeps_the_registration() {
+    let (mut rig, kernel, _opens) = modem_rig_waiting(modem_after(
+        usize::MAX,
+        port_missing,
+        vec![],
+        Duration::ZERO,
+    ));
+    let states = kernel.states();
+    let local = rig.session.local_addr;
+    let spi = rig.session.gm_state.as_ref().unwrap().theirs.spi_c;
+    assert!(!rig.st.force_renewal);
+    assert!(rig.st.challenged.is_none());
+    assert!(rig.st.registration_refresh.is_none());
+    assert_eq!(rig.st.last_refresh.as_ref().unwrap().1, "awaiting-card");
+    drive_for(&mut rig, Duration::from_millis(300));
+    assert!(rig.received().is_none(), "no REGISTER while waiting");
+    assert!(rig.st.awaiting_card.is_some());
+    assert!(!rig.st.force_renewal);
+    assert_eq!(rig.session.local_addr, local);
+    assert_eq!(rig.session.gm_state.as_ref().unwrap().theirs.spi_c, spi);
+    assert_eq!(kernel.states(), states);
+}
+
+#[test]
+fn modem_line_modem_back_sends_one_in_place_refresh() {
+    let (opener, back) = modem_until_flipped();
+    let (mut rig, _kernel, _opens) = modem_rig_waiting(opener);
+    drive_for(&mut rig, Duration::from_millis(50));
+    back.store(true, Ordering::SeqCst);
+    let (request, _) = rig.next_register();
+    assert!(request.contains("last-response"), "an in-place refresh");
+    assert!(rig.st.awaiting_card.is_none());
+    assert!(!rig.st.force_renewal);
+    drive_for(&mut rig, Duration::from_millis(200));
+    assert!(rig.received().is_none(), "only one refresh");
+    let ok = rig.reply_to(&request, 200, &[("Contact", &rig.contact(3600))]);
+    assert!(rig.answer(&ok));
+    assert_eq!(rig.st.last_refresh.as_ref().unwrap().1, "ok");
+}
+
+#[test]
+fn modem_line_margin_or_lapse_when_idle_registers_in_full() {
+    for (how, at) in [
+        ("margin", SystemTime::now() + Duration::from_secs(30)),
+        ("lapsed", SystemTime::now() - Duration::from_secs(1)),
+    ] {
+        let (mut rig, _kernel, _opens) = modem_rig_waiting(modem_after(
+            usize::MAX,
+            port_missing,
+            vec![],
+            Duration::ZERO,
+        ));
+        set_expiry(&rig, at);
+        rig.drive().unwrap();
+        assert!(rig.st.force_renewal, "{how}");
+        assert!(rig.st.awaiting_card.is_none(), "{how}");
+    }
+}
+
+#[test]
+fn modem_line_margin_during_a_call_keeps_waiting() {
+    let (opener, back) = modem_until_flipped();
+    let (mut rig, _kernel, _opens) = modem_rig_waiting(opener);
+    rig.st
+        .calls
+        .push(test_active_call("c1", "our-to-tag", CALLER_FROM));
+    set_expiry(&rig, SystemTime::now() - Duration::from_secs(1));
+    drive_for(&mut rig, Duration::from_millis(100));
+    assert!(
+        !rig.st.force_renewal,
+        "a full registration would cut the call"
+    );
+    assert!(rig.st.awaiting_card.is_some());
+    back.store(true, Ordering::SeqCst);
+    let (request, _) = rig.next_register();
+    assert!(request.contains("last-response"), "an in-place refresh");
+    assert!(rig.st.the_call().is_some());
+}
+
+#[test]
+fn modem_line_waiting_ends_on_every_takeover() {
+    for (how, take_over) in takeovers() {
+        let (mut rig, _kernel, _opens) = modem_rig_waiting(modem_after(
+            usize::MAX,
+            port_missing,
+            vec![],
+            Duration::ZERO,
+        ));
+        take_over(&mut rig);
+        rig.drive().unwrap();
+        assert!(rig.st.awaiting_card.is_none(), "{how}");
+        rig.drive().unwrap();
+        assert!(rig.received().is_none(), "{how}: no REGISTER");
+    }
+}
+
+/// The review case (specs/170): the modem comes back near the end of the
+/// retry window and its SIM takes longer over AKA than the window's slack
+/// leaves. The line waits for that answer and refreshes in place with it.
+#[test]
+fn modem_line_answer_from_a_modem_back_late_in_the_window_is_used() {
+    let start = Instant::now();
+    let (mut rig, _kernel, opens) = modem_rig(crate::ims::registration_auth::gated::sim_when(
+        move |_| start.elapsed() >= Duration::from_millis(220),
+        port_missing,
+        vec![success_reply()],
+        Duration::from_millis(350),
+    ));
+    challenge_the_refresh(&mut rig);
+    let (answer, _) = rig.next_register();
+    assert!(answer.contains("response=\"") && !answer.contains("last-response"));
+    assert!(
+        rig.st.awaiting_card.is_none(),
+        "the answer was not thrown away"
+    );
+    assert!(!rig.st.force_renewal);
+    assert!(opens.load(Ordering::SeqCst) >= 2);
+}
+
+/// An attempt stuck inside the modem ends the challenge at its deadline, and
+/// the line then waits instead of registering in full.
+#[test]
+fn modem_line_stuck_attempt_ends_the_challenge_at_its_deadline() {
+    let (mut rig, _kernel, opens) = modem_rig(modem_after(
+        0,
+        port_missing,
+        vec![success_reply()],
+        Duration::from_millis(1200),
+    ));
+    challenge_the_refresh(&mut rig);
+    drive_until(&mut rig, "waiting for the modem", |r| {
+        r.st.awaiting_card.is_some()
+    });
+    assert!(!rig.st.force_renewal, "the registration is kept");
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn modem_line_check_sim_error_falls_back() {
+    let (mut rig, _kernel, _opens) = modem_rig_waiting(modem_after(
+        usize::MAX,
+        port_missing,
+        vec![],
+        Duration::ZERO,
+    ));
+    rig.st.reauth_env.open_card = Arc::new(|_| Err(BridgeError::Ims("AT+CSIM failed: 0".into())));
     drive_until(&mut rig, "a full registration", |r| r.st.force_renewal);
     assert!(rig.st.awaiting_card.is_none());
     assert_eq!(rig.st.last_refresh.as_ref().unwrap().1, "error");
@@ -2321,6 +2628,276 @@ fn modem_line_unreachable_failures_still_count() {
             "failure {n}"
         );
     }
+}
+
+// --- a modem line's port is waited for off the loop (#261 defect 3) -------
+
+/// Polls the gate until it stops waiting, failing past `within`.
+fn gate_until_settled(rig: &mut Rig, within: Duration) -> super::PortGate {
+    let deadline = Instant::now() + within;
+    loop {
+        match rig.st.modem_port_gate(&rig.cfg.clone(), Instant::now()) {
+            super::PortGate::Waiting => {
+                assert!(Instant::now() < deadline, "the port wait never ended");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            settled => return settled,
+        }
+    }
+}
+
+/// The 2026-12-08 case: the port is held for a while. The loop is not held
+/// with it; it hears "waiting" at once and registers once the port is free.
+#[test]
+fn a_modem_lines_port_is_waited_for_off_the_loop() {
+    let mut rig = Rig::new();
+    let waits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&waits);
+    rig.st.reauth_env.wait_for_port = Arc::new(move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(300));
+        Ok(())
+    });
+    let started = Instant::now();
+    let first = rig.st.modem_port_gate(&rig.cfg.clone(), Instant::now());
+    assert!(matches!(first, super::PortGate::Waiting), "{first:?}");
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "the loop waited for the port: {:?}",
+        started.elapsed()
+    );
+    let settled = gate_until_settled(&mut rig, Duration::from_secs(3));
+    assert!(matches!(settled, super::PortGate::Ready), "{settled:?}");
+    assert_eq!(
+        waits.load(Ordering::SeqCst),
+        1,
+        "one wait, not one per pass"
+    );
+    assert!(rig.st.port_wait.is_none());
+}
+
+/// A wait that fails is the registration's failure, with the wait's error.
+#[test]
+fn a_failed_port_wait_is_the_registrations_failure() {
+    let mut rig = Rig::new();
+    rig.st.reauth_env.wait_for_port = Arc::new(|_| Err(port_missing(0)));
+    let settled = gate_until_settled(&mut rig, Duration::from_secs(3));
+    let super::PortGate::Failed(e) = settled else {
+        panic!("{settled:?}");
+    };
+    assert!(matches!(e, BridgeError::PortMissing(_)), "{e:?}");
+    assert!(rig.st.port_wait.is_none(), "the next attempt starts afresh");
+}
+
+/// A wait stuck past its bound is given up on as a port that did not open.
+#[test]
+fn a_port_wait_past_its_bound_fails_as_a_stalled_open() {
+    let mut rig = Rig::new();
+    rig.st.reauth_env.wait_for_port = Arc::new(|_| {
+        std::thread::sleep(Duration::from_secs(5));
+        Ok(())
+    });
+    let first = rig.st.modem_port_gate(&rig.cfg.clone(), Instant::now());
+    assert!(matches!(first, super::PortGate::Waiting), "{first:?}");
+    let later = Instant::now() + crate::ims::MODEM_PORT_WAIT_BOUND + Duration::from_secs(1);
+    let settled = rig.st.modem_port_gate(&rig.cfg.clone(), later);
+    let super::PortGate::Failed(e) = settled else {
+        panic!("{settled:?}");
+    };
+    assert!(e.is_port_open_stalled(), "{e:?}");
+}
+
+/// A card-reader line's open does not wait: no port wait is started.
+#[test]
+fn a_card_reader_line_registers_without_a_port_wait() {
+    let mut rig = Rig::new();
+    rig.cfg.pcsc_reader = true;
+    rig.st.reauth_env.wait_for_port = Arc::new(|_| panic!("a card reader has no port"));
+    let gate = rig.st.modem_port_gate(&rig.cfg.clone(), Instant::now());
+    assert!(matches!(gate, super::PortGate::Ready), "{gate:?}");
+    assert!(rig.st.port_wait.is_none());
+}
+
+/// #261 review: a registration that finds its port taken again right after
+/// the wait goes back to waiting, once in a row; anything else, and the same
+/// thing straight after, fails as usual.
+#[test]
+fn a_port_taken_again_is_handed_back_to_the_wait_once() {
+    let mut rig = Rig::new();
+    let busy = || BridgeError::PortBusy("failed to open serial /dev/ttyUSB0: locked".into());
+    assert!(rig.st.give_port_back(&busy(), false), "handed back");
+    assert!(!rig.st.give_port_back(&busy(), false), "not twice in a row");
+    assert!(
+        rig.st.give_port_back(&port_missing(0), false),
+        "again after a counted one"
+    );
+    rig.st.on_renewal_success();
+    assert!(rig.st.give_port_back(&busy(), false), "a success resets it");
+    rig.st.port_given_back = false;
+    for (what, e, pcsc_reader) in [
+        ("card reader", busy(), true),
+        ("stranded", stranded_port(), false),
+        ("out of step", port_out_of_step(0), false),
+        (
+            "rejected",
+            BridgeError::Ims("renewal REGISTER rejected: 403".into()),
+            false,
+        ),
+    ] {
+        assert!(!rig.st.give_port_back(&e, pcsc_reader), "{what}");
+    }
+}
+
+/// #261 review: while the port is waited for, the line still reports the
+/// registration that is serving its calls, not "renewing".
+#[test]
+fn a_line_waiting_for_its_port_stays_registered() {
+    let mut rig = super::test_rig::Rig::new();
+    rig.st.reauth_env.wait_for_port = Arc::new(|_| {
+        std::thread::sleep(Duration::from_millis(500));
+        Ok(())
+    });
+    rig.with(|st, session, p| {
+        {
+            let mut status = p.status.lock().unwrap();
+            status.state = crate::ims::RegistrationState::Registered;
+            status.expires_at = Some(SystemTime::now() + Duration::from_secs(3600));
+        }
+        assert!(!st.modem_port_ready(session, p).unwrap(), "still waiting");
+        let status = p.status.lock().unwrap();
+        assert_eq!(status.state, crate::ims::RegistrationState::Registered);
+        assert!(status.health_at(SystemTime::now()).registered);
+    });
+}
+
+/// A failed wait is recorded as the registration's failure, on the budget.
+#[test]
+fn a_failed_port_wait_is_recorded_as_a_failed_registration() {
+    let mut rig = super::test_rig::Rig::new();
+    rig.st.reauth_env.wait_for_port = Arc::new(|_| Err(port_missing(0)));
+    rig.with(|st, session, p| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while st.consecutive_renewal_failures == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the failed wait was never recorded"
+            );
+            assert!(!st.modem_port_ready(session, p).unwrap());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            p.status.lock().unwrap().state,
+            crate::ims::RegistrationState::Failed
+        );
+    });
+    assert_eq!(rig.st.consecutive_renewal_failures, 1);
+}
+
+/// Starts a port wait that fails, and returns once it has ended.
+fn finished_failed_port_wait(st: &mut LoopState, cfg: &ImsRegisterConfig) {
+    st.reauth_env.wait_for_port = Arc::new(|_| Err(port_missing(0)));
+    let first = st.modem_port_gate(cfg, Instant::now());
+    assert!(matches!(first, super::PortGate::Waiting), "{first:?}");
+    let done = st.port_wait.as_ref().expect("a wait").finished_flag();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !done.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "the port wait never ended");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// #261 review: a wait that ends while a call or a backoff holds the
+/// registration says nothing about the port by the time the registration
+/// runs. It is dropped, not counted as that registration's failure.
+#[test]
+fn a_port_wait_that_ends_while_the_registration_is_held_is_dropped() {
+    for held_by in ["a call", "a backoff"] {
+        let mut rig = super::test_rig::Rig::new();
+        if held_by == "a backoff" {
+            rig.st.calls = Default::default();
+            rig.st.next_renewal_attempt = Some(Instant::now() + Duration::from_secs(60));
+        }
+        rig.st.force_renewal = true;
+        rig.with(|st, session, p| {
+            let mut inbound = super::start_inbound(session).unwrap();
+            finished_failed_port_wait(st, p.reg_cfg);
+            st.on_idle_tick(session, &mut inbound, p).unwrap();
+            assert!(st.port_wait.is_none(), "{held_by}: kept a stale result");
+            assert_eq!(st.consecutive_renewal_failures, 0, "{held_by}");
+        });
+    }
+}
+
+/// A wait still running when a call holds the registration is kept: it has no
+/// result to go stale.
+#[test]
+fn a_running_port_wait_is_kept_while_a_call_holds_the_registration() {
+    let mut rig = super::test_rig::Rig::new();
+    rig.st.force_renewal = true;
+    rig.st.reauth_env.wait_for_port = Arc::new(|_| {
+        std::thread::sleep(Duration::from_millis(500));
+        Ok(())
+    });
+    rig.with(|st, session, p| {
+        let mut inbound = super::start_inbound(session).unwrap();
+        let first = st.modem_port_gate(p.reg_cfg, Instant::now());
+        assert!(matches!(first, super::PortGate::Waiting), "{first:?}");
+        st.on_idle_tick(session, &mut inbound, p).unwrap();
+        assert!(st.port_wait.is_some());
+    });
+}
+
+#[test]
+fn the_port_wait_bound_covers_a_last_attempt_begun_at_the_end_of_the_wait() {
+    let attempt =
+        crate::modules::at_commander::command_wait(crate::modules::at_commander::DEFAULT_TIMEOUT)
+            * 2;
+    assert!(crate::ims::MODEM_PORT_WAIT_BOUND >= crate::ims::MODEM_OPEN_MAX_WAIT + attempt);
+}
+
+fn stranded_port() -> BridgeError {
+    BridgeError::PortStranded(
+        "failed to open serial /dev/ttyUSB0: an AT worker of this process is stuck on the port \
+         and holds its lock; this line needs to be restarted"
+            .into(),
+    )
+}
+
+/// #261: a modem port held by a stuck worker of this agent ends the agent on
+/// the first full registration that meets it, not after the whole budget.
+#[test]
+fn a_stranded_modem_port_exits_the_agent_at_once() {
+    let mut rig = Rig::new();
+    let target = rig.session.pcscf_addr.ip();
+    let Err(e) = rig.st.on_full_renewal_failure(
+        target,
+        &RegisterFailure::from(stranded_port()),
+        true,
+        false,
+    ) else {
+        panic!("the agent kept running on a port only a restart frees");
+    };
+    let text = e.to_string();
+    assert!(text.contains("stuck on the port"), "{text}");
+    assert!(text.contains("exiting so the supervisor"), "{text}");
+    assert_eq!(rig.st.consecutive_renewal_failures, 0, "not a budget exit");
+    assert!(!rig.st.pool.is_marked(target, SystemTime::now()));
+}
+
+/// #261: a refresh whose modem port is stranded does not wait for the modem
+/// (waiting cannot free it) and registers in full, which then ends the agent.
+#[test]
+fn modem_line_stranded_port_is_not_waited_for() {
+    let (mut rig, _kernel, opens) = modem_rig(modem_after(
+        usize::MAX,
+        |_| stranded_port(),
+        vec![],
+        Duration::ZERO,
+    ));
+    challenge_the_refresh(&mut rig);
+    drive_until(&mut rig, "a full registration", |r| r.st.force_renewal);
+    assert!(rig.st.awaiting_card.is_none());
+    assert_eq!(opens.load(Ordering::SeqCst), 1, "not retried");
 }
 
 #[test]

@@ -8,8 +8,8 @@
 //! each pass and does everything else itself, which keeps one reader on the Gm
 //! connection and one owner of the registration.
 //!
-//! A card-reader line also checks, on the same kind of thread, whether a SIM
-//! it lost touch with is back ([`CardCheck`], #233).
+//! A line also checks, on the same kind of thread, whether a SIM it lost touch
+//! with is back ([`CardCheck`]; #233 for a card reader, specs/170 for a modem).
 
 use crate::error::{BridgeError, BridgeResult};
 use crate::ims::sip_client::{extract_challenge, parse_digest_challenge, DigestChallenge};
@@ -19,18 +19,18 @@ use crate::ims::{
 use crate::modules::usim::AkaResult;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// How long a modem line's challenge may wait for the SIM before the attempt
-/// is abandoned and the registration falls back to a full one. Generous: a
-/// modem that is busy with something else can keep the serial line for a
-/// while. A card-reader line's challenge has its own, shorter deadline
-/// ([`CardTiming`]).
+/// The bound on a single attempt started by [`Reauthentication::spawn`]: the
+/// de-registration on stop, which also stops waiting at its own, much shorter
+/// budget. Generous: a modem that is busy with something else can keep the
+/// serial line for a while. A refresh's challenge has its own, shorter
+/// deadline on every line ([`CardTiming`], specs/170).
 pub(crate) const WORK_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// How long a card-reader line keeps putting the same challenge to a SIM it
-/// cannot reach (#233, research D2). Well inside the network's wait for the
+/// How long a line keeps putting the same challenge to a SIM it cannot reach
+/// (#233, research D2; a modem line too since specs/170). Well inside the network's wait for the
 /// answer (the registrar's reg-await-auth timer, TS 24.229 §5.4.1.2.1), so an
 /// answer found late in the window is still accepted.
 pub(crate) const CARD_RETRY_WINDOW: Duration = Duration::from_secs(30);
@@ -52,7 +52,17 @@ pub(crate) const CARD_ATTEMPT_BOUND: Duration = Duration::from_secs(15);
 /// card's wait short without polling the reader constantly.
 pub(crate) const CARD_CHECK_MAX_BACKOFF: Duration = Duration::from_secs(60);
 
-/// How a card-reader line deals with a SIM it cannot reach (#233). Held by the
+/// [`CardTiming::modem_answer_bound`]: an AUTHENTICATE and its GET RESPONSE,
+/// each waited for as long as the AT layer waits for a command under the
+/// SIM's AKA budget (`usim::AKA_RESPONSE_BUDGET`). So a modem that answers
+/// within its budget is never given up on by the line before the AT layer
+/// gives up on it.
+fn modem_answer_bound() -> Duration {
+    crate::modules::at_commander::command_wait(crate::modules::usim::AKA_RESPONSE_BUDGET.timeout)
+        * 2
+}
+
+/// How a line deals with a SIM it cannot reach (#233, specs/170). Held by the
 /// agent's `ReauthEnv`; the tests shorten it. Not operator-configurable.
 #[derive(Clone, Debug)]
 pub(crate) struct CardTiming {
@@ -62,6 +72,10 @@ pub(crate) struct CardTiming {
     pub(crate) retry_interval: Duration,
     /// The slack past the window, and the bound on one local check.
     pub(crate) attempt_bound: Duration,
+    /// How long a modem line's attempt may still take once it has reached the
+    /// SIM (port open and in step, SIM ready, USIM selected): the AKA commands
+    /// alone, which a modem SIM is allowed to take its time over (#237).
+    pub(crate) modem_answer_bound: Duration,
     /// The first local check after the line starts waiting for the card.
     pub(crate) check_initial: Duration,
     /// The cap on the doubling pause between local checks.
@@ -74,6 +88,7 @@ impl Default for CardTiming {
             retry_window: CARD_RETRY_WINDOW,
             retry_interval: CARD_RETRY_INTERVAL,
             attempt_bound: CARD_ATTEMPT_BOUND,
+            modem_answer_bound: modem_answer_bound(),
             check_initial: crate::ims::agent::RETRY_INITIAL_BACKOFF,
             check_max: CARD_CHECK_MAX_BACKOFF,
         }
@@ -88,6 +103,7 @@ impl CardTiming {
             retry_window: Duration::from_millis(300),
             retry_interval: Duration::from_millis(20),
             attempt_bound: Duration::from_millis(200),
+            modem_answer_bound: Duration::from_millis(600),
             check_initial: Duration::from_millis(20),
             check_max: Duration::from_millis(80),
         }
@@ -134,14 +150,45 @@ pub(crate) struct SimWorker<T> {
     cancelled: Arc<AtomicBool>,
     /// Set when the thread ends, whether it answered, failed or panicked.
     done: Arc<AtomicBool>,
-    deadline: Instant,
+    deadline: Deadline,
+}
+
+/// When the line stops waiting for a [`SimWorker`]. The work can push it
+/// later, never earlier: an answer to a challenge that has reached a modem's
+/// SIM gets the time its AKA commands are allowed (specs/170).
+#[derive(Clone)]
+struct Deadline(Arc<Mutex<Instant>>);
+
+impl Deadline {
+    fn new(at: Instant) -> Self {
+        Self(Arc::new(Mutex::new(at)))
+    }
+
+    fn get(&self) -> Instant {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Moves the deadline to `at`, if that is later.
+    fn extend_to(&self, at: Instant) {
+        let mut deadline = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if at > *deadline {
+            *deadline = at;
+        }
+    }
 }
 
 /// A running (or finished) answer to one challenge.
 pub(crate) type Reauthentication = SimWorker<Answer>;
 
-/// A running (or finished) check that a card-reader line's SIM can be reached:
-/// opening it reads its IMSI, and nothing more. No AKA, no network traffic.
+/// A running (or finished) check that a line's SIM can be reached: opening it
+/// reads its IMSI (and on a modem line asks whether the SIM is ready), and
+/// nothing more. No AKA, no network traffic.
 pub(crate) type CardCheck = SimWorker<()>;
 
 /// Sets its flag when dropped: at the end of the worker thread, including when
@@ -161,6 +208,17 @@ impl<T: Send + 'static> SimWorker<T> {
     where
         W: FnOnce(&AtomicBool) -> BridgeResult<T> + Send + 'static,
     {
+        Self::start_extendable(bound, move |cancelled, _| work(cancelled))
+    }
+
+    /// [`SimWorker::start`], with `work` also handed the deadline, which it
+    /// may push later.
+    fn start_extendable<W>(bound: Duration, work: W) -> Self
+    where
+        W: FnOnce(&AtomicBool, &Deadline) -> BridgeResult<T> + Send + 'static,
+    {
+        let deadline = Deadline::new(Instant::now() + bound);
+        let theirs = deadline.clone();
         let (tx, result) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
@@ -170,14 +228,25 @@ impl<T: Send + 'static> SimWorker<T> {
             let _finished = finished;
             // A receiver that is gone means the work was abandoned; there is
             // nobody to tell.
-            let _ = tx.send(work(&flag));
+            let _ = tx.send(work(&flag, &theirs));
         });
         Self {
             result,
             cancelled,
             done,
-            deadline: Instant::now() + bound,
+            deadline,
         }
+    }
+}
+
+impl<T: Send + 'static> SimWorker<T> {
+    /// Runs `work` on a thread of its own, to be given up on after `bound`:
+    /// any blocking SIM or modem step the loop must not wait in itself.
+    pub(crate) fn spawn_bounded<W>(bound: Duration, work: W) -> Self
+    where
+        W: FnOnce() -> BridgeResult<T> + Send + 'static,
+    {
+        Self::start(bound, move |_| work())
     }
 }
 
@@ -195,7 +264,7 @@ impl<T> SimWorker<T> {
 
     /// Whether the work has run past its deadline.
     pub(crate) fn overdue(&self, now: Instant) -> bool {
-        now >= self.deadline
+        now >= self.deadline.get()
     }
 
     /// Abandons the work. A thread already inside the SIM finishes that call;
@@ -220,8 +289,8 @@ impl<T> Drop for SimWorker<T> {
 impl Reauthentication {
     /// Starts answering `job` on a thread of its own, with one attempt and
     /// [`WORK_TIMEOUT`] to finish it. `open` yields the SIM; in production it
-    /// is [`open_card`](crate::ims::open_card) (through the agent's
-    /// `ReauthEnv`), a test supplies one that does not need hardware.
+    /// is [`open_card`](crate::ims::open_card), for the de-registration on
+    /// stop. A test supplies one that does not need hardware.
     pub(crate) fn spawn<F>(job: ChallengeJob, open: F) -> Self
     where
         F: FnOnce(&ImsRegisterConfig) -> BridgeResult<OpenedCard> + Send + 'static,
@@ -229,41 +298,59 @@ impl Reauthentication {
         SimWorker::start(WORK_TIMEOUT, move |cancelled| {
             let params = parse_digest_challenge(&job.www_authenticate)?;
             let challenge = extract_challenge(&params)?;
-            answer_once(&job, open, cancelled, &challenge)
+            answer_once(&job, open, cancelled, &challenge, || {})
         })
     }
 }
 
 impl Reauthentication {
-    /// A card-reader line's answer to `job` (#233). While the card cannot be
-    /// reached, the same challenge is put to it again every `retry_interval`
-    /// for `retry_window`. The network is still waiting for the answer
-    /// meanwhile, and asking again is safe: pcscd reports a reset before the
-    /// command reaches the card, and a card that did answer before the link
-    /// dropped now reports a sequence mismatch, which the line resynchronises
-    /// as usual.
+    /// A line's answer to `job` (#233, specs/170). While the SIM cannot be
+    /// reached ([`BridgeError::is_sim_out_of_reach`]: a card-reader line's
+    /// card, or a modem line's modem or its SIM), the same challenge is put to
+    /// it again every `retry_interval` for `retry_window`. The network is
+    /// still waiting for the answer meanwhile, and asking again is safe:
+    /// pcscd reports a reset before the command reaches the card, a modem
+    /// that is missing or out of step never received the command, and a SIM
+    /// that did answer before the link dropped now reports a sequence
+    /// mismatch, which the line resynchronises as usual.
     ///
     /// Each attempt opens the card afresh and releases it before the pause.
     /// The attempts run one after the other: a command stuck inside the card
     /// holds it for every program, so a second attempt beside it would only
     /// queue behind it. The deadline is the window plus `attempt_bound`, not
     /// [`WORK_TIMEOUT`]: past it the line stops waiting and keeps its
-    /// registration until the card is back.
+    /// registration until the card is back. So an attempt started late in the
+    /// window still has `attempt_bound` and more to open and select the SIM.
+    ///
+    /// On a modem line, an attempt that has reached the SIM (opened, in step,
+    /// ready and selected) then also gets `modem_answer_bound` from that
+    /// moment for its AKA commands, which a modem SIM may take up to the AKA
+    /// budget over (#237). Without it, a modem back near the end of the window
+    /// would have its valid answer thrown away at the deadline. A modem that
+    /// is not there never reaches that point, so the wait for one stays the
+    /// window plus `attempt_bound`. A card reader's SIM answers in well under
+    /// a second and keeps the fixed deadline.
     pub(crate) fn spawn_retrying<F>(job: ChallengeJob, open: F, timing: CardTiming) -> Self
     where
         F: Fn(&ImsRegisterConfig) -> BridgeResult<OpenedCard> + Send + 'static,
     {
-        SimWorker::start(
+        SimWorker::start_extendable(
             timing.retry_window + timing.attempt_bound,
-            move |cancelled| {
+            move |cancelled, deadline| {
                 let params = parse_digest_challenge(&job.www_authenticate)?;
                 let challenge = extract_challenge(&params)?;
                 let window_end = Instant::now() + timing.retry_window;
+                let modem = !job.cfg.pcsc_reader;
+                let reached = || {
+                    if modem {
+                        deadline.extend_to(Instant::now() + timing.modem_answer_bound);
+                    }
+                };
                 let mut attempt: u32 = 1;
                 loop {
-                    match answer_once(&job, &open, cancelled, &challenge) {
+                    match answer_once(&job, &open, cancelled, &challenge, reached) {
                         Err(e)
-                            if e.is_card_unreachable()
+                            if e.is_sim_out_of_reach()
                                 && !cancelled.load(Ordering::SeqCst)
                                 && Instant::now() + timing.retry_interval < window_end =>
                         {
@@ -298,13 +385,15 @@ impl CardCheck {
     }
 }
 
-/// One attempt: open the card and answer `challenge`. The card is released
-/// when this returns.
+/// One attempt: open the card and answer `challenge`. `reached` is called
+/// once the card is open, before the AKA. The card is released when this
+/// returns.
 fn answer_once<F>(
     job: &ChallengeJob,
     open: F,
     cancelled: &AtomicBool,
     challenge: &DigestChallenge,
+    reached: impl FnOnce(),
 ) -> BridgeResult<Answer>
 where
     F: FnOnce(&ImsRegisterConfig) -> BridgeResult<OpenedCard>,
@@ -318,6 +407,7 @@ where
     if cancelled.load(Ordering::SeqCst) {
         return Err(abandoned());
     }
+    reached();
     answer_challenge(card.as_mut(), &imsi, &opened, job, challenge)
 }
 
@@ -485,6 +575,20 @@ pub(crate) mod gated {
         replies: Vec<String>,
         delay: Duration,
     ) -> Opener {
+        sim_when(reachable, |_| scripted::reset_error(), replies, delay)
+    }
+
+    /// A SIM whose `n`th opening (from 0) fails with `unreachable(n)` until
+    /// `reachable(n)` holds, then answers `replies` in turn. A modem line's
+    /// SIM is this with a modem failure (specs/170): mocked because CI has no
+    /// modem; the real serial error typing is tested in
+    /// `modules::at_commander`.
+    pub(crate) fn sim_when(
+        reachable: impl Fn(usize) -> bool + Send + Sync + 'static,
+        unreachable: fn(usize) -> BridgeError,
+        replies: Vec<String>,
+        delay: Duration,
+    ) -> Opener {
         let script = Arc::new(Mutex::new(replies));
         let opens = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&opens);
@@ -493,7 +597,7 @@ pub(crate) mod gated {
             if reachable(n) {
                 Ok(scripted::Sim::opened(&script, delay))
             } else {
-                Err(scripted::reset_error())
+                Err(unreachable(n))
             }
         };
         (Box::new(open), opens)
@@ -502,6 +606,16 @@ pub(crate) mod gated {
     /// A card that is out of reach for its first `failures` openings.
     pub(crate) fn card_after(failures: usize, replies: Vec<String>, delay: Duration) -> Opener {
         card_when(move |n| n >= failures, replies, delay)
+    }
+
+    /// A modem SIM whose first `failures` openings fail with `unreachable(n)`.
+    pub(crate) fn modem_after(
+        failures: usize,
+        unreachable: fn(usize) -> BridgeError,
+        replies: Vec<String>,
+        delay: Duration,
+    ) -> Opener {
+        sim_when(move |n| n >= failures, unreachable, replies, delay)
     }
 }
 
@@ -692,6 +806,76 @@ mod tests {
         assert!(tries >= 2, "only {tries} attempts");
     }
 
+    /// A SIM that is out of reach until `after` has passed since this call,
+    /// then answers each APDU after `delay`, on a modem line or a card reader.
+    fn reached_late(after: Duration, delay: Duration, card_reader: bool) -> Reauthentication {
+        let start = Instant::now();
+        let (open, _) = super::gated::sim_when(
+            move |_| start.elapsed() >= after,
+            |_| BridgeError::PortMissing("failed to open serial /dev/ttyUSB0".into()),
+            vec![success_reply()],
+            delay,
+        );
+        let mut job = job();
+        job.cfg.pcsc_reader = card_reader;
+        Reauthentication::spawn_retrying(job, open, CardTiming::fast())
+    }
+
+    /// The review case (specs/170): a modem back near the end of the window
+    /// whose SIM then takes longer over AKA than the window's slack leaves.
+    /// The answer is waited for and used, not thrown away at the deadline.
+    #[test]
+    fn a_modem_reached_late_in_the_window_gets_its_aka_time() {
+        let timing = CardTiming::fast();
+        let started = Instant::now();
+        let work = reached_late(
+            Duration::from_millis(220),
+            Duration::from_millis(350),
+            false,
+        );
+        let fixed_deadline = started + timing.retry_window + timing.attempt_bound;
+        while Instant::now() < fixed_deadline + Duration::from_millis(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !work.overdue(Instant::now()),
+            "the line would have given up on an attempt that reached the SIM"
+        );
+        assert!(matches!(wait(&work), Ok(Answer::Authenticated { .. })));
+    }
+
+    /// The extension is for a modem SIM only, and only once it was reached: a
+    /// card reader keeps the fixed deadline, and so does a modem that never
+    /// came back.
+    #[test]
+    fn only_a_modem_that_was_reached_extends_the_deadline() {
+        let timing = CardTiming::fast();
+        let fixed = timing.retry_window + timing.attempt_bound;
+        let reader = reached_late(Duration::from_millis(220), Duration::from_millis(350), true);
+        let absent = reached_late(Duration::from_secs(3600), Duration::ZERO, false);
+        let started = Instant::now();
+        while Instant::now() < started + fixed + Duration::from_millis(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            reader.overdue(Instant::now()),
+            "a card reader's deadline moved"
+        );
+        assert!(
+            absent.overdue(Instant::now()),
+            "an absent modem's deadline moved"
+        );
+    }
+
+    #[test]
+    fn the_modem_answer_bound_covers_both_aka_commands_as_the_at_layer_waits() {
+        let per_command = crate::modules::at_commander::command_wait(
+            crate::modules::usim::AKA_RESPONSE_BUDGET.timeout,
+        );
+        assert_eq!(CardTiming::default().modem_answer_bound, per_command * 2);
+        assert!(per_command > crate::modules::usim::AKA_RESPONSE_BUDGET.timeout);
+    }
+
     #[test]
     fn a_card_reader_answer_does_not_retry_an_error_from_the_card() {
         let (open, opens) = super::gated::card_after(0, vec!["6982".into()], Duration::ZERO);
@@ -818,7 +1002,8 @@ mod timing_tests {
         let params = parse_digest_challenge(&job.www_authenticate).unwrap();
         let challenge = extract_challenge(&params).unwrap();
         let cancelled = AtomicBool::new(false);
-        let (result, logs) = test_log::capture(|| answer_once(&job, open, &cancelled, &challenge));
+        let (result, logs) =
+            test_log::capture(|| answer_once(&job, open, &cancelled, &challenge, || {}));
         result.expect("answered");
         logs
     }
