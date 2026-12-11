@@ -378,8 +378,9 @@ fn apply_report_with(
                 Duration::from_secs(cfg.registration_loss_thresholds.unhealthy_sec);
             let tunnel_threshold = Duration::from_secs(cfg.tunnel_failure_thresholds.unhealthy_sec);
 
-            // The web UI's timeline resolves an incident when the condition
-            // clears, whether or not a Discord notice was ever sent for it.
+            // The web UI's timeline and `CRITICAL_EVENT_ACTIVE` resolve an
+            // incident when the condition clears, whether or not a Discord
+            // notice was ever sent for it.
             // The Discord path only sends `Recovered` after a delivered
             // `Failure`, so with a category disabled, no webhook, or a failed
             // delivery its raise would otherwise stay open for ever and fold
@@ -420,8 +421,8 @@ fn apply_report_with(
                 ),
             ] {
                 if healthy {
-                    events::record_alert(
-                        category.as_str(),
+                    crate::alerts::record_condition(
+                        category,
                         Some(module_id),
                         false,
                         "condition cleared",
@@ -593,8 +594,8 @@ fn apply_report_with(
             epoch_first_seen_unix,
         },
     );
-    // The timeline's raises are filed here, under the same lock as its
-    // resolves above, so the two land in the order the reports were applied.
+    // Raises are recorded here, under the same lock as the resolves above, so
+    // the two land in the order the reports were applied.
     // From the spawned dispatch, a Failure decided before a healthy report
     // could run after that report's resolve and reopen the incident (#179).
     // A raise while one is open is dropped, so a retried Failure is harmless;
@@ -603,8 +604,8 @@ fn apply_report_with(
         for (key, category, kind, _) in &pending_transitions {
             if *kind == CriticalEventKind::Failure {
                 let detail = alert_description(&guard, cfg, key, *category, *kind);
-                events::record_alert(
-                    category.as_str(),
+                crate::alerts::record_condition(
+                    *category,
                     Some(&key.1),
                     true,
                     &detail,
@@ -1078,8 +1079,8 @@ fn dispatch_transition(
     };
 
     tokio::spawn(async move {
-        // Discord only: the timeline was written under the liveness lock in
-        // `apply_report_with`, in report order (#179).
+        // Discord only: the incident's state was recorded under the liveness
+        // lock in `apply_report_with`, in report order (#179, #262).
         let outcome = crate::alerts::deliver(&client, &cfg, event).await;
         if kind == CriticalEventKind::Failure {
             let success = matches!(outcome, AlertOutcome::Sent(_));
@@ -2630,6 +2631,92 @@ mod tests {
             crate::alerts::deliver(&client, &cfg, event).await;
         }
         assert!(!open_here(), "a late delivery reopened the incident");
+        assert_eq!(
+            active_gauge(AlertCategory::RegistrationLoss, m),
+            0.0,
+            "a late delivery set the gauge again"
+        );
+    }
+
+    fn active_gauge(category: AlertCategory, m: &str) -> f64 {
+        crate::metrics::CRITICAL_EVENT_ACTIVE
+            .with_label_values(&[category.as_str(), m])
+            .get()
+    }
+
+    /// #262: `CRITICAL_EVENT_ACTIVE` follows the line, not the Discord notice.
+    /// A skipped or failed `Failure` leaves the phase `Idle`, so no
+    /// `Recovered` is ever decided; the healthy report must still clear it.
+    #[test]
+    fn an_undelivered_failure_leaves_no_active_gauge_once_the_line_recovers() {
+        let mut cfg = AlertsConfig::default();
+        cfg.registration_loss_thresholds.unhealthy_sec = 0;
+        cfg.gm_connection_lost_thresholds.unhealthy_sec = 0;
+        cfg.tunnel_failure_thresholds.unhealthy_sec = 0;
+        let categories = [
+            AlertCategory::RegistrationLoss,
+            AlertCategory::TunnelFailure,
+            AlertCategory::GmConnectionLost,
+        ];
+        let m = "ingest-262";
+        let report = |seq: u64, up: bool| {
+            apply_report_with(
+                &AgentReport {
+                    agent: AgentKind::Ims,
+                    module_id: m.to_string(),
+                    epoch: 262,
+                    seq,
+                    state: AgentState {
+                        registered: Some(up),
+                        tunnel_up: Some(up),
+                        gm_connection_up: Some(up),
+                        ..AgentState::default()
+                    },
+                    events: vec![],
+                    dropped: 0,
+                    details: None,
+                },
+                Some(&cfg),
+            )
+        };
+
+        let failures = report(1, false);
+        assert_eq!(failures.len(), categories.len(), "{failures:?}");
+        for category in categories {
+            assert_eq!(active_gauge(category, m), 1.0, "{category:?}");
+        }
+        // Nothing was delivered.
+        for (key, category, _, generation) in failures {
+            record_alert_outcome(&key, category, generation.unwrap(), false);
+        }
+
+        let recovery = report(2, true);
+        assert!(recovery.is_empty(), "{recovery:?}");
+        for category in categories {
+            assert_eq!(active_gauge(category, m), 0.0, "{category:?}");
+        }
+    }
+
+    /// #262, for the supervisor's pool-exhaustion episode.
+    #[test]
+    fn an_undelivered_pool_exhaustion_clears_its_gauge_when_the_episode_ends() {
+        let mut cfg = AlertsConfig::default();
+        cfg.pcscf_pool_exhausted_thresholds.unhealthy_sec = 60;
+        let category = AlertCategory::PcscfPoolExhausted;
+        let m = "ingest-262-pool";
+        let generation = episode_alerting(&cfg, m);
+        assert_eq!(active_gauge(category, m), 1.0);
+        record_alert_outcome(
+            &(AgentKind::Supervisor, m.to_string()),
+            category,
+            generation,
+            false,
+        );
+
+        // A replacement agent registers, then the supervisor heartbeats.
+        ims_report(&cfg, m, 101, 1, true);
+        sup_report(&cfg, m, 3, vec![]);
+        assert_eq!(active_gauge(category, m), 0.0);
     }
 
     /// Makes the line's current IMS agent look `secs` older to the daemon.

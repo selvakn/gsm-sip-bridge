@@ -338,8 +338,9 @@ pub static CRITICAL_ALERTS_TOTAL: Lazy<CounterVec> = Lazy::new(|| {
 });
 
 /// 1 while `category` is in its alerted (post-threshold) unhealthy state
-/// for `module`, 0 once recovered or never unhealthy. Mirrors `AGENT_UP`'s
-/// gauge shape (contracts/metrics.md).
+/// for `module`, 0 once recovered or never unhealthy, whatever became of the
+/// Discord notice (set only by `alerts::record_condition`). Mirrors
+/// `AGENT_UP`'s gauge shape (contracts/metrics.md).
 pub static CRITICAL_EVENT_ACTIVE: Lazy<GaugeVec> = Lazy::new(|| {
     register_gauge_vec!(
         opts!(

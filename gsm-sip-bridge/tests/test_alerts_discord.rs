@@ -5,7 +5,9 @@
 //! run for real in tests.
 
 use gsm_sip_bridge::alerts::discord::DiscordClient;
-use gsm_sip_bridge::alerts::{dispatch, AlertCategory, CriticalEvent, CriticalEventKind};
+use gsm_sip_bridge::alerts::{
+    deliver, dispatch, record_event, AlertCategory, CriticalEvent, CriticalEventKind,
+};
 use gsm_sip_bridge::config::secret::Secret;
 use gsm_sip_bridge::config::{AlertsConfig, CategoryAlertConfig};
 use jiff::Timestamp;
@@ -519,4 +521,36 @@ async fn forward_sms_late_payload_differs_only_by_prefix_and_field() {
             "inline": false
         }));
     assert_eq!(late, expected_late);
+}
+
+/// #262: the pool and the supervisor record a Failure and its Recovered in
+/// order and spawn the two sends separately. A Failure send that finishes
+/// after the Recovered must not set the active gauge again.
+#[tokio::test]
+async fn a_failure_delivered_after_its_recovery_leaves_the_active_gauge_clear() {
+    let client =
+        DiscordClient::new(Secret::new(String::new()), "test-instance".to_string()).unwrap();
+    let mut config = enabled_alerts_config("http://127.0.0.1:1/unused");
+    config.module_lifecycle.enabled = false;
+    let unit = "ec20-late-delivery-test";
+    let event = |kind| CriticalEvent {
+        category: AlertCategory::ModuleLifecycle,
+        unit_id: Some(unit.to_string()),
+        description: "module".to_string(),
+        phone_number: None,
+        at: Timestamp::now(),
+        kind,
+    };
+
+    record_event(&event(CriticalEventKind::Failure));
+    record_event(&event(CriticalEventKind::Recovered));
+    deliver(&client, &config, event(CriticalEventKind::Recovered)).await;
+    deliver(&client, &config, event(CriticalEventKind::Failure)).await;
+
+    assert_eq!(
+        gsm_sip_bridge::metrics::CRITICAL_EVENT_ACTIVE
+            .with_label_values(&["module_lifecycle", unit])
+            .get(),
+        0.0
+    );
 }
