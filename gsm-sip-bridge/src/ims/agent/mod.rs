@@ -3218,6 +3218,21 @@ impl LoopState {
         give_back
     }
 
+    /// Drops a port wait that has ended while a call or a backoff holds the
+    /// registration (#261 review). Its result describes the port as it was
+    /// then: kept, a failure would be counted against a registration run
+    /// much later, by when the modem may be back. The next registration waits
+    /// afresh. A wait still running is kept.
+    fn discard_finished_port_wait(&mut self) {
+        if self
+            .port_wait
+            .as_ref()
+            .is_some_and(|w| w.finished_flag().load(std::sync::atomic::Ordering::SeqCst))
+        {
+            self.port_wait = None;
+        }
+    }
+
     /// Whether a full registration may start: on a modem line, only once its
     /// port could be opened (#261 defect 3). The wait for a port that is held
     /// by `vowifi-usim-bridge` or the SMS sweep, or missing for a moment, used
@@ -5452,6 +5467,7 @@ impl LoopState {
             .decide(Maintenance::RegistrationRecovery, self.busy())
             == MaintenanceDecision::Defer
         {
+            self.discard_finished_port_wait();
             return Ok(());
         }
         // A full re-registration replaces the session; an answer to a refresh
@@ -5466,6 +5482,7 @@ impl LoopState {
         // interval.
         if let Some(next_attempt) = self.next_renewal_attempt {
             if Instant::now() < next_attempt {
+                self.discard_finished_port_wait();
                 return Ok(());
             }
         }

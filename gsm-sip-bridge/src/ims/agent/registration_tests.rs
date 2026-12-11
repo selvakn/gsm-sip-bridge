@@ -2793,6 +2793,60 @@ fn a_failed_port_wait_is_recorded_as_a_failed_registration() {
     assert_eq!(rig.st.consecutive_renewal_failures, 1);
 }
 
+/// Starts a port wait that fails, and returns once it has ended.
+fn finished_failed_port_wait(st: &mut LoopState, cfg: &ImsRegisterConfig) {
+    st.reauth_env.wait_for_port = Arc::new(|_| Err(port_missing(0)));
+    let first = st.modem_port_gate(cfg, Instant::now());
+    assert!(matches!(first, super::PortGate::Waiting), "{first:?}");
+    let done = st.port_wait.as_ref().expect("a wait").finished_flag();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !done.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "the port wait never ended");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// #261 review: a wait that ends while a call or a backoff holds the
+/// registration says nothing about the port by the time the registration
+/// runs. It is dropped, not counted as that registration's failure.
+#[test]
+fn a_port_wait_that_ends_while_the_registration_is_held_is_dropped() {
+    for held_by in ["a call", "a backoff"] {
+        let mut rig = super::test_rig::Rig::new();
+        if held_by == "a backoff" {
+            rig.st.calls = Default::default();
+            rig.st.next_renewal_attempt = Some(Instant::now() + Duration::from_secs(60));
+        }
+        rig.st.force_renewal = true;
+        rig.with(|st, session, p| {
+            let mut inbound = super::start_inbound(session).unwrap();
+            finished_failed_port_wait(st, p.reg_cfg);
+            st.on_idle_tick(session, &mut inbound, p).unwrap();
+            assert!(st.port_wait.is_none(), "{held_by}: kept a stale result");
+            assert_eq!(st.consecutive_renewal_failures, 0, "{held_by}");
+        });
+    }
+}
+
+/// A wait still running when a call holds the registration is kept: it has no
+/// result to go stale.
+#[test]
+fn a_running_port_wait_is_kept_while_a_call_holds_the_registration() {
+    let mut rig = super::test_rig::Rig::new();
+    rig.st.force_renewal = true;
+    rig.st.reauth_env.wait_for_port = Arc::new(|_| {
+        std::thread::sleep(Duration::from_millis(500));
+        Ok(())
+    });
+    rig.with(|st, session, p| {
+        let mut inbound = super::start_inbound(session).unwrap();
+        let first = st.modem_port_gate(p.reg_cfg, Instant::now());
+        assert!(matches!(first, super::PortGate::Waiting), "{first:?}");
+        st.on_idle_tick(session, &mut inbound, p).unwrap();
+        assert!(st.port_wait.is_some());
+    });
+}
+
 #[test]
 fn the_port_wait_bound_covers_a_last_attempt_begun_at_the_end_of_the_wait() {
     let attempt =
