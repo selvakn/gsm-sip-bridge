@@ -1291,6 +1291,16 @@ pub struct VowifiConfig {
     /// pre-guard behaviour exactly, apart from the half-open IKE_SA fix, which
     /// always runs. Ignored by the swu engine. Per deployment, not per line.
     pub underlay_guard: bool,
+    /// Whether a strongSwan line rekeys its IKE_SA as soon as the ePDG is seen
+    /// restarting its own message IDs on it (charon logs `received message ID
+    /// 0, expected N, ignored`). Unanswered, such an ePDG drops the SA about
+    /// 40 s later without a DELETE, and the line is down for some 4 minutes
+    /// while charon retransmits and the tunnel is rebuilt. An IKE rekey starts
+    /// a new IKE_SA whose message IDs begin at 0 on both sides and keeps the
+    /// CHILD_SAs, so the tunnel, its address and the registration survive if
+    /// the ePDG accepts it. Off by default: an experiment. Ignored by the swu
+    /// engine. Per deployment, not per line.
+    pub epdg_msgid_reset_rekey: bool,
     /// Name of the veth interface end in the container's default netns
     /// (Agent B's side). Derived per line, not a `[vowifi]` TOML key.
     pub veth_sip_iface: String,
@@ -1469,6 +1479,7 @@ impl Default for VowifiConfig {
             keepalive_interval_sec: 30,
             dpd_delay_sec: DEFAULT_DPD_DELAY_SEC,
             underlay_guard: true,
+            epdg_msgid_reset_rekey: false,
             veth_sip_iface: "veth-sip".to_string(),
             veth_ims_iface: "veth-ims".to_string(),
             tunnel_engine: "strongswan".to_string(),
@@ -3042,6 +3053,42 @@ password = "pass"
             "{MINIMAL_TOML}\n[vowifi]\nunderlay_guard = true\n"
         ));
         assert!(cfg.vowifi.underlay_guard);
+    }
+
+    #[test]
+    fn vowifi_epdg_msgid_reset_rekey_defaults_off_and_accepts_true() {
+        let cfg = parse(&format!("{MINIMAL_TOML}\n[vowifi]\n"));
+        assert!(!cfg.vowifi.epdg_msgid_reset_rekey);
+        let cfg = parse(&format!(
+            "{MINIMAL_TOML}\n[vowifi]\nepdg_msgid_reset_rekey = true\n"
+        ));
+        assert!(cfg.vowifi.epdg_msgid_reset_rekey);
+        let cfg = parse(&format!(
+            "{MINIMAL_TOML}\n[vowifi]\nepdg_msgid_reset_rekey = false\n"
+        ));
+        assert!(!cfg.vowifi.epdg_msgid_reset_rekey);
+    }
+
+    #[test]
+    fn vowifi_epdg_msgid_reset_rekey_rejects_anything_that_is_not_a_boolean() {
+        for bad in ["\"yes\"", "1", "\"true\""] {
+            let err = try_parse(&format!(
+                "{MINIMAL_TOML}\n[vowifi]\nepdg_msgid_reset_rekey = {bad}\n"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("epdg_msgid_reset_rekey"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn vowifi_epdg_msgid_reset_rekey_is_not_a_per_line_key() {
+        let err = try_parse(&format!(
+            "{MINIMAL_TOML}\n[vowifi]\n[[vowifi.line]]\nmodem_serial = \"ABC123\"\nepdg_msgid_reset_rekey = true\n"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("epdg_msgid_reset_rekey"), "{err}");
     }
 
     #[test]

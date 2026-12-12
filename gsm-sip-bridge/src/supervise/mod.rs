@@ -37,6 +37,7 @@ pub mod epdg_iface;
 pub mod epdg_target;
 pub mod line_supervisor;
 pub mod modem_lease;
+pub mod msgid_reset;
 pub mod orchestrate;
 pub mod orchestrate_prime;
 pub mod orchestrate_volte;

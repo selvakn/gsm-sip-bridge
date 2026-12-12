@@ -208,6 +208,25 @@ pub trait CommandRunner: Send + Sync {
     /// container's lifetime, independent of any single command's own stdout.
     fn read_file(&self, path: &Path) -> io::Result<String>;
 
+    /// What `path` holds from byte `offset` on, and the offset it ends at, for
+    /// a caller that follows a growing log every few seconds without reading
+    /// it whole each time. An `offset` at or past the end reads nothing and
+    /// returns the file's length, so a file that shrank (truncated or
+    /// replaced) shows as an end before the offset. Bytes that are not UTF-8
+    /// are replaced, not an error. A fake may serve it from
+    /// [`Self::read_file`], as this default does; the real runner seeks.
+    fn read_file_from(&self, path: &Path, offset: u64) -> io::Result<(String, u64)> {
+        let all = self.read_file(path)?;
+        let bytes = all.as_bytes();
+        let len = bytes.len() as u64;
+        match usize::try_from(offset) {
+            Ok(start) if offset < len => {
+                Ok((String::from_utf8_lossy(&bytes[start..]).into_owned(), len))
+            }
+            _ => Ok((String::new(), len)),
+        }
+    }
+
     /// Writes a rendered asset or state file.
     fn write_file(&self, path: &Path, contents: &str) -> io::Result<()>;
 
@@ -479,6 +498,22 @@ impl CommandRunner for RealCommandRunner {
 
     fn read_file(&self, path: &Path) -> io::Result<String> {
         std::fs::read_to_string(path)
+    }
+
+    fn read_file_from(&self, path: &Path, offset: u64) -> io::Result<(String, u64)> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        if offset >= len {
+            return Ok((String::new(), len));
+        }
+        file.seek(SeekFrom::Start(offset))?;
+        let mut buf = Vec::new();
+        file.take(len - offset).read_to_end(&mut buf)?;
+        Ok((
+            String::from_utf8_lossy(&buf).into_owned(),
+            offset + buf.len() as u64,
+        ))
     }
 
     fn write_file(&self, path: &Path, contents: &str) -> io::Result<()> {
@@ -1119,6 +1154,51 @@ mod real_runner_tests {
         let queued = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
         queued.connect(&addr).unwrap();
         (listener, queued)
+    }
+
+    #[test]
+    fn read_file_from_returns_the_tail_and_where_it_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("charon.log");
+        std::fs::write(&path, "line one\nline two\n").unwrap();
+        let runner = RealCommandRunner::new();
+        assert_eq!(
+            runner.read_file_from(&path, 0).unwrap(),
+            ("line one\nline two\n".to_string(), 18)
+        );
+        assert_eq!(
+            runner.read_file_from(&path, 9).unwrap(),
+            ("line two\n".to_string(), 18)
+        );
+        assert_eq!(
+            runner.read_file_from(&path, 18).unwrap(),
+            (String::new(), 18)
+        );
+        // Past the end: nothing, and the end, which is how a shrunk file shows.
+        assert_eq!(
+            runner.read_file_from(&path, 500).unwrap(),
+            (String::new(), 18)
+        );
+        assert_eq!(
+            runner.read_file_from(&path, u64::MAX).unwrap(),
+            (String::new(), 18)
+        );
+        assert!(runner
+            .read_file_from(&dir.path().join("absent"), 0)
+            .is_err());
+    }
+
+    #[test]
+    fn read_file_from_replaces_bytes_that_are_not_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("charon.log");
+        std::fs::write(&path, b"ok \xff end\n").unwrap();
+        let (text, end) = RealCommandRunner::new().read_file_from(&path, 0).unwrap();
+        assert_eq!(end, 9);
+        assert!(
+            text.starts_with("ok ") && text.ends_with(" end\n"),
+            "{text:?}"
+        );
     }
 
     #[test]

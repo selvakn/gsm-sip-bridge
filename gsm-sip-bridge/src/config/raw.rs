@@ -508,6 +508,9 @@ section! {
         /// Whether the VoWiFi underlay guard runs. See
         /// `VowifiConfig::underlay_guard`.
         pub underlay_guard: bool,
+        /// Whether a line rekeys an IKE_SA whose ePDG restarted its message
+        /// IDs. See `VowifiConfig::epdg_msgid_reset_rekey`.
+        pub epdg_msgid_reset_rekey: bool,
         /// How long a reg-event `rejected` holds registration off. See
         /// `VowifiConfig::reg_rejected_cooldown_sec`.
         pub reg_rejected_cooldown_sec: u64,
@@ -577,6 +580,7 @@ impl Default for RawVowifi {
             keepalive_interval_sec: 30,
             dpd_delay_sec: crate::config::DEFAULT_DPD_DELAY_SEC,
             underlay_guard: true,
+            epdg_msgid_reset_rekey: false,
             reg_rejected_cooldown_sec: crate::config::DEFAULT_REG_REJECTED_COOLDOWN_SEC,
             sms_rp_ack_timeout_sec: crate::config::DEFAULT_SMS_RP_ACK_TIMEOUT_SEC,
             call_waiting: false,

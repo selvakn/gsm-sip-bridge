@@ -1205,6 +1205,32 @@ impl StrongswanEngine {
         }
     }
 
+    /// The shared charon log from byte `offset` on and where it ends (see
+    /// [`CommandRunner::read_file_from`]), for the message-ID reset watch;
+    /// `None` when it cannot be read.
+    pub fn read_charon_log_from(
+        &self,
+        runner: &dyn CommandRunner,
+        offset: u64,
+    ) -> Option<(String, u64)> {
+        runner.read_file_from(&self.shared.charon_log, offset).ok()
+    }
+
+    /// `swanctl --rekey --ike-id <id>` under the bounded wrapper `list_sas`
+    /// uses: an IKE rekey of the IKE_SA charon logs as `<conn|id>`, which keeps
+    /// its CHILD_SAs. Like `--dpd` it only queues the exchange; its outcome is
+    /// read from the log. Whether swanctl accepted the request.
+    pub fn rekey_ike_sa(&self, runner: &dyn CommandRunner, ike_id: u32) -> bool {
+        let env = self.env_prefix();
+        let secs = STEADY_LIST_SAS_TIMEOUT_SECS.to_string();
+        let id = ike_id.to_string();
+        runner
+            .run(&[
+                "timeout", &secs, "env", &env, "swanctl", "--rekey", "--ike-id", &id,
+            ])
+            .is_ok_and(|o| o.status.success())
+    }
+
     /// The tunnel interface's received-packet counter, read now (specs/100).
     ///
     /// Not [`TunnelEngine::tun_rx_packets`], which is the value the previous

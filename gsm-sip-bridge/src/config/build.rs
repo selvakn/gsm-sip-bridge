@@ -1078,6 +1078,7 @@ fn build_vowifi(raw: RawVowifi) -> BridgeResult<VowifiConfig> {
         amr_client_rtp_latch: raw.amr_client_rtp_latch,
         dpd_delay_sec: dpd_delay_sec(raw.dpd_delay_sec)?,
         underlay_guard: raw.underlay_guard,
+        epdg_msgid_reset_rekey: raw.epdg_msgid_reset_rekey,
         keepalive_interval_sec: in_range(
             raw.keepalive_interval_sec,
             "vowifi.keepalive_interval_sec",
