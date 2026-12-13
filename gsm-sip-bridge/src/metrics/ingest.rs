@@ -2719,6 +2719,30 @@ mod tests {
         assert_eq!(active_gauge(category, m), 0.0);
     }
 
+    /// A healthy report from a reporter that was never down, such as the SMS
+    /// delivery sweep reporting as a supervisor under its own ID, leaves no
+    /// `CRITICAL_EVENT_ACTIVE` series behind. Clearing on every healthy report
+    /// would otherwise give it a series, at 0, in each category it reports
+    /// healthy for.
+    #[test]
+    fn a_healthy_report_creates_no_active_gauge_series() {
+        let cfg = AlertsConfig::default();
+        let m = "ingest-262-no-series";
+        sup_report(&cfg, m, 1, vec![]);
+        ims_report(&cfg, m, 1, 1, true);
+        for category in [
+            AlertCategory::RegistrationLoss,
+            AlertCategory::TunnelFailure,
+            AlertCategory::GmConnectionLost,
+            AlertCategory::PcscfPoolExhausted,
+        ] {
+            assert!(
+                !crate::alerts::tests::has_active_series(category, m),
+                "{category:?} has a series for a reporter that was never down"
+            );
+        }
+    }
+
     /// Makes the line's current IMS agent look `secs` older to the daemon.
     fn age_ims_agent(m: &str, secs: u64) {
         let mut guard = liveness().lock().unwrap();

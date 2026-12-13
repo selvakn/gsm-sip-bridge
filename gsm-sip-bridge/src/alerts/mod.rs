@@ -16,6 +16,8 @@ pub mod discord;
 use crate::config::secret::Secret;
 use crate::config::{AlertsConfig, CategoryAlertConfig};
 use jiff::Timestamp;
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 
 /// The value shown in an alert's phone field when no number can be determined,
 /// and the ultimate hostname fallback (specs/034-alert-identity, FR-005).
@@ -275,12 +277,25 @@ pub fn record_event(event: &CriticalEvent) {
     );
 }
 
+/// The `(category, unit)` pairs whose `CRITICAL_EVENT_ACTIVE` series this
+/// process has set to 1 and not cleared since.
+fn raised_gauges() -> &'static Mutex<HashSet<(&'static str, String)>> {
+    static RAISED: OnceLock<Mutex<HashSet<(&'static str, String)>>> = OnceLock::new();
+    RAISED.get_or_init(Default::default)
+}
+
 /// Records that an incident is open (`raised`) or over, in both places the
 /// web UI reads: the event timeline and `CRITICAL_EVENT_ACTIVE`.
 ///
 /// This follows the condition, never the Discord delivery: a notice that is
 /// disabled, has no webhook or fails to send says nothing about whether the
 /// line is still down (#262). Safe to call again for a state already recorded.
+///
+/// A clear writes the gauge only for a series this process raised.
+/// `metrics::ingest` clears on every healthy report, and writing a label set
+/// creates its series, so a reporter that is not a line (the SMS delivery
+/// sweep reports as a supervisor under its own ID) would otherwise get a
+/// series of its own, at 0, in every category it reports healthy for.
 pub fn record_condition(
     category: AlertCategory,
     unit_id: Option<&str>,
@@ -289,9 +304,19 @@ pub fn record_condition(
     at: Timestamp,
 ) {
     if let Some(unit_id) = unit_id {
-        crate::metrics::CRITICAL_EVENT_ACTIVE
-            .with_label_values(&[category.as_str(), unit_id])
-            .set(if raised { 1.0 } else { 0.0 });
+        let key = (category.as_str(), unit_id.to_string());
+        let mut open = raised_gauges().lock().unwrap_or_else(|e| e.into_inner());
+        let write = if raised {
+            open.insert(key);
+            true
+        } else {
+            open.remove(&key)
+        };
+        if write {
+            crate::metrics::CRITICAL_EVENT_ACTIVE
+                .with_label_values(&[category.as_str(), unit_id])
+                .set(if raised { 1.0 } else { 0.0 });
+        }
     }
     crate::store::events::record_alert(category.as_str(), unit_id, raised, detail, at);
 }
@@ -431,7 +456,7 @@ impl AlertContext {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn cfg(enabled: bool, override_url: Option<&str>) -> CategoryAlertConfig {
@@ -523,5 +548,50 @@ mod tests {
     #[test]
     fn system_hostname_is_never_empty() {
         assert!(!system_hostname().is_empty());
+    }
+
+    /// Whether `CRITICAL_EVENT_ACTIVE` has a series for `category` on `unit`.
+    pub(crate) fn has_active_series(category: AlertCategory, unit: &str) -> bool {
+        use prometheus::core::Collector;
+        crate::metrics::CRITICAL_EVENT_ACTIVE
+            .collect()
+            .iter()
+            .flat_map(|family| family.get_metric())
+            .any(|m| {
+                let label = |name: &str| {
+                    m.get_label()
+                        .iter()
+                        .find(|l| l.name() == name)
+                        .map(|l| l.value().to_string())
+                };
+                label("category").as_deref() == Some(category.as_str())
+                    && label("module").as_deref() == Some(unit)
+            })
+    }
+
+    /// A clear with nothing raised writes no gauge, so no series appears for a
+    /// unit that was never in an incident. One raised and then cleared keeps
+    /// its series, at 0.
+    #[test]
+    fn clearing_a_condition_never_raised_creates_no_gauge_series() {
+        let unit = "alerts-never-raised";
+        let category = AlertCategory::TunnelFailure;
+        let clear = || record_condition(category, Some(unit), false, "d", Timestamp::now());
+        clear();
+        assert!(
+            !has_active_series(category, unit),
+            "a clear created a series"
+        );
+
+        record_condition(category, Some(unit), true, "d", Timestamp::now());
+        clear();
+        clear();
+        assert!(has_active_series(category, unit));
+        assert_eq!(
+            crate::metrics::CRITICAL_EVENT_ACTIVE
+                .with_label_values(&[category.as_str(), unit])
+                .get(),
+            0.0
+        );
     }
 }
