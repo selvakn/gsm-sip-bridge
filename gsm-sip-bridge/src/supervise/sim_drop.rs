@@ -63,6 +63,8 @@ pub enum FailReason {
     Timeout,
     PortLost,
     PortBusy,
+    /// The modem answered `ERROR` or `+CME ERROR` to an `AT+CFUN` command.
+    RadioRefused,
 }
 
 /// How one attempt ended.
@@ -88,6 +90,7 @@ pub fn attempt_label(outcome: AttemptOutcome) -> &'static str {
         AttemptOutcome::Failed(FailReason::NotAttached) => "failed_not_attached",
         AttemptOutcome::Failed(FailReason::Timeout) => "failed_timeout",
         AttemptOutcome::Failed(FailReason::PortLost | FailReason::PortBusy) => "failed_port",
+        AttemptOutcome::Failed(FailReason::RadioRefused) => "failed_radio_refused",
         AttemptOutcome::SkippedSimReady => "skipped_sim_ready",
         AttemptOutcome::SkippedBusy => "skipped_busy",
         // Not a result: shutdown is not counted.
@@ -107,13 +110,14 @@ pub fn escalate_label(reason: EscalateReason) -> &'static str {
 pub const STARTED_LABEL: &str = "started";
 
 /// Every `outcome` label value, for the documented list and its test.
-pub const ALL_LABELS: [&str; 10] = [
+pub const ALL_LABELS: [&str; 11] = [
     STARTED_LABEL,
     "succeeded",
     "failed_sim_not_ready",
     "failed_not_attached",
     "failed_timeout",
     "failed_port",
+    "failed_radio_refused",
     "skipped_sim_ready",
     "skipped_busy",
     "escalated_usb_absent",
@@ -121,6 +125,39 @@ pub const ALL_LABELS: [&str; 10] = [
 ];
 
 impl AttemptOutcome {
+    /// The exit status `vowifi-sim-cycle` reports this outcome with.
+    pub fn exit_code(self) -> u8 {
+        match self {
+            AttemptOutcome::Succeeded => 0,
+            AttemptOutcome::SkippedSimReady => 10,
+            AttemptOutcome::SkippedBusy => 11,
+            AttemptOutcome::Interrupted => 12,
+            AttemptOutcome::Failed(FailReason::SimNotReady) => 20,
+            AttemptOutcome::Failed(FailReason::NotAttached) => 21,
+            AttemptOutcome::Failed(FailReason::Timeout) => 22,
+            AttemptOutcome::Failed(FailReason::PortLost) => 23,
+            AttemptOutcome::Failed(FailReason::PortBusy) => 24,
+            AttemptOutcome::Failed(FailReason::RadioRefused) => 25,
+        }
+    }
+
+    /// The inverse of [`Self::exit_code`]. Anything else (a crash, a signal,
+    /// a missing status) is a failure to answer.
+    pub fn from_exit_code(code: Option<i32>) -> Self {
+        match code {
+            Some(0) => AttemptOutcome::Succeeded,
+            Some(10) => AttemptOutcome::SkippedSimReady,
+            Some(11) => AttemptOutcome::SkippedBusy,
+            Some(12) => AttemptOutcome::Interrupted,
+            Some(20) => AttemptOutcome::Failed(FailReason::SimNotReady),
+            Some(21) => AttemptOutcome::Failed(FailReason::NotAttached),
+            Some(23) => AttemptOutcome::Failed(FailReason::PortLost),
+            Some(24) => AttemptOutcome::Failed(FailReason::PortBusy),
+            Some(25) => AttemptOutcome::Failed(FailReason::RadioRefused),
+            _ => AttemptOutcome::Failed(FailReason::Timeout),
+        }
+    }
+
     /// Whether the alert should be raised for this outcome (`failed_*`).
     pub fn is_failure(self) -> bool {
         matches!(self, AttemptOutcome::Failed(_))
@@ -455,6 +492,31 @@ mod tests {
         assert_eq!(s.gap(&c), Duration::from_secs(60));
     }
 
+    #[test]
+    fn exit_codes_round_trip_and_unknowns_are_a_timeout() {
+        for o in [
+            AttemptOutcome::Succeeded,
+            AttemptOutcome::SkippedSimReady,
+            AttemptOutcome::SkippedBusy,
+            AttemptOutcome::Interrupted,
+            AttemptOutcome::Failed(FailReason::SimNotReady),
+            AttemptOutcome::Failed(FailReason::NotAttached),
+            AttemptOutcome::Failed(FailReason::Timeout),
+            AttemptOutcome::Failed(FailReason::PortLost),
+            AttemptOutcome::Failed(FailReason::PortBusy),
+            AttemptOutcome::Failed(FailReason::RadioRefused),
+        ] {
+            assert_eq!(
+                AttemptOutcome::from_exit_code(Some(i32::from(o.exit_code()))),
+                o
+            );
+        }
+        let timeout = AttemptOutcome::Failed(FailReason::Timeout);
+        assert_eq!(AttemptOutcome::from_exit_code(None), timeout);
+        assert_eq!(AttemptOutcome::from_exit_code(Some(137)), timeout);
+        assert_eq!(AttemptOutcome::from_exit_code(Some(1)), timeout);
+    }
+
     /// Every label is distinct and the documented list is complete.
     #[test]
     fn labels_are_distinct_and_cover_every_outcome() {
@@ -465,6 +527,7 @@ mod tests {
             AttemptOutcome::Failed(FailReason::NotAttached),
             AttemptOutcome::Failed(FailReason::Timeout),
             AttemptOutcome::Failed(FailReason::PortLost),
+            AttemptOutcome::Failed(FailReason::RadioRefused),
             AttemptOutcome::SkippedSimReady,
             AttemptOutcome::SkippedBusy,
         ] {

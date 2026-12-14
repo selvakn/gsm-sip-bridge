@@ -21,22 +21,45 @@ use std::sync::{Arc, Mutex};
 
 /// Shared between the line's usim thread (reads) and its agent thread
 /// (takes). Cloning shares the flag. Defaults to released.
+///
+/// The usim thread starts the bridge and publishes its handle under
+/// [`ModemLease::spawn_gate`]; [`ModemLease::acquire`] takes the same gate, so
+/// an acquisition either happens before the thread's check (it sees the lease
+/// held and spawns nothing) or after the handle is published (the stop finds
+/// it). There is no window in which a bridge is starting that the recovery
+/// cannot see.
 #[derive(Clone, Debug, Default)]
-pub struct ModemLease(Arc<AtomicBool>);
+pub struct ModemLease {
+    held: Arc<AtomicBool>,
+    gate: Arc<Mutex<()>>,
+}
+
+/// Held by the usim thread from its lease check to the publication of the
+/// handle it spawned.
+#[derive(Debug)]
+pub struct SpawnGate<'a>(#[allow(dead_code)] std::sync::MutexGuard<'a, ()>);
 
 impl ModemLease {
     /// Whether the usim thread may start the bridge now.
     pub fn may_spawn(&self) -> bool {
-        !self.0.load(Ordering::SeqCst)
+        !self.held.load(Ordering::SeqCst)
+    }
+
+    /// For the usim thread: `Some` only while the lease is free, and while the
+    /// gate is held no recovery can take it.
+    pub fn spawn_gate(&self) -> Option<SpawnGate<'_>> {
+        let guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        self.may_spawn().then_some(SpawnGate(guard))
     }
 
     /// Takes the lease, or `None` if it is already held.
     #[must_use = "dropping the guard releases the lease at once"]
     pub fn acquire(&self) -> Option<LeaseGuard> {
-        self.0
+        let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        self.held
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .ok()
-            .map(|_| LeaseGuard(Arc::clone(&self.0)))
+            .map(|_| LeaseGuard(Arc::clone(&self.held)))
     }
 }
 
@@ -144,6 +167,24 @@ mod tests {
         assert_eq!(runner.sleeps.lock().unwrap().len(), 3, "1 s steps");
         drop(_held);
         assert!(wait_until_released(&lease, &runner, &|| false));
+    }
+
+    #[test]
+    fn the_spawn_gate_excludes_an_acquire_until_the_handle_is_published() {
+        let lease = ModemLease::default();
+        let gate = lease.spawn_gate().expect("free");
+        let l2 = lease.clone();
+        let t = std::thread::spawn(move || l2.acquire());
+        // The acquire is parked on the gate while the spawn is in flight.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            !t.is_finished(),
+            "acquire must wait for the spawn to publish"
+        );
+        drop(gate);
+        let held = t.join().unwrap();
+        assert!(held.is_some());
+        assert!(lease.spawn_gate().is_none(), "held: no spawn");
     }
 
     #[test]

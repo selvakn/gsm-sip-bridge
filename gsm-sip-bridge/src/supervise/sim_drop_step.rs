@@ -18,7 +18,7 @@ use super::sim_drop::{
     attempt_label, escalate_label, AttemptOutcome, Decision, EscalateReason, FailReason,
     SimDropState, STARTED_LABEL,
 };
-use super::sim_drop_cycle::{run_cycle, CycleIo};
+use super::sim_drop_cycle::CycleExec;
 use super::sim_recovery::AgentExitOutcome;
 use crate::alerts::CriticalEventKind;
 use crate::config::SimDropConfig;
@@ -40,6 +40,9 @@ pub enum Effect {
     Metric(&'static str),
     /// A `[supervise] line N: SIM drop recovery: ...` stdout line.
     Log(String),
+    /// A timeline row for this attempt's outcome, with no alert state: a
+    /// success or a skip is history, not an incident.
+    Event(String),
     /// A timeline entry and notice for `<line_id>:sim-drop`.
     Alert {
         kind: CriticalEventKind,
@@ -52,7 +55,7 @@ pub struct StepEnv<'a> {
     pub idx: u32,
     pub cfg: SimDropConfig,
     pub runner: &'a dyn CommandRunner,
-    pub io: &'a dyn CycleIo,
+    pub io: &'a dyn CycleExec,
     pub lease: &'a ModemLease,
     pub holder: &'a UsimHolder,
     pub modem_port: &'a Path,
@@ -86,6 +89,7 @@ fn fail_text(why: FailReason) -> &'static str {
         FailReason::Timeout => "modem did not answer",
         FailReason::PortLost => "modem port lost",
         FailReason::PortBusy => "modem port busy",
+        FailReason::RadioRefused => "modem refused the radio command",
     }
 }
 
@@ -99,8 +103,19 @@ pub fn on_agent_exit(
         return Vec::new();
     }
     let now = env.io.now();
-    let usb_present = outcome != AgentExitOutcome::AtSyncTimeout
-        || env.runner.path_identity(env.modem_port).is_some();
+    // An unplugged modem makes the agent exit with a missing-port error, not a
+    // sync timeout, so the node is checked on every exit that is not a more
+    // specific SIM fault, and its absence counts as a qualifying exit.
+    let usb_present = env.runner.path_identity(env.modem_port).is_some();
+    let outcome = if !usb_present
+        && matches!(
+            outcome,
+            AgentExitOutcome::Other | AgentExitOutcome::AtSyncTimeout
+        ) {
+        AgentExitOutcome::AtSyncTimeout
+    } else {
+        outcome
+    };
     match state.on_exit(&env.cfg, outcome, usb_present, now) {
         Decision::Wait => Vec::new(),
         Decision::Escalate(reason) => {
@@ -179,6 +194,7 @@ fn attempt(state: &mut SimDropState, env: &StepEnv<'_>) -> Vec<Effect> {
         return vec![
             Effect::Metric(label),
             log(idx, "skipped: a call is in progress"),
+            Effect::Event("skipped: a call is in progress".to_string()),
         ];
     }
     // Released by its guard on every exit path below, including a panic.
@@ -191,11 +207,9 @@ fn attempt(state: &mut SimDropState, env: &StepEnv<'_>) -> Vec<Effect> {
 
     let outcome = match stop_bridge(env.runner, env.holder, env.stopping) {
         StopResult::Interrupted => AttemptOutcome::Interrupted,
-        StopResult::Stopped | StopResult::NoBridge => {
-            run_cycle(env.io, &env.cfg, env.stopping, &|| {
-                line_in_call(env.runner, env.pcscf_source_path)
-            })
-        }
+        StopResult::Stopped | StopResult::NoBridge => env.io.run(&env.cfg, env.stopping, &|| {
+            line_in_call(env.runner, env.pcscf_source_path)
+        }),
     };
     state.finish_attempt(outcome);
     if outcome != AttemptOutcome::Interrupted {
@@ -214,6 +228,9 @@ fn attempt(state: &mut SimDropState, env: &StepEnv<'_>) -> Vec<Effect> {
         effects.push(Effect::Metric(attempt_label(outcome)));
     }
     effects.push(log(idx, &text));
+    if outcome != AttemptOutcome::Interrupted {
+        effects.push(Effect::Event(mask_subscriber_ids(&text)));
+    }
     if let AttemptOutcome::Failed(why) = outcome {
         if !state.alert_raised() {
             state.set_alert_raised();
@@ -234,6 +251,7 @@ mod tests {
     use super::*;
     use crate::supervise::runner::{ChildHandle, ChildSpec, MockCommandRunner, Signal};
     use crate::supervise::sim_drop_cycle::fakes::{rig, FakeIo, Modem};
+    use crate::supervise::sim_drop_cycle::{CycleIo, InProcess};
     use std::cell::Cell;
     use std::sync::{Arc, Mutex};
 
@@ -290,11 +308,12 @@ mod tests {
     impl Rig {
         fn exit(&mut self, outcome: AgentExitOutcome) -> Vec<Effect> {
             let stop = || self.stop.get();
+            let exec = InProcess(&self.io);
             let env = StepEnv {
                 idx: 0,
                 cfg: self.cfg,
                 runner: &self.runner,
-                io: &self.io,
+                io: &exec,
                 lease: &self.lease,
                 holder: &self.holder,
                 modem_port: Path::new(PORT),
@@ -306,11 +325,12 @@ mod tests {
 
         fn registered(&mut self) -> Vec<Effect> {
             let stop = || false;
+            let exec = InProcess(&self.io);
             let env = StepEnv {
                 idx: 0,
                 cfg: self.cfg,
                 runner: &self.runner,
-                io: &self.io,
+                io: &exec,
                 lease: &self.lease,
                 holder: &self.holder,
                 modem_port: Path::new(PORT),
@@ -507,6 +527,47 @@ mod tests {
         assert!(r.runner.signals_for(&r.bridge).is_empty());
         assert!(r.modem.borrow().log.is_empty());
         assert!(r.lease.may_spawn());
+    }
+
+    #[test]
+    fn an_unplugged_modem_is_escalated_even_though_its_exits_are_not_sync_timeouts() {
+        let mut r = rig_with(healing_modem(), cfg_on());
+        r.runner.set_path_identities(PORT, vec![None]);
+        // The agent's error for a missing port classifies as `Other`.
+        let fx = r.exits(AgentExitOutcome::Other, 3);
+        assert_eq!(metrics(&fx), ["escalated_usb_absent"]);
+        assert_eq!(alerts_of(&fx).len(), 1);
+        assert!(r.modem.borrow().log.is_empty());
+        // A present node and an unrelated exit still count for nothing.
+        r.runner.set_path_identities(PORT, vec![Some((1, 1))]);
+        assert!(r.exits(AgentExitOutcome::Other, 10).is_empty());
+    }
+
+    #[test]
+    fn every_finished_attempt_is_a_timeline_event_without_an_alert() {
+        let mut r = rig_with(healing_modem(), cfg_on());
+        let fx = r.exits(T, 3);
+        let events: Vec<_> = fx
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Event(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(events.len(), 1, "{fx:?}");
+        assert!(events[0].starts_with("succeeded in"), "{events:?}");
+        assert!(alerts_of(&fx).is_empty());
+        // A skip is history too.
+        let mut r = rig_with(
+            Modem {
+                ready_at_start: true,
+                ..Default::default()
+            },
+            cfg_on(),
+        );
+        let fx = r.exits(T, 3);
+        assert!(fx.iter().any(|e| matches!(e, Effect::Event(_))));
+        assert!(alerts_of(&fx).is_empty());
     }
 
     #[test]

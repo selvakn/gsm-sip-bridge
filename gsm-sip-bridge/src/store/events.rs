@@ -57,6 +57,8 @@ pub enum EventKind {
     ModuleInitialized,
     ModuleInitFailed,
     ScheduledRestart,
+    /// One finished SIM-drop recovery attempt of a VoWiFi line (specs/171).
+    SimDropRecovery,
 }
 
 impl EventKind {
@@ -71,6 +73,7 @@ impl EventKind {
             EventKind::ModuleInitialized => "module_initialized".into(),
             EventKind::ModuleInitFailed => "module_init_failed".into(),
             EventKind::ScheduledRestart => "scheduled_restart".into(),
+            EventKind::SimDropRecovery => "sim_drop_recovery".into(),
         }
     }
 
@@ -80,7 +83,8 @@ impl EventKind {
             EventKind::AlertResolved(_)
             | EventKind::UplinkHoldEnded
             | EventKind::ModuleInitialized
-            | EventKind::ScheduledRestart => Severity::Info,
+            | EventKind::ScheduledRestart
+            | EventKind::SimDropRecovery => Severity::Info,
             EventKind::TunnelRecovered
             | EventKind::DeadPeerLoss
             | EventKind::UplinkHoldStarted
@@ -100,6 +104,7 @@ impl EventKind {
             EventKind::ModuleInitialized => "module_initialized",
             EventKind::ModuleInitFailed => "module_init_failed",
             EventKind::ScheduledRestart => "scheduled_restart",
+            EventKind::SimDropRecovery => "sim_drop_recovery",
         }
     }
 }

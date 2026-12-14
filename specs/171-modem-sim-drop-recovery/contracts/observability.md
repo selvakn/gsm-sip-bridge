@@ -3,7 +3,7 @@
 ## Metric
 `gsm_sip_bridge_sim_drop_recovery_total{line, outcome}` (counter). `line` is the line's card id.
 
-`outcome` ∈ `started`, `succeeded`, `failed_sim_not_ready`, `failed_not_attached`, `failed_timeout`, `failed_port`, `skipped_sim_ready`, `skipped_busy`, `escalated_usb_absent`, `escalated_cap`. Every call site that changes a label set updates this list (learnings: label-set changes).
+`outcome` ∈ `started`, `succeeded`, `failed_sim_not_ready`, `failed_not_attached`, `failed_timeout`, `failed_port`, `failed_radio_refused`, `skipped_sim_ready`, `skipped_busy`, `escalated_usb_absent`, `escalated_cap`. Every call site that changes a label set updates this list (learnings: label-set changes).
 
 ## Timeline and alert
 Through `alerts::CriticalEvent`:
@@ -14,3 +14,6 @@ Through `alerts::CriticalEvent`:
 
 ## Log (supervisor stdout)
 `[supervise] line N: SIM drop recovery: <started|succeeded in Ns|failed: reason|skipped: reason|escalated: reason>`.
+
+## Timeline
+Each finished attempt (success, failure or skip) is also a `sim_drop_recovery` timeline row for unit `<line_id>:sim-drop`, apart from the alert rows. The attempt counter is incremented in the supervise process, which serves no `/metrics`, so it is not scrapable (research D7).

@@ -80,6 +80,9 @@ pub enum Commands {
     /// EAP identity without hand-parsing `AT+CIMI` in bash — the same
     /// "ask the binary" precedent as `config vowifi-enabled`.
     VowifiImsi(VowifiImsiArgs),
+    /// One SIM-drop radio cycle of a modem (specs/171), run by the supervisor
+    /// as a child so a stuck AT worker dies with it. Reports by exit status.
+    VowifiSimCycle(VowifiSimCycleArgs),
     /// Prints the home network's MCC and MNC (space-separated, MNC
     /// zero-padded to 3 digits) derived from the SIM, and exits: MCC is the
     /// IMSI's first 3 digits, and the 2-vs-3-digit MNC ambiguity is resolved
@@ -757,6 +760,22 @@ pub struct VowifiUsimBridgeArgs {
     /// port before pcscd binds it, and the reader then fails to come up.
     #[arg(long, default_value_t = 15963)]
     pub vpcd_port: u16,
+}
+
+#[derive(Parser, Debug)]
+pub struct VowifiSimCycleArgs {
+    /// Modem AT port
+    #[arg(long)]
+    pub modem: PathBuf,
+    /// Seconds `AT+CFUN=0` is held
+    #[arg(long)]
+    pub radio_off_sec: u64,
+    /// Seconds to wait for SIM ready and a network attach
+    #[arg(long)]
+    pub ready_timeout_sec: u64,
+    /// The line's call-count file; a call in progress aborts the cycle
+    #[arg(long)]
+    pub calls_file: Option<PathBuf>,
 }
 
 #[derive(Parser, Debug)]

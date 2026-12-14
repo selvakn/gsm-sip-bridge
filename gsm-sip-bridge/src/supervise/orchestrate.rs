@@ -77,6 +77,12 @@ fn apply_sim_drop_effects(
                     .inc();
             }
             sim_drop_step::Effect::Log(text) => println!("{text}"),
+            sim_drop_step::Effect::Event(detail) => crate::store::events::record(
+                crate::store::events::EventKind::SimDropRecovery,
+                Some(&sim_drop_step::unit_id(line_id)),
+                &detail,
+                None,
+            ),
             sim_drop_step::Effect::Alert { kind, description } => {
                 if let Some(ctx) = alert_ctx {
                     ctx.fire(alerts::CriticalEvent {
@@ -1984,6 +1990,12 @@ pub(super) fn establish_line_tunnel(
             if real_guard.as_deref().is_some_and(|v| *v) {
                 return;
             }
+            // Held from the lease check to the publication of the handle, so a
+            // recovery cannot take the lease while a bridge is starting that
+            // it would not see (the lease's `spawn_gate`).
+            let Some(spawn_gate) = modem_lease.spawn_gate() else {
+                continue;
+            };
             match runner.spawn(ChildSpec::new([
                 bin.as_str(),
                 "--config",
@@ -1999,17 +2011,9 @@ pub(super) fn establish_line_tunnel(
                 Ok(h) => {
                     let h = Arc::new(h);
                     *usim_holder.lock().unwrap() = Some(h.clone());
-                    // The recovery took the lease after the check above and
-                    // stopped nothing (the holder was still empty): this
-                    // bridge must not keep the port. Ordered after the holder
-                    // is set, so either the recovery sees this handle or this
-                    // check sees its lease.
-                    if !modem_lease.may_spawn() {
-                        runner.reap(&h);
-                        drop(guard);
-                        drop(real_guard);
-                        continue;
-                    }
+                    // Published: a recovery that takes the lease from here on
+                    // finds this handle and stops it.
+                    drop(spawn_gate);
                     let watching = {
                         let mut state = started.lock().unwrap();
                         state.vowifi_child_handles.push(h.clone());
@@ -2048,6 +2052,7 @@ pub(super) fn establish_line_tunnel(
                     }
                 }
                 Err(e) => {
+                    drop(spawn_gate);
                     drop(guard);
                     drop(real_guard);
                     eprintln!("[supervise] line {idx}: failed to spawn vowifi-usim-bridge: {e}")
@@ -3519,7 +3524,15 @@ fn start_line_tail(
         let modem = line.modem_port.clone();
         let usim_holder = Arc::clone(usim_holder);
         let modem_lease = modem_lease.clone();
-        let sim_drop_cfg = line.config.sim_drop;
+        // A card-reader line has no modem to cycle: the option is ignored there
+        // (contracts/config.md rule 5).
+        let mut sim_drop_cfg = line.config.sim_drop;
+        if line.pcsc_reader && sim_drop_cfg.enabled {
+            println!(
+                "[supervise] line {idx}: sim_drop_recovery has no effect on a card-reader line"
+            );
+            sim_drop_cfg.enabled = false;
+        }
         let started = Arc::clone(started);
         let shutting_down = Arc::clone(shutting_down);
         let rebuild_gate = Arc::clone(&rebuild_gate);
@@ -3676,9 +3689,12 @@ fn start_line_tail(
                                 println!("{}", card_outage::transition_line(idx, &ended));
                             }
                         }
-                        let io = sim_drop_cycle::RealCycleIo {
+                        let io = sim_drop_cycle::ChildCycle {
                             runner: runner.as_ref(),
-                            port: PathBuf::from(&modem),
+                            bin: &bin,
+                            config_path: &config_path,
+                            port: Path::new(&modem),
+                            calls_file: &crate::ims::pcscf_files::calls_path(&pcscf_source_path),
                         };
                         let stop_now = || stopping(&shutting_down, None);
                         let env = sim_drop_step::StepEnv {
@@ -3781,9 +3797,12 @@ fn start_line_tail(
                     // nothing) unless the line opted in. Runs on this thread,
                     // in the gap with no agent running, so it holds neither
                     // `spawn_slot` nor `rebuild_gate`.
-                    let io = sim_drop_cycle::RealCycleIo {
+                    let io = sim_drop_cycle::ChildCycle {
                         runner: runner.as_ref(),
-                        port: PathBuf::from(&modem),
+                        bin: &bin,
+                        config_path: &config_path,
+                        port: Path::new(&modem),
+                        calls_file: &crate::ims::pcscf_files::calls_path(&pcscf_source_path),
                     };
                     let stop_now = || stopping(&shutting_down, None);
                     let env = sim_drop_step::StepEnv {

@@ -1578,6 +1578,9 @@ mod mock {
         /// spawned sibling (e.g. vowifi-usim-bridge, spawned on its own
         /// thread) for handle-ID order.
         pub born_dead_substrings: Mutex<Vec<String>>,
+        /// `(needle, exit status)`: a born-dead child whose argv contains the
+        /// needle exits with that status instead of `1`.
+        born_dead_exit_codes: Mutex<Vec<(String, i32)>>,
         /// See [`Self::set_netns_output_after`] / [`Self::set_output_after_run`]:
         /// `(trigger key, seeded key, output)`, applied when the trigger
         /// command runs.
@@ -1790,6 +1793,13 @@ mod mock {
 
         /// A future `spawn()` whose argv contains `needle` creates a child
         /// that is dead (`is_alive` false) from the moment it's spawned.
+        pub fn set_born_dead_exit_code(&self, needle: &str, code: i32) {
+            self.born_dead_exit_codes
+                .lock()
+                .unwrap()
+                .push((needle.to_string(), code));
+        }
+
         pub fn set_born_dead_if_argv_contains(&self, needle: &str) {
             self.born_dead_substrings
                 .lock()
@@ -1927,7 +1937,14 @@ mod mock {
                 id,
                 MockChild {
                     alive: !born_dead,
-                    exit_code: if born_dead { Some(1) } else { None },
+                    exit_code: born_dead.then(|| {
+                        self.born_dead_exit_codes
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .find(|(n, _)| spec.argv.iter().any(|a| a.contains(n.as_str())))
+                            .map_or(1, |(_, c)| *c)
+                    }),
                     signals_received: Vec::new(),
                     polls_after_term: None,
                     term_countdown: None,

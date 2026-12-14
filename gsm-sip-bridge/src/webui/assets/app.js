@@ -1034,7 +1034,8 @@
     ["uplink_hold_ended", "Uplink holds ended"],
     ["module_initialized", "Modules initialised"],
     ["module_init_failed", "Module init failures"],
-    ["scheduled_restart", "Scheduled restarts"]
+    ["scheduled_restart", "Scheduled restarts"],
+    ["sim_drop_recovery", "SIM-drop recoveries"]
   ];
 
   function eventTitle(kind) {

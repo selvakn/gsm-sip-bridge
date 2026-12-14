@@ -885,14 +885,18 @@ The always-on `AT+CSIM` / stall recovery does not see this: it counts only
 `[[vowifi.line]]`, which wins over the global value either way), after
 `sim_drop_fail_threshold` such exits in a row the supervisor:
 
-1. checks the modem's tty node exists (a missing node is a hardware or USB
-   fault, so it escalates and does nothing else);
+1. checks the modem's tty node exists on every agent exit (a missing node,
+   counted like a sync timeout, is a hardware or USB fault, so it escalates
+   and does nothing else);
 2. waits, up to `sim_drop_idle_wait_sec`, for a call on the line to end;
 3. stops the line's `vowifi-usim-bridge` and holds it down (a lease the
    bridge's restart loop honours), so nothing else has the port;
-4. opens the port, proves it is in step, and asks `AT+CPIN?`. `READY` means
+4. runs the rest in a `vowifi-sim-cycle` child process (so a modem that hangs
+   a read cannot keep the port locked after the child is killed): opens the
+   port, proves it is in step, and asks `AT+CPIN?`. `READY` means
    the SIM is fine: nothing is cycled (`skipped_sim_ready`);
-5. otherwise `AT+CFUN=0`, waits `sim_drop_radio_off_sec`, `AT+CFUN=1`,
+5. otherwise `AT+CFUN=0` (a refusal ends the attempt as `failed_radio_refused`
+   with the radio still on), waits `sim_drop_radio_off_sec`, `AT+CFUN=1` (retried a few times if refused, so the radio is not left off),
    reopens, and polls for SIM `READY` and an LTE registration
    (`AT+CEREG?` state 1 or 5) for up to `sim_drop_ready_timeout_sec`;
 6. releases the lease, so the bridge and then the agent restart by
