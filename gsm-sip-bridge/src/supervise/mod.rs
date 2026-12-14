@@ -21,6 +21,7 @@
 //! | Per-line tunnel state machine and recovery | [`line_supervisor`] |
 //! | Uplink verdict and hold bookkeeping (specs/100) | [`underlay`] |
 //! | SIM power-cycle recovery | [`sim_recovery`] |
+//! | Radio cycle for a modem that lost its SIM (specs/171) | [`sim_drop`] |
 //! | Pacing while a card-reader SIM is out of reach | [`card_outage`] |
 //! | The circuit-switched daemon's respawn loop | [`daemon_supervisor`] |
 //!
@@ -33,12 +34,16 @@ pub mod daemon_supervisor;
 pub mod engines;
 pub mod epdg_iface;
 pub mod line_supervisor;
+pub mod modem_lease;
 pub mod orchestrate;
 pub mod orchestrate_prime;
 pub mod orchestrate_volte;
 pub mod render;
 pub mod runner;
 pub mod shutdown;
+pub mod sim_drop;
+pub mod sim_drop_cycle;
+pub mod sim_drop_step;
 pub mod sim_recovery;
 pub mod underlay;
 pub mod vpcd;

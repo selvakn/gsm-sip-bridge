@@ -26,6 +26,54 @@ pub const DEFAULT_DPD_DELAY_SEC: u64 = 120;
 /// Maximum time to wait for a missing carrier AMR RTP packet before decoding.
 pub const DEFAULT_RTP_REORDER_WAIT_MS: u64 = 40;
 
+/// Resolved SIM-drop recovery settings for one VoWiFi line (specs/171).
+///
+/// `enabled` is `[vowifi].sim_drop_recovery`, replaced by the line's own
+/// `[[vowifi.line]].sim_drop_recovery` when it sets one (either direction).
+/// Off by default: with `enabled = false` nothing in `supervise::sim_drop`
+/// runs. The tuning values are global; they are validated at load whether or
+/// not the option is on, so a typo cannot hide until it is enabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SimDropConfig {
+    pub enabled: bool,
+    /// Consecutive qualifying agent exits before an attempt.
+    pub fail_threshold: u32,
+    /// Seconds `AT+CFUN=0` is held before `AT+CFUN=1`.
+    pub radio_off_sec: u64,
+    /// Seconds to wait for SIM ready and a network attach after the cycle.
+    pub ready_timeout_sec: u64,
+    /// Attempts allowed inside `window_sec`.
+    pub max_attempts: u32,
+    pub window_sec: u64,
+    /// First gap between attempts; doubles per failed attempt.
+    pub backoff_sec: u64,
+    /// Seconds a call may defer an attempt before it is skipped.
+    pub idle_wait_sec: u64,
+}
+
+pub const SIM_DROP_FAIL_THRESHOLD_RANGE: std::ops::RangeInclusive<u32> = 1..=20;
+pub const SIM_DROP_RADIO_OFF_RANGE: std::ops::RangeInclusive<u64> = 1..=30;
+pub const SIM_DROP_READY_TIMEOUT_RANGE: std::ops::RangeInclusive<u64> = 10..=300;
+pub const SIM_DROP_MAX_ATTEMPTS_RANGE: std::ops::RangeInclusive<u32> = 1..=10;
+pub const SIM_DROP_WINDOW_RANGE: std::ops::RangeInclusive<u64> = 60..=86400;
+pub const SIM_DROP_BACKOFF_RANGE: std::ops::RangeInclusive<u64> = 5..=3600;
+pub const SIM_DROP_IDLE_WAIT_RANGE: std::ops::RangeInclusive<u64> = 0..=1800;
+
+impl Default for SimDropConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            fail_threshold: 3,
+            radio_off_sec: 4,
+            ready_timeout_sec: 60,
+            max_attempts: 3,
+            window_sec: 3600,
+            backoff_sec: 60,
+            idle_wait_sec: 120,
+        }
+    }
+}
+
 fn default_reg_rejected_cooldown_sec() -> u64 {
     DEFAULT_REG_REJECTED_COOLDOWN_SEC
 }
@@ -1178,6 +1226,10 @@ pub struct VowifiConfig {
     /// own DPD and NAT-T keepalives from running. Turn on only for a carrier
     /// that drops an idle bearer (#106).
     pub idle_keepalive: bool,
+    /// SIM-drop recovery for this line (specs/171); see [`SimDropConfig`].
+    /// A resolved per-line config carries the line's own override here.
+    #[serde(default)]
+    pub sim_drop: SimDropConfig,
     /// Whether the line supervisor probes each line's P-CSCF every tick (a TCP
     /// connect to its unprotected SIP port) and rebuilds the tunnel after ~90s
     /// of failures. Off by default (#120, specs/119-supervisor-probe-flag): no
@@ -1327,6 +1379,10 @@ pub struct VowifiLineOverride {
     /// the escape hatch for a modem discovery can't identify by serial
     /// (e.g. it reports an empty `serial` sysfs attribute).
     pub modem_port: Option<String>,
+    /// `[[vowifi.line]].sim_drop_recovery`: wins over `[vowifi]`'s value,
+    /// whichever direction (specs/171 FR-003).
+    #[serde(default)]
+    pub sim_drop_recovery: Option<bool>,
     /// Fix this line's home network identity instead of auto-deriving it
     /// from the SIM. Must be set together with `mnc`.
     pub mcc: Option<String>,
@@ -1404,6 +1460,7 @@ impl Default for VowifiConfig {
             epdg_ip: None,
             src_addr: None,
             idle_keepalive: false,
+            sim_drop: SimDropConfig::default(),
             supervisor_pcscf_probe: false,
             gm_options_keepalive: false,
             amr_passthrough: false,
@@ -3978,6 +4035,90 @@ password = "s3cret"
             c.volte.line_overrides[0].reg_rejected_cooldown_sec,
             Some(300)
         );
+    }
+
+    /// specs/171 FR-001: nothing is on unless asked for, and the tuning keys
+    /// default to the contract's values.
+    #[test]
+    fn sim_drop_recovery_is_off_with_documented_defaults() {
+        let c = parse(MINIMAL_TOML);
+        assert_eq!(c.vowifi.sim_drop, SimDropConfig::default());
+        let d = c.vowifi.sim_drop;
+        assert!(!d.enabled);
+        assert_eq!(
+            (
+                d.fail_threshold,
+                d.radio_off_sec,
+                d.ready_timeout_sec,
+                d.max_attempts,
+                d.window_sec,
+                d.backoff_sec,
+                d.idle_wait_sec
+            ),
+            (3, 4, 60, 3, 3600, 60, 120)
+        );
+    }
+
+    #[test]
+    fn sim_drop_recovery_global_and_per_line_override_both_directions() {
+        let c = parse(&format!(
+            "{MINIMAL_TOML}\n[vowifi]\nsim_drop_recovery = true\n\
+             [[vowifi.line]]\nmodem_port = \"/dev/ttyUSB2\"\nsim_drop_recovery = false\n\
+             [[vowifi.line]]\nmodem_port = \"/dev/ttyUSB7\"\n"
+        ));
+        assert!(c.vowifi.sim_drop.enabled);
+        assert_eq!(c.vowifi.line_overrides[0].sim_drop_recovery, Some(false));
+        assert_eq!(c.vowifi.line_overrides[1].sim_drop_recovery, None);
+        let c = parse(&format!(
+            "{MINIMAL_TOML}\n[[vowifi.line]]\nmodem_port = \"/dev/ttyUSB2\"\n\
+             sim_drop_recovery = true\n"
+        ));
+        assert!(!c.vowifi.sim_drop.enabled);
+        assert_eq!(c.vowifi.line_overrides[0].sim_drop_recovery, Some(true));
+    }
+
+    #[test]
+    fn a_card_reader_line_may_set_sim_drop_recovery() {
+        let c = parse(&format!(
+            "{MINIMAL_TOML}\n[[vowifi.line]]\npcsc_reader = true\n\
+             imsi_override = \"404000000000000\"\nsim_drop_recovery = true\n"
+        ));
+        assert_eq!(c.vowifi.line_overrides[0].sim_drop_recovery, Some(true));
+    }
+
+    #[test]
+    fn sim_drop_tuning_keys_reject_values_outside_their_range() {
+        for (key, low, high) in [
+            ("sim_drop_fail_threshold", 0u64, 21u64),
+            ("sim_drop_radio_off_sec", 0, 31),
+            ("sim_drop_ready_timeout_sec", 9, 301),
+            ("sim_drop_max_attempts", 0, 11),
+            ("sim_drop_window_sec", 59, 86401),
+            ("sim_drop_backoff_sec", 4, 3601),
+            ("sim_drop_idle_wait_sec", u64::MAX, 1801),
+        ] {
+            for v in [low, high] {
+                if v == u64::MAX {
+                    continue; // idle_wait has no lower bound above zero
+                }
+                let err = try_parse(&format!("{MINIMAL_TOML}\n[vowifi]\n{key} = {v}\n"))
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains(key), "{key}={v}: {err}");
+            }
+        }
+        // The boundaries themselves load.
+        parse(&format!(
+            "{MINIMAL_TOML}\n[vowifi]\nsim_drop_fail_threshold = 20\nsim_drop_idle_wait_sec = 0\n"
+        ));
+    }
+
+    #[test]
+    fn an_unknown_sim_drop_key_is_rejected() {
+        let err = try_parse(&format!("{MINIMAL_TOML}\n[vowifi]\nsim_drop_bogus = 1\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("sim_drop_bogus"), "{err}");
     }
 
     /// The floor keeps an operator from configuring the #124 loop back in.

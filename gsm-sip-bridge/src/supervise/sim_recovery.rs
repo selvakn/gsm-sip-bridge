@@ -46,6 +46,13 @@ pub enum AgentExitOutcome {
     /// cycle, so it counts towards nothing here: the supervisor paces the
     /// restart instead (`supervise::card_outage`).
     CardUnreachable,
+    /// A modem line's agent exited because its modem did not answer the
+    /// sentinel sync (`BridgeError::PortOutOfStep`, #272): what a modem that
+    /// lost its SIM looks like from the supervisor. Counted by
+    /// `supervise::sim_drop` only, and only when the line opted in; for
+    /// [`IncidentCounters`] it is exactly [`Self::Other`], so the
+    /// `AT+CSIM`/stall recovery behaves as it always did.
+    AtSyncTimeout,
     /// A clean run or a non-CSIM failure — either way, the original script
     /// resets both counters (a non-CSIM failure is a different problem, not
     /// evidence of a dropped USIM continuing).
@@ -73,7 +80,8 @@ impl IncidentCounters {
     /// `start_line_tail`'s per-iteration if/else block.
     pub fn observe(&mut self, outcome: AgentExitOutcome) -> Action {
         match outcome {
-            AgentExitOutcome::Other => {
+            // Not a CSIM or stall failure: ends the incident like `Other`.
+            AgentExitOutcome::Other | AgentExitOutcome::AtSyncTimeout => {
                 self.csim_fails = 0;
                 self.sim_resets = 0;
                 Action::None
@@ -149,6 +157,14 @@ pub fn has_card_unreachable(agent_log: &str) -> bool {
     agent_log.contains(crate::ims::agent::CARD_UNREACHABLE_MARKER)
 }
 
+/// Whether this run's agent exited because its modem did not answer the sync
+/// (#272). Matches the tail of `BridgeError::PortOutOfStep`'s text;
+/// [`tests::has_at_sync_timeout_matches_the_text_port_out_of_step_displays`]
+/// builds the real error so a rewording breaks a test, not the feature.
+pub fn has_at_sync_timeout(agent_log: &str) -> bool {
+    agent_log.contains("did not answer its sync within")
+}
+
 /// What one agent run's log says about why it exited. A stall is checked
 /// first: a run that stalled may *also* have an older `AT+CSIM failed` earlier
 /// in its log, and the stall is the more specific and more recent explanation.
@@ -162,6 +178,8 @@ pub fn classify_exit(agent_log: &str, pcsc_reader: bool) -> AgentExitOutcome {
         AgentExitOutcome::CsimFailure
     } else if pcsc_reader && has_card_unreachable(agent_log) {
         AgentExitOutcome::CardUnreachable
+    } else if !pcsc_reader && has_at_sync_timeout(agent_log) {
+        AgentExitOutcome::AtSyncTimeout
     } else {
         AgentExitOutcome::Other
     }
@@ -299,6 +317,53 @@ pub fn reset_modem_sim(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sync_timeout_log() -> String {
+        let e = crate::error::BridgeError::PortOutOfStep(format!(
+            "{} did not answer its sync within 5000 ms",
+            "/dev/ttyUSB2"
+        ));
+        format!("error: {e}\n")
+    }
+
+    #[test]
+    fn has_at_sync_timeout_matches_the_text_port_out_of_step_displays() {
+        assert!(has_at_sync_timeout(&sync_timeout_log()));
+        assert!(!has_at_sync_timeout("AT+CSIM failed: 0"));
+    }
+
+    #[test]
+    fn a_sync_timeout_classifies_for_a_modem_line_only() {
+        let log = sync_timeout_log();
+        assert_eq!(classify_exit(&log, false), AgentExitOutcome::AtSyncTimeout);
+        assert_eq!(classify_exit(&log, true), AgentExitOutcome::Other);
+    }
+
+    #[test]
+    fn csim_and_stall_win_over_a_sync_timeout() {
+        let log = sync_timeout_log();
+        assert_eq!(
+            classify_exit(&format!("AT+CSIM failed: 0\n{log}"), false),
+            AgentExitOutcome::CsimFailure
+        );
+        assert_eq!(
+            classify_exit(
+                &format!("{}\n{log}", crate::ims::agent::watchdog::STALL_MARKER),
+                false
+            ),
+            AgentExitOutcome::AtStall
+        );
+    }
+
+    #[test]
+    fn a_sync_timeout_exit_is_exactly_other_for_the_csim_counters() {
+        let mut c = IncidentCounters::default();
+        c.observe(AgentExitOutcome::CsimFailure);
+        c.observe(AgentExitOutcome::CsimFailure);
+        c.sim_resets = 2;
+        assert_eq!(c.observe(AgentExitOutcome::AtSyncTimeout), Action::None);
+        assert_eq!(c, IncidentCounters::default());
+    }
 
     #[test]
     fn three_consecutive_csim_failures_trigger_a_reset() {

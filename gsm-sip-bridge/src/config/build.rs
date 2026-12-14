@@ -868,6 +868,7 @@ fn build_vowifi(raw: RawVowifi) -> BridgeResult<VowifiConfig> {
             imsi_override: l.imsi_override,
             imei_override: l.imei_override,
             pcsc_reader: l.pcsc_reader,
+            sim_drop_recovery: l.sim_drop_recovery,
             msisdn: l.msisdn,
             did: line_did(l.did, "vowifi.line.did")?,
             reg_rejected_cooldown_sec: l
@@ -1032,6 +1033,44 @@ fn build_vowifi(raw: RawVowifi) -> BridgeResult<VowifiConfig> {
         epdg_ip: raw.epdg_ip.filter(|s| !s.is_empty()),
         src_addr: raw.src_addr.filter(|s| !s.is_empty()),
         idle_keepalive: raw.idle_keepalive,
+        sim_drop: crate::config::SimDropConfig {
+            enabled: raw.sim_drop_recovery,
+            fail_threshold: in_range(
+                raw.sim_drop_fail_threshold,
+                "vowifi.sim_drop_fail_threshold",
+                crate::config::SIM_DROP_FAIL_THRESHOLD_RANGE,
+            )?,
+            radio_off_sec: in_range(
+                raw.sim_drop_radio_off_sec,
+                "vowifi.sim_drop_radio_off_sec",
+                crate::config::SIM_DROP_RADIO_OFF_RANGE,
+            )?,
+            ready_timeout_sec: in_range(
+                raw.sim_drop_ready_timeout_sec,
+                "vowifi.sim_drop_ready_timeout_sec",
+                crate::config::SIM_DROP_READY_TIMEOUT_RANGE,
+            )?,
+            max_attempts: in_range(
+                raw.sim_drop_max_attempts,
+                "vowifi.sim_drop_max_attempts",
+                crate::config::SIM_DROP_MAX_ATTEMPTS_RANGE,
+            )?,
+            window_sec: in_range(
+                raw.sim_drop_window_sec,
+                "vowifi.sim_drop_window_sec",
+                crate::config::SIM_DROP_WINDOW_RANGE,
+            )?,
+            backoff_sec: in_range(
+                raw.sim_drop_backoff_sec,
+                "vowifi.sim_drop_backoff_sec",
+                crate::config::SIM_DROP_BACKOFF_RANGE,
+            )?,
+            idle_wait_sec: in_range(
+                raw.sim_drop_idle_wait_sec,
+                "vowifi.sim_drop_idle_wait_sec",
+                crate::config::SIM_DROP_IDLE_WAIT_RANGE,
+            )?,
+        },
         supervisor_pcscf_probe: raw.supervisor_pcscf_probe,
         gm_options_keepalive: raw.gm_options_keepalive,
         amr_passthrough: raw.amr_passthrough,

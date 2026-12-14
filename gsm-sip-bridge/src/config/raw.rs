@@ -478,6 +478,16 @@ section! {
         /// Whether the idle-tunnel keepalive runs. See
         /// `VowifiConfig::idle_keepalive`.
         pub idle_keepalive: bool,
+        /// Recover a line whose modem lost its SIM by cycling the modem's
+        /// radio (specs/171). Off by default. See `SimDropConfig`.
+        pub sim_drop_recovery: bool,
+        pub sim_drop_fail_threshold: u32,
+        pub sim_drop_radio_off_sec: u64,
+        pub sim_drop_ready_timeout_sec: u64,
+        pub sim_drop_max_attempts: u32,
+        pub sim_drop_window_sec: u64,
+        pub sim_drop_backoff_sec: u64,
+        pub sim_drop_idle_wait_sec: u64,
         /// Whether the line supervisor probes the P-CSCF. See
         /// `VowifiConfig::supervisor_pcscf_probe`.
         pub supervisor_pcscf_probe: bool,
@@ -551,6 +561,14 @@ impl Default for RawVowifi {
             epdg_ip: None,
             src_addr: None,
             idle_keepalive: false,
+            sim_drop_recovery: false,
+            sim_drop_fail_threshold: 3,
+            sim_drop_radio_off_sec: 4,
+            sim_drop_ready_timeout_sec: 60,
+            sim_drop_max_attempts: 3,
+            sim_drop_window_sec: 3600,
+            sim_drop_backoff_sec: 60,
+            sim_drop_idle_wait_sec: 120,
             supervisor_pcscf_probe: false,
             gm_options_keepalive: false,
             amr_passthrough: false,
@@ -584,6 +602,8 @@ section! {
         pub imsi_override: Option<String>,
         pub imei_override: Option<String>,
         pub pcsc_reader: bool,
+        /// Overrides `[vowifi].sim_drop_recovery` for this line (specs/171).
+        pub sim_drop_recovery: Option<bool>,
         /// specs/034-alert-identity: `[[vowifi.line]].msisdn`.
         pub msisdn: Option<String>,
         /// specs/168-line-did: this line's DID, sent to the PBX as the

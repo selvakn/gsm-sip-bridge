@@ -432,6 +432,9 @@ fn resolve_one_line(index: u32, modem: &ProbedModem, base: &VowifiConfig) -> Res
     if let Some(cooldown) = over.and_then(|o| o.reg_rejected_cooldown_sec) {
         config.reg_rejected_cooldown_sec = cooldown;
     }
+    if let Some(on) = over.and_then(|o| o.sim_drop_recovery) {
+        config.sim_drop.enabled = on;
+    }
     if let Some(on) = over.and_then(|o| o.call_waiting) {
         config.call_waiting = on;
     }
@@ -580,6 +583,11 @@ fn resolve_one_pcsc_line(
     config.pcsc_reader = true;
     if let Some(cooldown) = over.reg_rejected_cooldown_sec {
         config.reg_rejected_cooldown_sec = cooldown;
+    }
+    // A card-reader line has no modem to cycle; the option is carried but the
+    // supervisor never acts on it there (classification is modem-only).
+    if let Some(on) = over.sim_drop_recovery {
+        config.sim_drop.enabled = on;
     }
     if let Some(on) = over.call_waiting {
         config.call_waiting = on;
@@ -1310,6 +1318,44 @@ mod tests {
     /// config, so the number has to be recorded as a first-class field at the
     /// point of match — reconstructing it afterward from `line_overrides` always
     /// returns `None`, which had made every VoWiFi SMS render `Phone: unknown`.
+    /// specs/171 FR-003: a line's own `sim_drop_recovery` wins over the global
+    /// value in both directions, and a line without one keeps the global.
+    #[test]
+    fn a_lines_sim_drop_override_reaches_its_config_both_directions() {
+        for (global, over, other_expected, first_expected) in [
+            (false, Some(true), false, true),
+            (true, Some(false), true, false),
+        ] {
+            let base = VowifiConfig {
+                sim_drop: crate::config::SimDropConfig {
+                    enabled: global,
+                    ..Default::default()
+                },
+                line_overrides: vec![VowifiLineOverride {
+                    modem_port: Some("/dev/ttyUSB3".to_string()),
+                    sim_drop_recovery: over,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let modems = vec![
+                ready_modem("ec20-ABCDEF", "/dev/ttyUSB3", false, "404011111111111"),
+                ready_modem("ec20-FEDCBA", "/dev/ttyUSB7", false, "404012222222222"),
+            ];
+            let assignment = RoleAssignment::from_probed(&modems, &base.line_overrides, false);
+            let result = resolve_lines(&assignment, &base);
+            let enabled_for = |port: &str| {
+                result
+                    .lines
+                    .iter()
+                    .find(|l| l.modem_port == std::path::Path::new(port))
+                    .map(|l| l.config.sim_drop.enabled)
+            };
+            assert_eq!(enabled_for("/dev/ttyUSB3"), Some(first_expected));
+            assert_eq!(enabled_for("/dev/ttyUSB7"), Some(other_expected));
+        }
+    }
+
     /// specs/089 FR-010: a `[[vowifi.line]]` cooldown override reaches the
     /// per-line config the agent reads; a line without one keeps `[vowifi]`'s.
     #[test]

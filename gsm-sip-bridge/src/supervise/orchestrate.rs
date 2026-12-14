@@ -16,9 +16,12 @@
 use super::card_outage::{self, CardOutage};
 use super::engines::{SharedCharon, StrongswanEngine, SwuEngine};
 use super::line_supervisor::{self, TunnelEngine};
+use super::modem_lease::ModemLease;
 use super::runner::{ChildHandle, ChildSpec, CommandRunner, RealCommandRunner};
 use super::shutdown::{self, StartedState};
-use super::{daemon_supervisor, epdg_iface, sim_recovery, vpcd};
+use super::{
+    daemon_supervisor, epdg_iface, sim_drop, sim_drop_cycle, sim_drop_step, sim_recovery, vpcd,
+};
 use crate::alerts::{self, discord::DiscordClient, AlertContext};
 use crate::config::secret::Secret;
 use crate::config::{AppConfig, TunnelAddressFamily};
@@ -52,6 +55,43 @@ fn sim_alert_transition(
             Some(alerts::CriticalEventKind::Recovered)
         }
         _ => None,
+    }
+}
+
+/// Reports what a SIM-drop step decided (specs/171): the counter, the stdout
+/// line, and the alert for `<line_id>:sim-drop`. A different unit id from
+/// `sim_alert_transition`'s `line_id`, so the two incidents never clear each
+/// other's `CRITICAL_EVENT_ACTIVE` series or timeline entry.
+fn apply_sim_drop_effects(
+    effects: Vec<sim_drop_step::Effect>,
+    idx: u32,
+    line_id: &str,
+    msisdn: &Option<String>,
+    alert_ctx: Option<&AlertContext>,
+) {
+    for effect in effects {
+        match effect {
+            sim_drop_step::Effect::Metric(outcome) => {
+                crate::metrics::SIM_DROP_RECOVERY_TOTAL
+                    .with_label_values(&[line_id, outcome])
+                    .inc();
+            }
+            sim_drop_step::Effect::Log(text) => println!("{text}"),
+            sim_drop_step::Effect::Alert { kind, description } => {
+                if let Some(ctx) = alert_ctx {
+                    ctx.fire(alerts::CriticalEvent {
+                        category: alerts::AlertCategory::ModuleLifecycle,
+                        unit_id: Some(sim_drop_step::unit_id(line_id)),
+                        description,
+                        phone_number: msisdn.clone(),
+                        at: jiff::Timestamp::now(),
+                        kind,
+                    });
+                } else {
+                    tracing::debug!(line = idx, "no alert context; SIM-drop alert not sent");
+                }
+            }
+        }
     }
 }
 
@@ -1780,9 +1820,10 @@ pub(super) type UsimHolder = Arc<Mutex<Option<Arc<ChildHandle>>>>;
 /// for them.
 ///
 /// Returns `None` on any fatal step (already logged at the point of
-/// failure), or `Some((pcscf, usim_holder, epdg_ip))` — `usim_holder` is returned
-/// because a persistent line's caller still needs it afterward, for
-/// `start_line_tail`'s per-incident USIM recovery.
+/// failure), or `Some((pcscf, usim_holder, epdg_ip, lease))` — `usim_holder`
+/// and `lease` are returned because a persistent line's caller still needs
+/// them afterward, for `start_line_tail`'s per-incident USIM recovery and
+/// its SIM-drop recovery (specs/171).
 #[allow(clippy::too_many_lines)]
 pub(super) fn establish_line_tunnel(
     ctx: &LineStartup,
@@ -1790,7 +1831,7 @@ pub(super) fn establish_line_tunnel(
     mcc: &str,
     mnc: &str,
     max_establish_attempts: Option<u32>,
-) -> Option<(String, UsimHolder, String)> {
+) -> Option<(String, UsimHolder, String, ModemLease)> {
     let runner = ctx.runner;
     let bin = ctx.bin;
     let config_path = ctx.config_path;
@@ -1901,7 +1942,11 @@ pub(super) fn establish_line_tunnel(
     // reader directly via the ccid driver, with no modem/AT+CSIM bridge in
     // the path at all (specs/023-omnikey-pcsc-vowifi).
     let usim_holder: Arc<Mutex<Option<Arc<ChildHandle>>>> = Arc::new(Mutex::new(None));
+    // Held by this line's SIM-drop recovery while it needs the modem port to
+    // itself; the thread below does not respawn the bridge meanwhile.
+    let modem_lease = ModemLease::default();
     if !line.pcsc_reader {
+        let modem_lease = modem_lease.clone();
         let runner = Arc::clone(runner);
         let bin = bin.to_string();
         let config_path = config_path.to_string();
@@ -1913,6 +1958,14 @@ pub(super) fn establish_line_tunnel(
         let shutting_down = Arc::clone(shutting_down);
         let real_shutting_down = real_shutting_down.cloned();
         std::thread::spawn(move || loop {
+            // A SIM-drop recovery has the modem port (specs/171): wait for it
+            // to finish before the bridge retakes the port. Before the
+            // shutdown guard is taken, so a shutdown never waits on this.
+            if !super::modem_lease::wait_until_released(&modem_lease, runner.as_ref(), &|| {
+                stopping(&shutting_down, real_shutting_down.as_deref())
+            }) {
+                return;
+            }
             let guard = shutting_down.read().unwrap();
             if *guard {
                 return;
@@ -1946,6 +1999,17 @@ pub(super) fn establish_line_tunnel(
                 Ok(h) => {
                     let h = Arc::new(h);
                     *usim_holder.lock().unwrap() = Some(h.clone());
+                    // The recovery took the lease after the check above and
+                    // stopped nothing (the holder was still empty): this
+                    // bridge must not keep the port. Ordered after the holder
+                    // is set, so either the recovery sees this handle or this
+                    // check sees its lease.
+                    if !modem_lease.may_spawn() {
+                        runner.reap(&h);
+                        drop(guard);
+                        drop(real_guard);
+                        continue;
+                    }
                     let watching = {
                         let mut state = started.lock().unwrap();
                         state.vowifi_child_handles.push(h.clone());
@@ -2110,7 +2174,7 @@ pub(super) fn establish_line_tunnel(
     // would also hold a table entry nothing reaps (#139).
     engine.cancel_initiate(runner.as_ref());
 
-    pcscf.map(|p| (p, usim_holder, epdg_ip))
+    pcscf.map(|p| (p, usim_holder, epdg_ip, modem_lease))
 }
 
 fn start_vowifi_line_strongswan(
@@ -2163,7 +2227,8 @@ fn start_vowifi_line_strongswan(
     };
     report_tunnel(signal);
 
-    let Some((pcscf, usim_holder, epdg_ip)) = establish_line_tunnel(ctx, line, mcc, mnc, None)
+    let Some((pcscf, usim_holder, epdg_ip, modem_lease)) =
+        establish_line_tunnel(ctx, line, mcc, mnc, None)
     else {
         return;
     };
@@ -2223,6 +2288,7 @@ fn start_vowifi_line_strongswan(
         &netns,
         line,
         &usim_holder,
+        &modem_lease,
         pcscf.clone(),
         Arc::clone(&rebuild_gate),
         card_state.clone(),
@@ -2905,7 +2971,7 @@ fn hold_ended_line(idx: u32, end: &super::underlay::HoldEnd) -> String {
 /// count it mirrors beside the P-CSCF files (specs/093 contracts/files.md).
 /// A missing or unreadable file is "no call": an unknown call state must
 /// never hold a stuck-rekey rebuild back.
-fn line_in_call(runner: &dyn CommandRunner, pcscf_source_path: &str) -> bool {
+pub(super) fn line_in_call(runner: &dyn CommandRunner, pcscf_source_path: &str) -> bool {
     runner
         .read_file(&crate::ims::pcscf_files::calls_path(pcscf_source_path))
         .ok()
@@ -3414,6 +3480,7 @@ fn start_line_tail(
     netns: &str,
     line: &LineResolutionEntry,
     usim_holder: &Arc<Mutex<Option<Arc<ChildHandle>>>>,
+    modem_lease: &ModemLease,
     initial_pcscf: String,
     rebuild_gate: Arc<RebuildGate>,
     card_state: Option<Arc<Mutex<CardOutage>>>,
@@ -3451,6 +3518,8 @@ fn start_line_tail(
         let netns = netns.to_string();
         let modem = line.modem_port.clone();
         let usim_holder = Arc::clone(usim_holder);
+        let modem_lease = modem_lease.clone();
+        let sim_drop_cfg = line.config.sim_drop;
         let started = Arc::clone(started);
         let shutting_down = Arc::clone(shutting_down);
         let rebuild_gate = Arc::clone(&rebuild_gate);
@@ -3481,6 +3550,9 @@ fn start_line_tail(
             // itself, which resets every incident (including a give-up), so
             // this flag alone decides whether a Recovered notice is owed.
             let mut given_up_alerted = false;
+            // specs/171: this line's SIM-drop recovery state. Inert unless
+            // `sim_drop_cfg.enabled`.
+            let mut sim_drop = sim_drop::SimDropState::default();
             let agent_log = PathBuf::from(format!("/tmp/ims-agent-{idx}.out"));
             // Whether this line has already been through at least one
             // exit/restart. The recovery log below fires only *after* a
@@ -3583,7 +3655,7 @@ fn start_line_tail(
                         println!("{}", card_outage::restart_after_outage_line(idx));
                         runner.signal(&handle, super::runner::Signal::Term);
                     }
-                    if (had_restart || card_state.is_some())
+                    if (had_restart || card_state.is_some() || sim_drop_cfg.enabled)
                         && !registered_seen
                         && runner
                             .read_file(&agent_log)
@@ -3604,6 +3676,29 @@ fn start_line_tail(
                                 println!("{}", card_outage::transition_line(idx, &ended));
                             }
                         }
+                        let io = sim_drop_cycle::RealCycleIo {
+                            runner: runner.as_ref(),
+                            port: PathBuf::from(&modem),
+                        };
+                        let stop_now = || stopping(&shutting_down, None);
+                        let env = sim_drop_step::StepEnv {
+                            idx,
+                            cfg: sim_drop_cfg,
+                            runner: runner.as_ref(),
+                            io: &io,
+                            lease: &modem_lease,
+                            holder: &usim_holder,
+                            modem_port: Path::new(&modem),
+                            pcscf_source_path: &pcscf_source_path,
+                            stopping: &stop_now,
+                        };
+                        apply_sim_drop_effects(
+                            sim_drop_step::on_registered(&mut sim_drop, &env),
+                            idx,
+                            &line_id,
+                            &line_msisdn,
+                            alert_ctx.as_ref(),
+                        );
                         registered_seen = true;
                     }
                     runner.sleep(Duration::from_secs(1));
@@ -3662,6 +3757,12 @@ fn start_line_tail(
                     sim_recovery::AgentExitOutcome::AtStall => " (stalled on the modem)",
                     sim_recovery::AgentExitOutcome::CsimFailure => " (AT+CSIM failure)",
                     sim_recovery::AgentExitOutcome::CardUnreachable => " (SIM card out of reach)",
+                    // Only named when the option is on, so a deployment that
+                    // has not opted in logs exactly what it always did.
+                    sim_recovery::AgentExitOutcome::AtSyncTimeout if sim_drop_cfg.enabled => {
+                        " (modem did not answer its sync)"
+                    }
+                    sim_recovery::AgentExitOutcome::AtSyncTimeout => "",
                     sim_recovery::AgentExitOutcome::Other => "",
                 };
                 println!(
@@ -3673,6 +3774,36 @@ fn start_line_tail(
                     super::agent_exit::keep_exited_run(runner.as_ref(), idx, &log_content, outcome)
                 {
                     println!("{line}");
+                }
+                {
+                    // specs/171: SIM-drop recovery, after the exit is logged
+                    // and before the restart wait. Does nothing (and touches
+                    // nothing) unless the line opted in. Runs on this thread,
+                    // in the gap with no agent running, so it holds neither
+                    // `spawn_slot` nor `rebuild_gate`.
+                    let io = sim_drop_cycle::RealCycleIo {
+                        runner: runner.as_ref(),
+                        port: PathBuf::from(&modem),
+                    };
+                    let stop_now = || stopping(&shutting_down, None);
+                    let env = sim_drop_step::StepEnv {
+                        idx,
+                        cfg: sim_drop_cfg,
+                        runner: runner.as_ref(),
+                        io: &io,
+                        lease: &modem_lease,
+                        holder: &usim_holder,
+                        modem_port: Path::new(&modem),
+                        pcscf_source_path: &pcscf_source_path,
+                        stopping: &stop_now,
+                    };
+                    apply_sim_drop_effects(
+                        sim_drop_step::on_agent_exit(&mut sim_drop, &env, outcome),
+                        idx,
+                        &line_id,
+                        &line_msisdn,
+                        alert_ctx.as_ref(),
+                    );
                 }
                 if action == sim_recovery::Action::ResetSim {
                     let holder = usim_holder.lock().unwrap().clone();
@@ -3963,6 +4094,7 @@ fn start_vowifi_line_swu(ctx: &LineStartup, line: &LineResolutionEntry, mcc: &st
         &netns,
         line,
         &usim_holder,
+        &ModemLease::default(),
         pcscf.clone(),
         Arc::new(RebuildGate::default()),
         // An SWu line is never a card-reader line (validated at start-up).

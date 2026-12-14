@@ -1,7 +1,7 @@
 <!-- SPECKIT START -->
 For additional context about technologies to be used, project structure,
 shell commands, and other important information, read the current plan at
-`specs/170-modem-sim-outage-wait/plan.md`.
+`specs/171-modem-sim-drop-recovery/plan.md`.
 <!-- SPECKIT END -->
 
 ## Pre-commit Checklist

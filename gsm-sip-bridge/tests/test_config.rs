@@ -507,6 +507,31 @@ fn test_the_shipped_example_config_still_loads() {
         .expect("config.toml.example must load — it is what operators copy to start from");
 }
 
+/// specs/171: the SIM-drop keys the example documents are real, and turning
+/// the commented global block on loads and enables recovery.
+#[test]
+fn test_the_example_sim_drop_keys_load_when_uncommented() {
+    std::env::set_var("SIP_PASSWORD", "p");
+    std::env::set_var("DISCORD_WEBHOOK_URL", "https://discord.com/api/webhooks/x");
+
+    let example = include_str!("../../config.toml.example");
+    assert!(
+        example.contains("# sim_drop_recovery = false"),
+        "the option must be documented, commented, default false"
+    );
+    // Only the global block: the per-line row sits under a commented header.
+    let (global, rest) = example
+        .split_once("# sim_drop_recovery = true ")
+        .expect("the per-line row must be documented");
+    let on = global
+        .replace("# sim_drop_recovery = false", "sim_drop_recovery = true")
+        .replace("# sim_drop_", "sim_drop_");
+    let f = write_config(&format!("{on}# sim_drop_recovery = true {rest}"));
+    let cfg = load_config(f.path()).expect("the uncommented SIM-drop block must load");
+    assert!(cfg.vowifi.sim_drop.enabled);
+    assert_eq!(cfg.vowifi.sim_drop.fail_threshold, 3);
+}
+
 /// specs/026-disable-circuit-switched FR-002: the single highest-risk
 /// assertion in the feature. `[cs]` is the first *opt-out* flag in the file —
 /// every other `enabled` key defaults to `false` (opt-in). If `RawCs` ever
