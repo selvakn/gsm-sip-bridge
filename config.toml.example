@@ -443,7 +443,8 @@ apn = "ims"
 # Turn on only if the carrier drops an idle bearer (e.g. #106).
 # idle_keepalive = false
 # Recover a line whose modem has lost its SIM (the agent keeps exiting with
-# "AT command timeout ... did not answer its sync") by cycling the modem's
+# "AT command timeout ... did not answer its sync", or with "AT+CIMI failed")
+# by cycling the modem's
 # radio: AT+CFUN=0 then 1. Off by default; per deployment, and a
 # [[vowifi.line]] can override it either way. Takes effect when the container
 # is recreated. The always-on AT+CSIM / stall recovery is separate.

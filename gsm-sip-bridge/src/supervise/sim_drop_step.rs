@@ -110,9 +110,9 @@ pub fn on_agent_exit(
     let outcome = if !usb_present
         && matches!(
             outcome,
-            AgentExitOutcome::Other | AgentExitOutcome::AtSyncTimeout
+            AgentExitOutcome::Other | AgentExitOutcome::SimSymptom
         ) {
-        AgentExitOutcome::AtSyncTimeout
+        AgentExitOutcome::SimSymptom
     } else {
         outcome
     };
@@ -256,7 +256,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     const PORT: &str = "/dev/ttyUSB2";
-    const T: AgentExitOutcome = AgentExitOutcome::AtSyncTimeout;
+    const T: AgentExitOutcome = AgentExitOutcome::SimSymptom;
 
     struct Rig {
         runner: MockCommandRunner,

@@ -875,15 +875,20 @@ fell off the modem's bus. The supervise log repeats
 `vowifi-ims-agent exited; restarting in 5s` forever, and the agent's last
 error is `discovery error: AT command timeout: <port> did not answer its
 sync within 5000 ms`. Asking the modem by hand shows `+CME ERROR: 13`
-(SIM failure) from `AT+CPIN?` while the port itself is free.
+(SIM failure) from `AT+CPIN?` while the port itself is free. A modem that
+still answers the sync fails one step later instead: with no `imsi`
+configured, the agent's `AT+CIMI` is refused and its last error is
+`AT+CIMI failed: SIM failure` (a line with a configured `imsi` reads the SIM
+with `AT+CSIM`, which the always-on recovery already covers).
 
-The always-on `AT+CSIM` / stall recovery does not see this: it counts only
-`AT+CSIM failed` and stall exits, and a sync timeout resets its counters.
+The always-on `AT+CSIM` / stall recovery does not see either: it counts only
+`AT+CSIM failed` and stall exits, and these exits reset its counters.
 
 **What `sim_drop_recovery` does.** Off by default. With
 `[vowifi].sim_drop_recovery = true` (or `sim_drop_recovery = true` on one
 `[[vowifi.line]]`, which wins over the global value either way), after
-`sim_drop_fail_threshold` such exits in a row the supervisor:
+`sim_drop_fail_threshold` such exits in a row (a sync timeout or a refused
+`AT+CIMI`; any other exit ends the count) the supervisor:
 
 1. checks the modem's tty node exists on every agent exit (a missing node,
    counted like a sync timeout, is a hardware or USB fault, so it escalates

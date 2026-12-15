@@ -2,7 +2,7 @@
 //!
 //! A modem that has lost its SIM answers nothing the agent asks, so the agent
 //! exits with `did not answer its sync` and is restarted forever
-//! ([`AgentExitOutcome::AtSyncTimeout`]). This module is the pure part of the
+//! ([`AgentExitOutcome::SimSymptom`]). This module is the pure part of the
 //! remedy: given what each agent exit looked like, when to stop waiting and
 //! cycle the modem's radio, and when to stop trying and ask for a human. It
 //! reads no clock and does no I/O (time and USB presence are parameters), so
@@ -233,7 +233,7 @@ impl SimDropState {
         if !cfg.enabled {
             return Decision::Wait;
         }
-        if outcome != AgentExitOutcome::AtSyncTimeout {
+        if outcome != AgentExitOutcome::SimSymptom {
             self.consecutive = 0;
             return Decision::Wait;
         }
@@ -308,7 +308,7 @@ mod tests {
         }
     }
 
-    const T: AgentExitOutcome = AgentExitOutcome::AtSyncTimeout;
+    const T: AgentExitOutcome = AgentExitOutcome::SimSymptom;
 
     fn at(base: Instant, secs: u64) -> Instant {
         base + Duration::from_secs(secs)

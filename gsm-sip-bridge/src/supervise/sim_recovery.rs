@@ -46,13 +46,15 @@ pub enum AgentExitOutcome {
     /// cycle, so it counts towards nothing here: the supervisor paces the
     /// restart instead (`supervise::card_outage`).
     CardUnreachable,
-    /// A modem line's agent exited because its modem did not answer the
-    /// sentinel sync (`BridgeError::PortOutOfStep`, #272): what a modem that
-    /// lost its SIM looks like from the supervisor. Counted by
+    /// A modem line's agent exited with a symptom of a modem that lost its
+    /// SIM (#272): the modem did not answer the sentinel sync
+    /// (`BridgeError::PortOutOfStep`), or it answered and refused to read the
+    /// SIM (`AT+CIMI failed`). Either can have another cause; the recovery
+    /// asks the modem (`AT+CPIN?`) before cycling anything. Counted by
     /// `supervise::sim_drop` only, and only when the line opted in; for
     /// [`IncidentCounters`] it is exactly [`Self::Other`], so the
     /// `AT+CSIM`/stall recovery behaves as it always did.
-    AtSyncTimeout,
+    SimSymptom,
     /// A clean run or a non-CSIM failure — either way, the original script
     /// resets both counters (a non-CSIM failure is a different problem, not
     /// evidence of a dropped USIM continuing).
@@ -81,7 +83,7 @@ impl IncidentCounters {
     pub fn observe(&mut self, outcome: AgentExitOutcome) -> Action {
         match outcome {
             // Not a CSIM or stall failure: ends the incident like `Other`.
-            AgentExitOutcome::Other | AgentExitOutcome::AtSyncTimeout => {
+            AgentExitOutcome::Other | AgentExitOutcome::SimSymptom => {
                 self.csim_fails = 0;
                 self.sim_resets = 0;
                 Action::None
@@ -165,6 +167,16 @@ pub fn has_at_sync_timeout(agent_log: &str) -> bool {
     agent_log.contains("did not answer its sync within")
 }
 
+/// Whether this run's agent exited because the modem, which did answer, would
+/// not read its SIM (`AT+CIMI` refused: `+CME ERROR: SIM failure`, not
+/// inserted, busy). The other face of a modem that lost its SIM: the port
+/// syncs and the SIM does not, so the agent fails on its first SIM read
+/// instead of on the sync (#272). A line with a configured IMSI never sends
+/// `AT+CIMI`; its first read is `AT+CSIM`, which `has_csim_failure` covers.
+pub fn has_sim_read_failure(agent_log: &str) -> bool {
+    agent_log.contains(crate::modules::at_commander::IMSI_READ_FAILED)
+}
+
 /// What one agent run's log says about why it exited. A stall is checked
 /// first: a run that stalled may *also* have an older `AT+CSIM failed` earlier
 /// in its log, and the stall is the more specific and more recent explanation.
@@ -178,8 +190,8 @@ pub fn classify_exit(agent_log: &str, pcsc_reader: bool) -> AgentExitOutcome {
         AgentExitOutcome::CsimFailure
     } else if pcsc_reader && has_card_unreachable(agent_log) {
         AgentExitOutcome::CardUnreachable
-    } else if !pcsc_reader && has_at_sync_timeout(agent_log) {
-        AgentExitOutcome::AtSyncTimeout
+    } else if !pcsc_reader && (has_at_sync_timeout(agent_log) || has_sim_read_failure(agent_log)) {
+        AgentExitOutcome::SimSymptom
     } else {
         AgentExitOutcome::Other
     }
@@ -332,10 +344,34 @@ mod tests {
         assert!(!has_at_sync_timeout("AT+CSIM failed: 0"));
     }
 
+    /// What the agent's log holds when the modem answers but its SIM is
+    /// failed: the real error `query_imsi` returns, built through the real
+    /// function, never typed out.
+    fn sim_read_failure_log() -> String {
+        let e = crate::error::BridgeError::Discovery(format!(
+            "{}: SIM failure",
+            crate::modules::at_commander::IMSI_READ_FAILED
+        ));
+        format!("error: {e}\n")
+    }
+
+    #[test]
+    fn a_refused_sim_read_classifies_for_a_modem_line_only() {
+        let log = sim_read_failure_log();
+        assert!(has_sim_read_failure(&log));
+        assert_eq!(classify_exit(&log, false), AgentExitOutcome::SimSymptom);
+        assert_eq!(classify_exit(&log, true), AgentExitOutcome::Other);
+        assert_eq!(
+            classify_exit("error: AT+CGSN failed: SIM busy", false),
+            AgentExitOutcome::Other,
+            "the IMEI read has nothing to do with the SIM"
+        );
+    }
+
     #[test]
     fn a_sync_timeout_classifies_for_a_modem_line_only() {
         let log = sync_timeout_log();
-        assert_eq!(classify_exit(&log, false), AgentExitOutcome::AtSyncTimeout);
+        assert_eq!(classify_exit(&log, false), AgentExitOutcome::SimSymptom);
         assert_eq!(classify_exit(&log, true), AgentExitOutcome::Other);
     }
 
@@ -361,7 +397,7 @@ mod tests {
         c.observe(AgentExitOutcome::CsimFailure);
         c.observe(AgentExitOutcome::CsimFailure);
         c.sim_resets = 2;
-        assert_eq!(c.observe(AgentExitOutcome::AtSyncTimeout), Action::None);
+        assert_eq!(c.observe(AgentExitOutcome::SimSymptom), Action::None);
         assert_eq!(c, IncidentCounters::default());
     }
 
@@ -631,7 +667,7 @@ mod tests {
             // terminated and is actually dead by the time this returns — not
             // that some particular syscall was issued.
             let reader_id = *runner
-                .child_ids()
+                .spawned_ids()
                 .first()
                 .expect("the reader child must have been spawned");
             assert_eq!(

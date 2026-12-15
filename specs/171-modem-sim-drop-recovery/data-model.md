@@ -21,7 +21,7 @@ Rule: `max_attempts × backoff` need not fit in `window`; the backoff is capped 
 
 | Field | Meaning | Set | Cleared |
 |---|---|---|---|
-| `consecutive` | Consecutive `AtSyncTimeout` exits | each such exit | any other outcome; the line registering |
+| `consecutive` | Consecutive `SimSymptom` exits | each such exit | any other outcome; the line registering |
 | `attempts` | Timestamps of attempts inside `window` | at each attempt start | aged out on read |
 | `failures_in_a_row` | Attempts since the line last registered | each failed attempt | the line registering (not the cycle returning) |
 | `last_attempt` | Time of the newest attempt | at each attempt | never (aged with `attempts`) |

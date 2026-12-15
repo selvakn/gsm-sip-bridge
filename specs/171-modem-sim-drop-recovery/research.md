@@ -4,7 +4,7 @@ Findings are from the tree at 2026-12-14 (`tmp/171/blast.txt`) and issue #272.
 
 ## D1 — Why nothing recovers today, and where the new trigger goes
 
-**Decision**: add `AgentExitOutcome::AtSyncTimeout`, classified from the agent's log, and feed a new opt-in decision machine. Leave the CSIM/stall path alone.
+**Decision**: add `AgentExitOutcome::SimSymptom`, classified from the agent's log, and feed a new opt-in decision machine. Leave the CSIM/stall path alone.
 
 **Rationale**: `classify_exit` knows three modem outcomes (`AtStall`, `CsimFailure`, `Other`). #272's exit is `discovery error: AT command timeout: <port> did not answer its sync within 5000 ms` (`BridgeError::PortOutOfStep`, `at_commander.rs:634`), so it is `Other`, and `observe(Other)` zeroes the CSIM counters. The existing reset is therefore correct but unreachable for this signature.
 
@@ -20,7 +20,7 @@ Findings are from the tree at 2026-12-14 (`tmp/171/blast.txt`) and issue #272.
 
 ## D3 — Detection: N exits, then confirm with the port
 
-**Decision**: count consecutive `AtSyncTimeout` exits (reset by any other outcome, or by the line registering). At N, take the lease and stop the bridge (D4), open the port, `sync`, and ask `AT+CPIN?`. If `READY`, **no cycle**: the cause is not the SIM (record `skipped: sim_ready`). If not `READY` (including `+CME ERROR`), cycle. If the node `modem_port` is missing, record `escalated: usb_absent`, no cycle (FR-006).
+**Decision**: count consecutive `SimSymptom` exits (reset by any other outcome, or by the line registering). At N, take the lease and stop the bridge (D4), open the port, `sync`, and ask `AT+CPIN?`. If `READY`, **no cycle**: the cause is not the SIM (record `skipped: sim_ready`). If not `READY` (including `+CME ERROR`), cycle. If the node `modem_port` is missing, record `escalated: usb_absent`, no cycle (FR-006).
 
 **Rationale**: #272 shows the sync timeout is a symptom (CPIN error 13 with the port free). Confirming costs one command on a port we already hold and keeps a wedged-but-ready modem from being cycled. USB presence is a path check on `modem_port` (the issue saw the node present). Stale port names after re-enumeration are the missing-node case.
 

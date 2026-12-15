@@ -17,7 +17,7 @@
 //! not on the sum of the sleeps (a poll that blocks still ends at the
 //! deadline).
 
-use super::runner::{ChildSpec, CommandRunner};
+use super::runner::{ChildHandle, ChildPoll, ChildSpec, CommandRunner, Signal};
 use super::sim_drop::{AttemptOutcome, FailReason};
 use super::sim_recovery::CPIN_POLL_INTERVAL;
 use crate::config::SimDropConfig;
@@ -25,6 +25,7 @@ use crate::error::{BridgeError, BridgeResult};
 use crate::modules::at_commander::{AtCommander, AtResponse};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// How long to leave the port closed after `AT+CFUN=1` before reopening it:
@@ -120,6 +121,19 @@ fn cereg_attached(r: &BridgeResult<AtResponse>) -> bool {
     })
 }
 
+/// How often a long wait looks at the stop flag.
+const STOP_POLL: Duration = Duration::from_secs(1);
+
+/// Sleeps `total`, in slices, and returns early once `stopping` is true.
+fn sleep_until_stopped(io: &dyn CycleIo, total: Duration, stopping: &dyn Fn() -> bool) {
+    let mut left = total;
+    while !left.is_zero() && !stopping() {
+        let slice = left.min(STOP_POLL);
+        io.sleep(slice);
+        left -= slice;
+    }
+}
+
 /// Runs one attempt. `stopping` is the shutdown flag; `busy` says a call is in
 /// progress and is checked immediately before the radio goes off.
 pub fn run_cycle(
@@ -149,9 +163,11 @@ pub fn run_cycle(
     if let Err(why) = cfun_accepted(&link.command("AT+CFUN=0")) {
         return AttemptOutcome::Failed(why);
     }
-    io.sleep(Duration::from_secs(cfg.radio_off_sec));
-    // The radio is off now. A bounded effort to turn it back on, whatever the
-    // modem says, before any failure is reported.
+    // Cut short by a stop, never skipped: the radio is off now, and the code
+    // below turns it back on whatever ended the wait.
+    sleep_until_stopped(io, Duration::from_secs(cfg.radio_off_sec), stopping);
+    // A bounded effort to turn the radio back on, whatever the modem says,
+    // before any failure is reported.
     let mut radio_on = cfun_accepted(&link.command("AT+CFUN=1"));
     for _ in 0..RADIO_ON_RETRIES {
         if radio_on.is_ok() {
@@ -243,6 +259,12 @@ impl CycleExec for InProcess<'_> {
 /// Slack on top of the procedure's own bounds before the child is killed.
 const CHILD_GRACE_SECS: u64 = 60;
 
+/// How long a child told to stop gets to put the radio back on and exit
+/// before it is killed: a refused `AT+CFUN=1` is retried after a command
+/// timeout, and the radio must not be left off by a routine container stop.
+const CHILD_STOP_GRACE: Duration = Duration::from_secs(15);
+const CHILD_STOP_POLL: Duration = Duration::from_millis(250);
+
 /// Runs the procedure in a `vowifi-sim-cycle` child process.
 ///
 /// The AT worker that opens the modem's port can be stranded in `read(2)` and
@@ -257,6 +279,24 @@ pub struct ChildCycle<'a> {
     pub port: &'a Path,
     /// The line's call-count file, which the child re-reads before `AT+CFUN=0`.
     pub calls_file: &'a Path,
+}
+
+impl ChildCycle<'_> {
+    /// `SIGTERM`, a bounded wait for the child to restore the radio and
+    /// leave, then `SIGKILL`. Killing it outright (what `reap` does after 5 s)
+    /// would leave the radio off if the child was between `CFUN=0` and
+    /// `CFUN=1`.
+    fn stop(&self, handle: &ChildHandle) {
+        self.runner.signal(handle, Signal::Term);
+        let polls = CHILD_STOP_GRACE.as_millis() / CHILD_STOP_POLL.as_millis();
+        for _ in 0..polls {
+            if !self.runner.is_alive(handle) {
+                return;
+            }
+            self.runner.sleep(CHILD_STOP_POLL);
+        }
+        self.runner.reap(handle);
+    }
 }
 
 impl CycleExec for ChildCycle<'_> {
@@ -283,21 +323,21 @@ impl CycleExec for ChildCycle<'_> {
         let Ok(handle) = self.runner.spawn(spec) else {
             return AttemptOutcome::Failed(FailReason::Timeout);
         };
-        // Polled, never `wait`ed on while it runs, so it stays signalable.
+        // Polled, never `wait`ed on while it runs, so it stays signalable;
+        // `poll` rather than `is_alive` + `wait`, because the runner drops an
+        // exited child's status at `is_alive` (it then read as a timeout).
         let polls = cfg.radio_off_sec + cfg.ready_timeout_sec + CHILD_GRACE_SECS;
         for _ in 0..polls {
-            if !self.runner.is_alive(&handle) {
-                return AttemptOutcome::from_exit_code(self.runner.wait(handle));
+            if let ChildPoll::Exited(code) = self.runner.poll(&handle) {
+                return AttemptOutcome::from_exit_code(code);
             }
             if stopping() {
-                self.runner.reap(&handle);
-                let _ = self.runner.wait(handle);
+                self.stop(&handle);
                 return AttemptOutcome::Interrupted;
             }
             self.runner.sleep(Duration::from_secs(1));
         }
-        self.runner.reap(&handle);
-        let _ = self.runner.wait(handle);
+        self.stop(&handle);
         AttemptOutcome::Failed(FailReason::Timeout)
     }
 
@@ -310,6 +350,50 @@ impl CycleExec for ChildCycle<'_> {
     }
 }
 
+/// Set by the child's signal thread on `SIGTERM`/`SIGINT`.
+static CHILD_STOP: AtomicBool = AtomicBool::new(false);
+
+/// Turns `SIGTERM`/`SIGINT` into [`CHILD_STOP`], on a runtime of its own as
+/// the IMS agent's stop does (`ims::agent::stop`). Without it the default
+/// action kills the child at once, mid radio-off. The handlers are installed
+/// before this returns, so a signal sent right after cannot beat them.
+fn watch_for_stop() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let installed = (|| -> std::io::Result<_> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let (term, int) = runtime.block_on(async {
+            Ok::<_, std::io::Error>((
+                signal(SignalKind::terminate())?,
+                signal(SignalKind::interrupt())?,
+            ))
+        })?;
+        Ok((runtime, term, int))
+    })();
+    let (runtime, mut term, mut int) = match installed {
+        Ok(parts) => parts,
+        Err(e) => {
+            tracing::warn!(error = %e, "no stop-signal handler; a SIGTERM will kill the SIM cycle mid radio-off");
+            return;
+        }
+    };
+    let spawned = std::thread::Builder::new()
+        .name("sim-cycle-signals".into())
+        .spawn(move || {
+            runtime.block_on(async {
+                tokio::select! {
+                    _ = term.recv() => {}
+                    _ = int.recv() => {}
+                }
+                CHILD_STOP.store(true, Ordering::SeqCst);
+            });
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "no stop-signal thread; a SIGTERM is now ignored by the SIM cycle");
+    }
+}
+
 /// The `vowifi-sim-cycle` subcommand: one attempt, reported by exit status
 /// ([`AttemptOutcome::exit_code`]).
 pub fn run_child(
@@ -318,6 +402,7 @@ pub fn run_child(
     ready_timeout_sec: u64,
     calls_file: Option<&Path>,
 ) -> ExitCode {
+    watch_for_stop();
     let runner = super::runner::RealCommandRunner::new();
     let io = RealCycleIo {
         runner: &runner,
@@ -335,7 +420,7 @@ pub fn run_child(
             .and_then(|c| crate::ims::pcscf_files::parse_active_calls(&c))
             .is_some_and(|n| n > 0)
     };
-    ExitCode::from(run_cycle(&io, &cfg, &|| false, &busy).exit_code())
+    ExitCode::from(run_cycle(&io, &cfg, &|| CHILD_STOP.load(Ordering::SeqCst), &busy).exit_code())
 }
 
 /// A scripted modem and a clock that only moves when told, for this
@@ -486,7 +571,8 @@ mod tests {
                 "AT+CEREG?"
             ]
         );
-        assert_eq!(io.sleeps.borrow()[0], Duration::from_secs(4), "radio_off");
+        let waited: Duration = io.sleeps.borrow().iter().take(4).sum();
+        assert_eq!(waited, Duration::from_secs(4), "radio_off, in slices");
     }
 
     #[test]
@@ -606,6 +692,24 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_during_the_radio_off_wait_still_turns_the_radio_back_on() {
+        let (io, m) = rig(Modem::default());
+        let m2 = m.clone();
+        let stop = move || m2.borrow().log.iter().any(|c| c == "AT+CFUN=0");
+        let got = run_cycle(&io, &cfg(), &stop, &|| false);
+        assert_eq!(got, AttemptOutcome::Interrupted);
+        let log = m.borrow().log.clone();
+        let off = log.iter().position(|c| c == "AT+CFUN=0").unwrap();
+        let on = log.iter().position(|c| c == "AT+CFUN=1");
+        assert!(on.is_some_and(|on| on > off), "radio restored: {log:?}");
+        assert_eq!(
+            *io.sleeps.borrow(),
+            [REOPEN_DELAY],
+            "the radio-off wait was skipped, only the reopen delay was slept"
+        );
+    }
+
+    #[test]
     fn a_refused_radio_off_fails_without_waiting_or_turning_anything_on() {
         let (io, m) = rig(Modem {
             cfun0_refused: true,
@@ -638,6 +742,21 @@ mod tests {
         assert_eq!(run(&io), AttemptOutcome::Failed(FailReason::RadioRefused));
         let ons = m.borrow().log.iter().filter(|c| *c == "AT+CFUN=1").count();
         assert_eq!(ons, 1 + RADIO_ON_RETRIES as usize);
+    }
+
+    #[test]
+    fn a_sigterm_sets_the_stop_flag_instead_of_killing_the_child() {
+        watch_for_stop();
+        let pid = std::process::id().to_string();
+        std::process::Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while !CHILD_STOP.load(Ordering::SeqCst) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(CHILD_STOP.load(Ordering::SeqCst), "SIGTERM was not seen");
     }
 
     mod child {
@@ -682,31 +801,119 @@ mod tests {
             assert!(argv.contains("--calls-file /tmp/pcscf-0.calls"), "{argv}");
         }
 
+        /// The production runner, against a real process standing in for the
+        /// `vowifi-sim-cycle` child: what the mock cannot prove.
+        mod real_process {
+            use super::super::super::*;
+            use crate::supervise::runner::RealCommandRunner;
+            use std::os::unix::fs::PermissionsExt;
+            use std::path::Path;
+
+            fn script(dir: &Path, body: &str) -> String {
+                let path = dir.join("cycle.sh");
+                std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                path.display().to_string()
+            }
+
+            fn run_with(bin: &str, stopping: &dyn Fn() -> bool) -> AttemptOutcome {
+                let runner = RealCommandRunner::new();
+                ChildCycle {
+                    runner: &runner,
+                    bin,
+                    config_path: "/dev/null",
+                    port: Path::new("/dev/null"),
+                    calls_file: Path::new("/dev/null"),
+                }
+                .run(
+                    &SimDropConfig {
+                        enabled: true,
+                        ..SimDropConfig::default()
+                    },
+                    stopping,
+                    &|| false,
+                )
+            }
+
+            #[test]
+            fn an_exit_status_survives_the_poll_that_noticed_the_exit() {
+                let dir = tempfile::tempdir().unwrap();
+                for want in [
+                    AttemptOutcome::Succeeded,
+                    AttemptOutcome::SkippedSimReady,
+                    AttemptOutcome::SkippedBusy,
+                    AttemptOutcome::Failed(FailReason::NotAttached),
+                    AttemptOutcome::Failed(FailReason::RadioRefused),
+                ] {
+                    let bin = script(dir.path(), &format!("exit {}", want.exit_code()));
+                    assert_eq!(run_with(&bin, &|| false), want);
+                }
+            }
+
+            #[test]
+            fn a_stop_gives_the_child_the_chance_to_restore_the_radio() {
+                let dir = tempfile::tempdir().unwrap();
+                let marker = dir.path().join("restored");
+                // The stand-in does what `run_child` does on SIGTERM: puts
+                // the radio back, then leaves.
+                let bin = script(
+                    dir.path(),
+                    &format!(
+                        "trap 'sleep 1; echo on > {}; exit 0' TERM\nwhile :; do sleep 0.1; done",
+                        marker.display()
+                    ),
+                );
+                let started = std::time::Instant::now();
+                let got = run_with(&bin, &|| started.elapsed() > Duration::from_millis(500));
+                assert_eq!(got, AttemptOutcome::Interrupted);
+                assert!(marker.exists(), "killed before it could restore the radio");
+            }
+        }
+
+        fn signals(runner: &MockCommandRunner) -> Vec<Signal> {
+            runner.signals_for_id(runner.spawned_ids()[0])
+        }
+
         #[test]
-        fn a_child_that_never_finishes_is_killed_and_reaped_as_a_timeout() {
+        fn a_child_that_never_finishes_is_told_to_stop_and_reported_as_a_timeout() {
             let runner = MockCommandRunner::new();
             let got = exec(&runner).run(&cfg(), &|| false, &|| false);
             assert_eq!(got, AttemptOutcome::Failed(FailReason::Timeout));
-            assert_eq!(
-                runner.wait_calls.lock().unwrap().len(),
-                1,
-                "reaped, not leaked"
-            );
-            assert!(runner.child_ids().is_empty(), "untracked once waited");
+            assert_eq!(signals(&runner), vec![Signal::Term]);
+            assert!(runner.child_ids().is_empty(), "no table entry left");
             let polls = usize::try_from(4 + 60 + CHILD_GRACE_SECS).unwrap();
             assert_eq!(runner.sleeps.lock().unwrap().len(), polls, "bounded");
         }
 
         #[test]
-        fn shutdown_ends_the_child_and_reports_interrupted() {
+        fn shutdown_term_then_a_grace_for_the_radio_to_come_back_on() {
+            // A child that needs a few polls after SIGTERM (to send CFUN=1)
+            // is waited for and not killed.
             let runner = MockCommandRunner::new();
+            runner.spawns_outlive_term_by(8);
             let got = exec(&runner).run(&cfg(), &|| true, &|| false);
             assert_eq!(got, AttemptOutcome::Interrupted);
-            assert_eq!(runner.wait_calls.lock().unwrap().len(), 1);
+            assert_eq!(signals(&runner), vec![Signal::Term], "never killed");
+            assert!(runner.child_ids().is_empty());
+        }
+
+        #[test]
+        fn a_child_that_ignores_term_is_killed_after_the_grace() {
+            let runner = MockCommandRunner::new();
+            runner.spawns_outlive_term_by(u32::MAX);
+            let got = exec(&runner).run(&cfg(), &|| true, &|| false);
+            assert_eq!(got, AttemptOutcome::Interrupted);
+            let sigs = signals(&runner);
+            assert_eq!(sigs.first(), Some(&Signal::Term));
+            assert_eq!(sigs.last(), Some(&Signal::Kill));
+            let grace_polls =
+                usize::try_from(CHILD_STOP_GRACE.as_millis() / CHILD_STOP_POLL.as_millis())
+                    .unwrap();
             assert!(
-                runner.sleeps.lock().unwrap().is_empty(),
-                "at the first poll"
+                runner.sleeps.lock().unwrap().len() >= grace_polls,
+                "the whole grace was given before the kill"
             );
+            assert!(runner.child_ids().is_empty());
         }
     }
 }

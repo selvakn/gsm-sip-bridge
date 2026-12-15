@@ -3775,10 +3775,10 @@ fn start_line_tail(
                     sim_recovery::AgentExitOutcome::CardUnreachable => " (SIM card out of reach)",
                     // Only named when the option is on, so a deployment that
                     // has not opted in logs exactly what it always did.
-                    sim_recovery::AgentExitOutcome::AtSyncTimeout if sim_drop_cfg.enabled => {
-                        " (modem did not answer its sync)"
+                    sim_recovery::AgentExitOutcome::SimSymptom if sim_drop_cfg.enabled => {
+                        " (modem SIM trouble)"
                     }
-                    sim_recovery::AgentExitOutcome::AtSyncTimeout => "",
+                    sim_recovery::AgentExitOutcome::SimSymptom => "",
                     sim_recovery::AgentExitOutcome::Other => "",
                 };
                 println!(

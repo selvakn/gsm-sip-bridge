@@ -497,6 +497,11 @@ impl FromStr for NetworkMode {
     }
 }
 
+/// The start of the error `query_imsi` returns when the modem refuses
+/// `AT+CIMI`, which a modem whose SIM has failed does (`+CME ERROR: SIM
+/// failure`). `supervise::sim_recovery` recognises an agent that exited on it.
+pub const IMSI_READ_FAILED: &str = "AT+CIMI failed";
+
 impl AtCommander {
     pub fn open(path: &Path) -> BridgeResult<Self> {
         Self::open_with_timeout(path, DEFAULT_TIMEOUT)
@@ -1184,7 +1189,7 @@ impl AtCommander {
                 .find(|l| l.chars().all(|c| c.is_ascii_digit()) && l.len() >= 6)
                 .ok_or_else(|| BridgeError::Discovery("AT+CIMI: no IMSI in response".into())),
             AtResponse::Error(e) | AtResponse::CmeError(_, e) => {
-                Err(BridgeError::Discovery(format!("AT+CIMI failed: {e}")))
+                Err(BridgeError::Discovery(format!("{IMSI_READ_FAILED}: {e}")))
             }
         }
     }

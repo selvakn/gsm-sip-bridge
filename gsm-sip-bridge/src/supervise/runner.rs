@@ -183,6 +183,15 @@ pub enum AgentStatusProbe {
     NoAnswer(String),
 }
 
+/// What [`CommandRunner::poll`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildPoll {
+    Running,
+    /// The child has exited; `None` when it left no status (it died to a
+    /// signal, or its status was already collected).
+    Exited(Option<i32>),
+}
+
 /// The trait every orchestration decision is written against.
 pub trait CommandRunner: Send + Sync {
     /// One-shot command, captures stdout/stderr/status. Replaces a direct
@@ -241,6 +250,18 @@ pub trait CommandRunner: Send + Sync {
     /// to poll in a loop when the child must stay reachable — see
     /// [`ChildHandle`].
     fn is_alive(&self, handle: &ChildHandle) -> bool;
+
+    /// Polls a child **and keeps its exit status**: [`ChildPoll::Running`]
+    /// while it runs, [`ChildPoll::Exited`] with the status once it has.
+    ///
+    /// Use this, not `is_alive` followed by `wait`, when a caller must both
+    /// stay free to signal the child while it runs and learn how it ended.
+    /// [`RealCommandRunner::is_alive`] reaps an exited child and drops its
+    /// table entry, so a `wait` after it finds nothing and returns `None`
+    /// (specs/171: a recovery that had succeeded read as a timeout). The
+    /// status is handed over exactly once: once `Exited` has been returned
+    /// the entry is gone, and every later poll says `Exited(None)`.
+    fn poll(&self, handle: &ChildHandle) -> ChildPoll;
 
     /// Blocks until the child exits, returns its exit status if available.
     ///
@@ -579,6 +600,24 @@ impl CommandRunner for RealCommandRunner {
                 // can reach a since-reused pid.
                 children.remove(&handle.0);
                 false
+            }
+        }
+    }
+
+    fn poll(&self, handle: &ChildHandle) -> ChildPoll {
+        let mut children = self.children.lock().unwrap();
+        let Some(child) = children.get_mut(&handle.0) else {
+            return ChildPoll::Exited(None);
+        };
+        match child.try_wait() {
+            Ok(None) => ChildPoll::Running,
+            Ok(Some(status)) => {
+                children.remove(&handle.0);
+                ChildPoll::Exited(status.code())
+            }
+            Err(_) => {
+                children.remove(&handle.0);
+                ChildPoll::Exited(None)
             }
         }
     }
@@ -1335,7 +1374,7 @@ mod conformance {
 
     impl TracksChildren for MockCommandRunner {
         fn tracks(&self, id: u64) -> bool {
-            self.child_ids().contains(&id)
+            self.is_tracked(id)
         }
     }
 
@@ -1419,6 +1458,52 @@ mod conformance {
             vec![std::net::Ipv4Addr::new(192, 0, 2, 1)],
             "resolve_host must return a literal IPv4 as itself"
         );
+    }
+
+    /// The exit status a caller polling for the end of a child is entitled
+    /// to: `is_alive` then `wait` lost it on the real runner while the mock
+    /// kept it (specs/171, a successful recovery read as a timeout).
+    fn assert_poll_keeps_the_exit_status<R: CommandRunner + TracksChildren>(
+        runner: R,
+        exits_with_7: &[&str],
+    ) {
+        let handle = runner
+            .spawn(ChildSpec::new(exits_with_7.iter().copied()))
+            .unwrap();
+        let mut seen = ChildPoll::Running;
+        for _ in 0..200 {
+            seen = runner.poll(&handle);
+            if seen != ChildPoll::Running {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(seen, ChildPoll::Exited(Some(7)));
+        assert!(!runner.tracks(handle.id()), "an exited child is untracked");
+        assert_eq!(runner.poll(&handle), ChildPoll::Exited(None), "once only");
+
+        // The sequence the cycle used to run: found exited by `is_alive`,
+        // then `wait`. Both implementations lose the status the same way.
+        let handle = runner
+            .spawn(ChildSpec::new(exits_with_7.iter().copied()))
+            .unwrap();
+        while runner.is_alive(&handle) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(runner.wait(handle), None, "is_alive collected the status");
+    }
+
+    #[test]
+    fn mock_runner_poll_keeps_the_exit_status() {
+        let runner = MockCommandRunner::new();
+        runner.set_born_dead_exit_code("exit 7", 7);
+        runner.set_born_dead_if_argv_contains("exit 7");
+        assert_poll_keeps_the_exit_status(runner, &["sh", "-c", "exit 7"]);
+    }
+
+    #[test]
+    fn real_runner_poll_keeps_the_exit_status() {
+        assert_poll_keeps_the_exit_status(RealCommandRunner::new(), &["sh", "-c", "exit 7"]);
     }
 
     #[test]
@@ -1532,6 +1617,13 @@ mod mock {
         /// PR: a handle nothing ever waits on leaks forever in
         /// `RealCommandRunner`'s table).
         pub wait_calls: Mutex<Vec<ChildHandle>>,
+        /// Ids the runner no longer tracks, as `RealCommandRunner` drops a
+        /// child's table entry the moment it finds it exited (or waits on
+        /// it). `children` keeps every child for tests to inspect; this is
+        /// what a caller can still reach.
+        pub collected: Mutex<std::collections::HashSet<u64>>,
+        /// Every later `spawn` outlives a `SIGTERM` by this many polls.
+        pub term_polls_for_spawns: Mutex<Option<u32>>,
         /// Overrides `tcp_connect_ok`'s return value for a given
         /// `"host:port"` key; unseeded keys default to `false` (no
         /// real network in tests).
@@ -1786,6 +1878,12 @@ mod mock {
             }
         }
 
+        /// [`Self::exit_polls_after_term`] for every child spawned from now
+        /// on, for code that spawns the child itself.
+        pub fn spawns_outlive_term_by(&self, polls: u32) {
+            *self.term_polls_for_spawns.lock().unwrap() = Some(polls);
+        }
+
         /// [`Self::kill_child`] for a child known only by id.
         pub fn kill_child_by_id(&self, id: u64, exit_code: i32) {
             self.kill_child(&ChildHandle(id), exit_code);
@@ -1816,13 +1914,38 @@ mod mock {
             self.wait_calls.lock().unwrap().iter().any(|h| h.id() == id)
         }
 
-        /// Ids of every child `spawn` has handed out, oldest first — for
-        /// tests asserting about a child the code under test spawned
-        /// internally, whose handle the test therefore never sees.
+        /// Ids of every child still in the runner's table (not yet found
+        /// exited or waited on), oldest first — for tests asserting about a
+        /// child the code under test spawned internally, whose handle the
+        /// test therefore never sees, and that nothing leaked.
         pub fn child_ids(&self) -> Vec<u64> {
+            let collected = self.collected.lock().unwrap();
+            let mut ids: Vec<u64> = self
+                .children
+                .lock()
+                .unwrap()
+                .keys()
+                .copied()
+                .filter(|id| !collected.contains(id))
+                .collect();
+            ids.sort_unstable();
+            ids
+        }
+
+        /// Ids of every child ever spawned, tracked or since collected, for
+        /// a test about a child that has already been reaped.
+        pub fn spawned_ids(&self) -> Vec<u64> {
             let mut ids: Vec<u64> = self.children.lock().unwrap().keys().copied().collect();
             ids.sort_unstable();
             ids
+        }
+
+        /// Whether the runner still tracks this child: not yet found exited
+        /// by `is_alive`/`poll` and not waited on (what the real runner's
+        /// table says). `child_ids` lists every child ever spawned.
+        pub fn is_tracked(&self, id: u64) -> bool {
+            self.children.lock().unwrap().contains_key(&id)
+                && !self.collected.lock().unwrap().contains(&id)
         }
 
         /// Signals delivered to the child with this id. The id-taking
@@ -1946,7 +2069,7 @@ mod mock {
                             .map_or(1, |(_, c)| *c)
                     }),
                     signals_received: Vec::new(),
-                    polls_after_term: None,
+                    polls_after_term: *self.term_polls_for_spawns.lock().unwrap(),
                     term_countdown: None,
                 },
             );
@@ -1985,10 +2108,21 @@ mod mock {
             }
         }
 
+        /// Like `RealCommandRunner::is_alive`: a child found exited is
+        /// untracked, so a later `wait` finds nothing. (The mock used to keep
+        /// it, which let a poll-then-wait caller read its exit status here and
+        /// read `None` against the real runner, specs/171.)
         fn is_alive(&self, handle: &ChildHandle) -> bool {
+            matches!(self.poll(handle), ChildPoll::Running)
+        }
+
+        fn poll(&self, handle: &ChildHandle) -> ChildPoll {
+            if self.collected.lock().unwrap().contains(&handle.0) {
+                return ChildPoll::Exited(None);
+            }
             let mut children = self.children.lock().unwrap();
             let Some(c) = children.get_mut(&handle.0) else {
-                return false;
+                return ChildPoll::Exited(None);
             };
             if c.alive {
                 if let Some(left) = c.term_countdown.as_mut() {
@@ -2000,7 +2134,11 @@ mod mock {
                     }
                 }
             }
-            c.alive
+            if c.alive {
+                return ChildPoll::Running;
+            }
+            self.collected.lock().unwrap().insert(handle.0);
+            ChildPoll::Exited(c.exit_code)
         }
 
         fn wait(&self, handle: ChildHandle) -> Option<i32> {
@@ -2013,10 +2151,15 @@ mod mock {
             // handle it still needed passed every mock test and silently
             // broke against real processes. `assert_runner_conformance`
             // below now pins the two implementations to the same semantics.
+            // Likewise a child already found exited by `is_alive`/`poll` is
+            // gone: waiting on it finds nothing, as the real runner does.
+            if !self.collected.lock().unwrap().insert(id) {
+                return None;
+            }
             self.children
                 .lock()
                 .unwrap()
-                .remove(&id)
+                .get(&id)
                 .and_then(|c| c.exit_code)
         }
 

@@ -7,7 +7,7 @@
 
 The supervisor already power-cycles a modem's radio after three `AT+CSIM failed` exits or watchdog stalls (`supervise/sim_recovery.rs`, shipped on, unchanged here). The #272 signature, an agent that exits with `discovery error: AT command timeout: <port> did not answer its sync within 5000 ms`, classifies as `Other`, which *resets* those counters, so nothing ever fires. This feature adds a second, opt-in recovery for that signature:
 
-1. **Classify** the sync-timeout exit (`AgentExitOutcome::AtSyncTimeout`), and only count it when the line has the option on.
+1. **Classify** the sync-timeout exit (`AgentExitOutcome::SimSymptom`), and only count it when the line has the option on.
 2. **Decide** in a pure, table-tested state machine (`supervise/sim_drop.rs`): threshold, USB presence, SIM-not-ready confirmation, backoff, per-window cap, escalation, automatic re-arm.
 3. **Act** through a per-line modem lease: stop (not freeze) the usim-bridge and hold its respawn, cycle `CFUN` through `AtCommander` (sentinel sync, CPIN, CEREG), then release the lease so the existing loops respawn the bridge and agent.
 4. **Report** via a counter, the `events` timeline and a `ModuleLifecycle` alert, reusing `alerts`.
@@ -58,7 +58,7 @@ The new trigger is *additional*. When one exit's log matches both (`AT+CSIM fail
 
 | Changed item | Readers | Copies at construction | Invariant comments | Decision |
 |---|---|---|---|---|
-| `AgentExitOutcome` gains `AtSyncTimeout` | `classify_exit`, the reason `match` (`orchestrate.rs:3662`), `keep_exited_run` (`agent_exit.rs:74`, compares to `AtStall` only), `IncidentCounters::observe` (exhaustive match), `usim_bridge.rs:449–454` | none (a value, not stored) | `observe` doc: "a non-CSIM failure ends the incident" (`sim_recovery.rs:~64`) | `observe` treats `AtSyncTimeout` like `Other` (resets CSIM counters) so existing behaviour is unchanged; the new machine reads the outcome separately. Every exhaustive `match` gets the arm; no wildcard. |
+| `AgentExitOutcome` gains `SimSymptom` | `classify_exit`, the reason `match` (`orchestrate.rs:3662`), `keep_exited_run` (`agent_exit.rs:74`, compares to `AtStall` only), `IncidentCounters::observe` (exhaustive match), `usim_bridge.rs:449–454` | none (a value, not stored) | `observe` doc: "a non-CSIM failure ends the incident" (`sim_recovery.rs:~64`) | `observe` treats `SimSymptom` like `Other` (resets CSIM counters) so existing behaviour is unchanged; the new machine reads the outcome separately. Every exhaustive `match` gets the arm; no wildcard. |
 | `classify_exit(log, pcsc_reader)` | one production call (`orchestrate.rs:3614`), `agent_exit.rs:242` | — | its doc orders stall, CSIM, card | Add the sync-timeout test after CSIM and before `Other`, and only `!pcsc_reader`. Keep the signature; the option gate is applied by the caller, not by the classifier (classification is a fact about the log). |
 | Reset of `csim_fails` on `Other` | `observe` | — | "a non-CSIM failure is a different problem" | A sync-timeout exit still resets the CSIM counters (unchanged). |
 | `usim_holder: Arc<Mutex<Option<Arc<ChildHandle>>>>` | agent thread (`:3678`), usim thread (`:1948`) | cloned `Arc`s only | comment at `:1962` (SIGSTOP synchronisation, `is_alive` polling) | Unchanged. The lease is a **separate** object beside it; stopping uses the same handle, polled with `is_alive`, never `wait()`. |
@@ -125,7 +125,7 @@ specs/171-modem-sim-drop-recovery/
 gsm-sip-bridge/src/
 ├── config/{mod.rs,raw.rs,build.rs}     # option, override, tuning keys, validation
 ├── supervise/
-│   ├── sim_recovery.rs                 # AtSyncTimeout outcome + classifier arm
+│   ├── sim_recovery.rs                 # SimSymptom outcome + classifier arm
 │   ├── sim_drop.rs                     # NEW: pure decision machine + budget
 │   ├── modem_lease.rs                  # NEW: lease + stop/hold/release of the bridge
 │   ├── sim_drop_cycle.rs               # NEW: the CFUN procedure over AtCommander
