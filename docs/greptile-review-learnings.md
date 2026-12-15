@@ -45,6 +45,18 @@ Greptile has *actually* found here, at least once, and usually more.
 - [ ] Shutdown cannot race a respawn: a supervisor must not be able to register
       a replacement child *after* the shutdown plan snapshots state. Gate
       respawn on the shutdown flag, and make the flag check atomic with recovery.
+- [ ] A caller that must learn how a polled child ended uses `CommandRunner::poll`,
+      never `is_alive` followed by `wait`: the real runner drops an exited
+      child's table entry (and its status) at `is_alive`, so `wait` returns
+      `None`. The mock used to keep it, so a successful SIM recovery read as a
+      timeout only on hardware (specs/171). `assert_poll_keeps_the_exit_status`
+      pins both runners; anything new that reads a status runs once against
+      `RealCommandRunner` and a real `sh -c` child.
+- [ ] A child that has changed device state it must put back (the radio off
+      between `AT+CFUN=0` and `1`) handles `SIGTERM`, restores the state, and
+      is given a grace before `SIGKILL`. `reap`'s 5 s then kill is for children
+      with nothing to undo (specs/171: a container stop left the radio off).
+      Its waits poll the stop flag in slices so the stop is seen within a second.
 - [ ] A SIGSTOPped process **keeps its fds and `TIOCEXCL` locks**. Stopping a
       modem holder does not release the serial port. Neither does killing a
       process you never `wait()`ed for.
@@ -74,6 +86,14 @@ Greptile has *actually* found here, at least once, and usually more.
 - [ ] A wait of N seconds is measured on the clock against a deadline, not as
       the sum of its sleeps, when its steps can block too (a bounded check
       inside the loop stretched a 120 s wait to ~240 s, #236).
+
+- [ ] A trigger that recognises a fault by one piece of log text is a guess
+      about how the fault shows. List every way it shows (the modem does not
+      answer, or answers and refuses the SIM read) and classify each from the
+      real error, built through the real type or a shared constant, not typed
+      out. Keep the recovery's own check (`AT+CPIN?`) as the guard that makes a
+      wider trigger safe (specs/171: only the sync timeout counted, so a modem
+      that answered with a failed SIM never recovered).
 
 ### Latching state (set once, never reset)
 

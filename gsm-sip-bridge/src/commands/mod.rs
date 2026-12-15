@@ -45,6 +45,12 @@ pub fn run(cli: &Cli, command: &Commands) -> ExitCode {
         Commands::VowifiUsimBridge(args) => {
             crate::vowifi::usim_bridge::run(&args.modem, &args.vpcd_host, args.vpcd_port)
         }
+        Commands::VowifiSimCycle(args) => crate::supervise::sim_drop_cycle::run_child(
+            &args.modem,
+            args.radio_off_sec,
+            args.ready_timeout_sec,
+            args.calls_file.as_deref(),
+        ),
         Commands::VowifiImsi(args) => crate::vowifi::imsi::run(&args.modem),
         Commands::VowifiPlmn(args) => {
             crate::vowifi::plmn::run(args.modem.as_deref(), args.pcsc_imsi.as_deref())

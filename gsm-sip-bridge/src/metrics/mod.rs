@@ -337,6 +337,23 @@ pub static CRITICAL_ALERTS_TOTAL: Lazy<CounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
+/// SIM-drop recovery of a VoWiFi line's modem (specs/171). `line` is the
+/// line's card id; `outcome` is one of `supervise::sim_drop::ALL_LABELS`
+/// (`started`, `succeeded`, `failed_*`, `skipped_*`, `escalated_*`), produced
+/// only by `supervise::sim_drop::{attempt_label, escalate_label}` so a change
+/// to the label set is made in one place. Incremented by the supervisor
+/// process; absent from a scrape of the daemon's endpoint.
+pub static SIM_DROP_RECOVERY_TOTAL: Lazy<CounterVec> = Lazy::new(|| {
+    register_counter_vec!(
+        opts!(
+            "gsm_sip_bridge_sim_drop_recovery_total",
+            "SIM-drop recovery attempts and escalations for a VoWiFi line's modem"
+        ),
+        &["line", "outcome"]
+    )
+    .unwrap()
+});
+
 /// 1 while `category` is in its alerted (post-threshold) unhealthy state
 /// for `module`, 0 once recovered, whatever became of the Discord notice (set
 /// only by `alerts::record_condition`). A module with no incident since the

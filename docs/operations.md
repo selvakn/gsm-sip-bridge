@@ -868,6 +868,73 @@ port instead (`net.ipv4.ip_local_reserved_ports`) also works, but it is a
 host-wide kernel setting and will not evict a connection already holding
 the port.
 
+### VoWiFi modem lost its SIM
+
+**Symptom.** A modem-backed VoWiFi line never registers again after a SIM
+fell off the modem's bus. The supervise log repeats
+`vowifi-ims-agent exited; restarting in 5s` forever, and the agent's last
+error is `discovery error: AT command timeout: <port> did not answer its
+sync within 5000 ms`. Asking the modem by hand shows `+CME ERROR: 13`
+(SIM failure) from `AT+CPIN?` while the port itself is free. A modem that
+still answers the sync fails one step later instead: with no `imsi`
+configured, the agent's `AT+CIMI` is refused and its last error is
+`AT+CIMI failed: SIM failure` (a line with a configured `imsi` reads the SIM
+with `AT+CSIM`, which the always-on recovery already covers).
+
+The always-on `AT+CSIM` / stall recovery does not see either: it counts only
+`AT+CSIM failed` and stall exits, and these exits reset its counters.
+
+**What `sim_drop_recovery` does.** Off by default. With
+`[vowifi].sim_drop_recovery = true` (or `sim_drop_recovery = true` on one
+`[[vowifi.line]]`, which wins over the global value either way), after
+`sim_drop_fail_threshold` such exits in a row (a sync timeout or a refused
+`AT+CIMI`; any other exit ends the count) the supervisor:
+
+1. checks the modem's tty node exists on every agent exit (a missing node,
+   counted like a sync timeout, is a hardware or USB fault, so it escalates
+   and does nothing else);
+2. waits, up to `sim_drop_idle_wait_sec`, for a call on the line to end;
+3. stops the line's `vowifi-usim-bridge` and holds it down (a lease the
+   bridge's restart loop honours), so nothing else has the port;
+4. runs the rest in a `vowifi-sim-cycle` child process (so a modem that hangs
+   a read cannot keep the port locked after the child is killed): opens the
+   port, proves it is in step, and asks `AT+CPIN?`. `READY` means
+   the SIM is fine: nothing is cycled (`skipped_sim_ready`);
+5. otherwise `AT+CFUN=0` (a refusal ends the attempt as `failed_radio_refused`
+   with the radio still on), waits `sim_drop_radio_off_sec`, `AT+CFUN=1` (retried a few times if refused, so the radio is not left off),
+   reopens, and polls for SIM `READY` and an LTE registration
+   (`AT+CEREG?` state 1 or 5) for up to `sim_drop_ready_timeout_sec`;
+6. releases the lease, so the bridge and then the agent restart by
+   themselves.
+
+It is bounded: at most `sim_drop_max_attempts` attempts per
+`sim_drop_window_sec`, spaced by `sim_drop_backoff_sec` doubling per attempt.
+At the cap it stops cycling and raises an alert; one more attempt is allowed
+automatically as the oldest ages out of the window. The incident ends when the
+line registers.
+
+**Reading it.**
+
+```bash
+docker logs <container> 2>&1 | grep "SIM drop recovery"
+```
+
+prints `started`, then `succeeded in Ns`, `failed: <reason>`, `skipped: <reason>`
+or `escalated: <reason>` per attempt. A failure or an escalation also raises a
+`module_lifecycle` alert and a timeline entry for unit `<line>:sim-drop` (a
+different unit from the `AT+CSIM` recovery's alert, so neither clears the
+other); the line registering again resolves it. The alert text names the
+reason and never a number or IMSI.
+
+**What escalation means.** `modem USB device absent; hardware fault`: the
+device node is gone, so a radio cycle cannot help; replug or power-cycle the
+modem. `recovery stopped (N attempts in M min)`: the SIM did not come back
+after N cycles; reseat the SIM or replace the modem.
+
+The attempt counter `gsm_sip_bridge_sim_drop_recovery_total{line,outcome}` is
+incremented in the supervisor process, which does not serve `/metrics`, so it
+is not scrapable today; use the log line and the timeline.
+
 ### VoWiFi modem line silently drops out of `resolved lines` after a replug
 
 Two symptoms, usually together, after physically unplugging and
