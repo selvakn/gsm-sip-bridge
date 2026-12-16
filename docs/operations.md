@@ -461,10 +461,36 @@ logs `underlay guard on` or `underlay guard off` once.
 **Metrics.** `gsm_sip_bridge_vowifi_uplink_holds_total{module,cause}` counts
 holds, `gsm_sip_bridge_vowifi_uplink_held_seconds_total{module,cause}` adds up
 the time spent held, and the `uplink_held` gauge shows one in progress. A
-half-open IKE_SA that charon has not touched for 200s is rebuilt like any other
-stuck recovery and counted as `reason="ike_sa_negotiation_stuck"` in
-`gsm_sip_bridge_vowifi_tunnel_recoveries_total`; one charon is still retrying
-is left alone, and logged once as `still negotiating; leaving it to charon`.
+half-open IKE_SA that has received nothing from the ePDG for 200s is rebuilt
+like any other stuck recovery and counted as
+`reason="ike_sa_negotiation_stuck"` in
+`gsm_sip_bridge_vowifi_tunnel_recoveries_total`; one the ePDG is still
+answering is left alone, and logged once as `still negotiating; leaving it to
+charon`. charon's own retransmits do not count as the ePDG answering (#278).
+
+### VoWiFi: the ePDG stopped answering
+
+A line's ePDG address is resolved from the ePDG name when the line starts. If
+that address stops answering IKE, the half-open IKE_SA it leaves behind is
+declared stuck after 200s with nothing received from it. While the line is
+first coming up that is the whole wait; once it has been up, the underlay
+guard holds the rebuild while the ePDG is silent, so it comes when the hold
+ends, at most 15 minutes in. The
+supervisor then terminates it, resolves the name again, and moves the line to
+an address that has not gone silent, in resolver order, else to the one that
+went silent longest ago:
+
+```
+[supervise] line 0: ims0 IKE_SA #3 half-open with nothing from the ePDG for 214s; terminating and re-initiating
+[supervise] line 0: ims0 ePDG 192.0.2.243 is not answering; moved to 192.0.2.250 (epdg.epc.mnc874.mcc405.pub.3gppnetwork.org)
+```
+
+The line's connection file (`/etc/swanctl/conf.d/epdg-<N>.conf`) is rewritten
+and reloaded before the new attempt. A name that gives only the silent address
+logs `gives no other address; trying it again`, and a configured
+`[vowifi].epdg_ip` is never moved (`staying on it, as [vowifi].epdg_ip sets
+it`). The address a line started on is logged at startup as `line N: ePDG
+<addr> (<name>)`. ICMP says nothing here: a working ePDG drops ping too.
 
 ### Is this line actually reachable right now?
 

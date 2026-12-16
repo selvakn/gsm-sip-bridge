@@ -1328,38 +1328,10 @@ fn read_plmn_once(runner: &dyn CommandRunner, argv: &[&str]) -> Result<(String, 
     }
 }
 
-fn resolve_epdg_ip(
-    runner: &dyn CommandRunner,
-    epdg_fqdn_override: &str,
-    epdg_ip_override: Option<&str>,
-    mcc: &str,
-    mnc: &str,
-) -> Option<String> {
-    if let Some(ip) = epdg_ip_override {
-        if !ip.is_empty() {
-            return Some(ip.to_string());
-        }
-    }
-    let fqdn = if !epdg_fqdn_override.is_empty() {
-        epdg_fqdn_override.to_string()
-    } else {
-        format!("epdg.epc.mnc{mnc}.mcc{mcc}.pub.3gppnetwork.org")
-    };
-    // In-process resolution via the system resolver (specs/033): drops the
-    // `dig`/`bind-tools` runtime dependency. Takes the first A record, exactly
-    // as the previous `dig +short A | first line` did.
-    runner
-        .resolve_host(&fqdn)
-        .ok()?
-        .first()
-        .map(std::net::Ipv4Addr::to_string)
-}
-
 #[cfg(test)]
-mod resolve_epdg_ip_tests {
+mod publish_pcscf_tests {
     use super::*;
     use crate::supervise::runner::MockCommandRunner;
-    use std::net::Ipv4Addr;
 
     #[test]
     fn publish_pcscf_writes_the_pool_before_the_selection() {
@@ -1493,45 +1465,6 @@ mod resolve_epdg_ip_tests {
             runner.files.lock().unwrap()[&PathBuf::from("/tmp/pcscf-1.pool")],
             "10.0.0.10\n"
         );
-    }
-
-    #[test]
-    fn explicit_ip_override_short_circuits_before_dns() {
-        let runner = MockCommandRunner::new();
-        // No resolve_host seeding at all — the override must win regardless.
-        let got = resolve_epdg_ip(&runner, "", Some("198.51.100.7"), "404", "10");
-        assert_eq!(got.as_deref(), Some("198.51.100.7"));
-    }
-
-    #[test]
-    fn empty_ip_override_falls_through_to_fqdn_override_resolution() {
-        let runner = MockCommandRunner::new();
-        runner.set_resolve_host(
-            "epdg.example.net",
-            vec![Ipv4Addr::new(203, 0, 113, 5), Ipv4Addr::new(203, 0, 113, 6)],
-        );
-        let got = resolve_epdg_ip(&runner, "epdg.example.net", Some(""), "404", "10");
-        // First A record, matching the old `dig +short | first line`.
-        assert_eq!(got.as_deref(), Some("203.0.113.5"));
-    }
-
-    #[test]
-    fn derived_fqdn_is_resolved_when_no_overrides() {
-        let runner = MockCommandRunner::new();
-        runner.set_resolve_host(
-            "epdg.epc.mnc10.mcc404.pub.3gppnetwork.org",
-            vec![Ipv4Addr::new(192, 0, 2, 42)],
-        );
-        let got = resolve_epdg_ip(&runner, "", None, "404", "10");
-        assert_eq!(got.as_deref(), Some("192.0.2.42"));
-    }
-
-    #[test]
-    fn no_a_record_yields_none() {
-        let runner = MockCommandRunner::new();
-        // Host unseeded → empty address list → unresolved.
-        let got = resolve_epdg_ip(&runner, "unresolvable.example", None, "404", "10");
-        assert_eq!(got, None);
     }
 }
 
@@ -1837,7 +1770,12 @@ pub(super) fn establish_line_tunnel(
     mcc: &str,
     mnc: &str,
     max_establish_attempts: Option<u32>,
-) -> Option<(String, UsimHolder, String, ModemLease)> {
+) -> Option<(
+    String,
+    UsimHolder,
+    super::epdg_target::EpdgTarget,
+    ModemLease,
+)> {
     let runner = ctx.runner;
     let bin = ctx.bin;
     let config_path = ctx.config_path;
@@ -1852,7 +1790,7 @@ pub(super) fn establish_line_tunnel(
     let if_id = line.strongswan_if_id.to_string();
     let conn_name = vowifi_conn_name(idx);
 
-    let Some(epdg_ip) = resolve_epdg_ip(
+    let Some(epdg) = super::epdg_target::resolve_epdg(
         runner.as_ref(),
         &config.vowifi.epdg_fqdn,
         config.vowifi.epdg_ip.as_deref(),
@@ -1924,23 +1862,35 @@ pub(super) fn establish_line_tunnel(
     let src_addr = config.vowifi.src_addr.clone();
     let address_family = line.config.tunnel_address_family;
     println!("[supervise] line {idx}: tunnel address family: {address_family}");
+    // Rendered with the ePDG address left as its placeholder: the line's
+    // [`EpdgTarget`] fills it in, now and whenever it moves the line off an
+    // ePDG that stopped answering (#278).
     let params = super::render::SwanctlEpdgParams {
         conn_name: &conn_name,
         imsi: &imsi,
         mcc,
         mnc,
-        epdg_ip: &epdg_ip,
+        epdg_ip: super::epdg_target::EPDG_IP_PLACEHOLDER,
         if_id: &if_id,
         updown_script: &updown_path,
         src_addr: src_addr.as_deref(),
         address_family,
         dpd_delay_sec: config.vowifi.dpd_delay_sec,
     };
-    let swanctl_epdg = super::render::render_swanctl_epdg(&epdg_template, &params);
-    let _ = runner.write_file(
-        Path::new(&format!("{SHARED_SWANCTL_CONF_DIR}/epdg-{idx}.conf")),
-        &swanctl_epdg,
+    let epdg = super::epdg_target::EpdgTarget::new(
+        epdg,
+        PathBuf::from(format!("{SHARED_SWANCTL_CONF_DIR}/epdg-{idx}.conf")),
+        super::render::render_swanctl_epdg(&epdg_template, &params),
     );
+    println!(
+        "[supervise] line {idx}: ePDG {}{}",
+        epdg.current(),
+        epdg.fqdn().map(|f| format!(" ({f})")).unwrap_or_default()
+    );
+    // Atomic: lines start concurrently and each loads the whole conf.d, so
+    // a sibling's `--load-all` must never read this file half-written. The
+    // `.tmp` name is outside the `*.conf` include glob.
+    let _ = runner.write_file_atomic(epdg.conf_path(), &epdg.conf_for_current());
 
     // vowifi-usim-bridge, supervised on its own thread (so a crash/restart
     // never blocks this line's establish/steady-state loops below). Not
@@ -2077,7 +2027,7 @@ pub(super) fn establish_line_tunnel(
         address_family,
         last_inbound: Default::default(),
         last_tun_rx: Default::default(),
-        epdg_addr: Some(epdg_ip.clone()),
+        epdg: Some(RefCell::new(epdg)),
         last_ike_header: Default::default(),
         probe_generation: Default::default(),
     };
@@ -2179,7 +2129,13 @@ pub(super) fn establish_line_tunnel(
     // would also hold a table entry nothing reaps (#139).
     engine.cancel_initiate(runner.as_ref());
 
-    pcscf.map(|p| (p, usim_holder, epdg_ip, modem_lease))
+    // Handed on, so steady state starts on the address this loop ended on,
+    // and remembers which ones went silent on the way (#278).
+    let epdg = engine
+        .epdg
+        .map(RefCell::into_inner)
+        .expect("built with an ePDG target above");
+    pcscf.map(|p| (p, usim_holder, epdg, modem_lease))
 }
 
 fn start_vowifi_line_strongswan(
@@ -2232,7 +2188,7 @@ fn start_vowifi_line_strongswan(
     };
     report_tunnel(signal);
 
-    let Some((pcscf, usim_holder, epdg_ip, modem_lease)) =
+    let Some((pcscf, usim_holder, epdg, modem_lease)) =
         establish_line_tunnel(ctx, line, mcc, mnc, None)
     else {
         return;
@@ -2256,7 +2212,7 @@ fn start_vowifi_line_strongswan(
         address_family: line.config.tunnel_address_family,
         last_inbound: Default::default(),
         last_tun_rx: Default::default(),
-        epdg_addr: Some(epdg_ip),
+        epdg: Some(RefCell::new(epdg)),
         last_ike_header: Default::default(),
         probe_generation: Default::default(),
     };
@@ -2394,7 +2350,7 @@ fn start_vowifi_line_strongswan(
             let observation = observe_underlay(&engine, runner.as_ref(), &underlay, mark);
             let begin = underlay.begin_tick(&observation, tick_started, tick_started_at);
             if let (Some(epdg), Some(heard)) = (engine.epdg_addr(), begin.heard) {
-                engine.shared.epdg_heard.record(epdg, idx, heard);
+                engine.shared.epdg_heard.record(&epdg, idx, heard);
             }
             if let Some(end) = &begin.ended {
                 println!("{}", hold_ended_line(idx, end));
@@ -2428,7 +2384,7 @@ fn start_vowifi_line_strongswan(
                     hold_started_line(
                         idx,
                         start.cause,
-                        engine.epdg_addr(),
+                        engine.epdg_addr().as_deref(),
                         observation.evidence.unanswered_retransmits
                     )
                 );
@@ -2513,7 +2469,7 @@ fn start_vowifi_line_strongswan(
             if let Some(start) = underlay.end_tick(&outcome, mark, tick_started, tick_started_at) {
                 println!(
                     "{}",
-                    hold_started_line(idx, start.cause, engine.epdg_addr(), 0)
+                    hold_started_line(idx, start.cause, engine.epdg_addr().as_deref(), 0)
                 );
                 uplink_events.push(crate::control::protocol::ObservedEvent::UplinkHoldStarted {
                     cause: start.cause,
@@ -2857,7 +2813,7 @@ fn observe_underlay(
             .map(|m| engine.ike_evidence_since(runner, m).parsed_from_peer),
         sibling_heard: engine
             .epdg_addr()
-            .and_then(|epdg| engine.shared.epdg_heard.others(epdg, engine.idx)),
+            .and_then(|epdg| engine.shared.epdg_heard.others(&epdg, engine.idx)),
         mark,
     }
 }
