@@ -1329,6 +1329,36 @@ impl StrongswanEngine {
         }
     }
 
+    /// `false` while a move off a silent ePDG is still unconfirmed and charon
+    /// still cannot say which address it has: an initiate then could go to
+    /// an address the line does not track (#278). Once charon answers, the
+    /// line and its file follow what it reports and initiates resume. A
+    /// charon that never answers is restarted by the wedge recovery, which
+    /// loads the file; the next initiate confirms that.
+    fn epdg_confirmed(&self, runner: &dyn CommandRunner) -> bool {
+        let Some(target) = &self.epdg else {
+            return true;
+        };
+        if !target.borrow().unconfirmed() {
+            return true;
+        }
+        let prefix = self.log_prefix();
+        let Some(addr) = self.charon_remote_addrs(runner) else {
+            println!("{prefix} initiate held: charon still cannot say which ePDG it has");
+            return false;
+        };
+        let current = target.borrow().current().to_string();
+        if addr != current {
+            eprintln!("{prefix} charon has ePDG {addr}, not {current}; staying on {addr}");
+            let path = target.borrow().conf_path().to_path_buf();
+            self.follow_charon(runner, target, &path, &addr);
+        } else {
+            println!("{prefix} charon confirmed ePDG {addr}");
+        }
+        target.borrow_mut().set_unconfirmed(false);
+        true
+    }
+
     /// Loads the shared `conf.d`, then checks this line's connection really
     /// arrived. A load can succeed and still not include it (#177): nothing
     /// else would say so, and every initiate would then fail.
@@ -1386,6 +1416,9 @@ impl StrongswanEngine {
     /// block the supervisor tick for as long as IKE negotiation takes, which
     /// an earlier review caught.
     pub fn initiate(&self, runner: &dyn CommandRunner) {
+        if !self.epdg_confirmed(runner) {
+            return;
+        }
         if self.collect_initiate(runner) {
             println!(
                 "[supervise] line {}: {} initiate skipped, previous client still running",
@@ -1643,8 +1676,9 @@ impl TunnelEngine for StrongswanEngine {
     /// exit status (a load that timed out may still have been applied): the
     /// line and its file follow whatever charon reports. If charon cannot be
     /// asked, the old file is written back and loaded, so the file, charon and
-    /// [`TunnelEngine::epdg_addr`] agree again, or at worst the next load or
-    /// charon restart applies the file. The resolver
+    /// [`TunnelEngine::epdg_addr`] agree again. If charon still cannot say,
+    /// every initiate is held until it can ([`Self::epdg_confirmed`]), so
+    /// none goes to an address the line does not track. The resolver
     /// call blocks this line's thread only, for at most the resolver's own
     /// timeout (see [`CommandRunner::resolve_host`]); a failed lookup rotates
     /// over the addresses already known.
@@ -1726,10 +1760,13 @@ impl TunnelEngine for StrongswanEngine {
                         eprintln!("{prefix} charon has ePDG {addr} after putting {from} back; staying on {addr}");
                         self.follow_charon(runner, target, &path, &addr);
                     }
-                    None => eprintln!(
-                        "{prefix} still cannot tell which ePDG charon has; {} names {from}, which the next load or charon restart applies",
-                        path.display()
-                    ),
+                    None => {
+                        eprintln!(
+                            "{prefix} still cannot tell which ePDG charon has; {} names {from}; holding initiates until charon answers",
+                            path.display()
+                        );
+                        target.borrow_mut().set_unconfirmed(true);
+                    }
                 }
             }
         }
@@ -3709,10 +3746,19 @@ ims10: IKEv2, no reauthentication, rekeying every 14400s
         }
 
         #[test]
-        fn a_charon_that_never_answers_leaves_the_file_on_the_old_address() {
+        fn a_charon_that_never_answers_holds_initiates_until_it_says_which_epdg() {
+            // Greptile on #279: both read-backs fail, and the restore load
+            // may not have been applied either. An initiate then could go
+            // to .2 while the line tracks .1, so none starts until charon
+            // answers; the line follows what it then reports.
             let runner = MockCommandRunner::new();
             runner.set_run_output(LOAD_ALL_KEY, swanctl_out(124, "", ""));
-            runner.set_run_output(LIST_CONNS_KEY, swanctl_out(124, "", ""));
+            let timed_out = || swanctl_out(124, "", "");
+            runner.set_run_output_sequence(
+                LIST_CONNS_KEY,
+                vec![timed_out(), timed_out(), timed_out()],
+            );
+            runner.set_run_output(LIST_CONNS_KEY, list_conns_with("192.0.2.2"));
             let engine = engine_on_epdg(&["192.0.2.1", "192.0.2.2"]);
             engine.move_off_silent_epdg(&runner);
             assert_eq!(engine.epdg_addr().as_deref(), Some("192.0.2.1"));
@@ -3720,6 +3766,54 @@ ims10: IKEv2, no reauthentication, rekeying every 14400s
                 conf_written(&runner).as_deref(),
                 Some("remote_addrs = 192.0.2.1\n")
             );
+
+            engine.reinitiate(&runner);
+            assert!(
+                runner.spawn_specs.lock().unwrap().is_empty(),
+                "held while charon cannot say"
+            );
+
+            engine.reinitiate(&runner);
+            assert_eq!(engine.epdg_addr().as_deref(), Some("192.0.2.2"));
+            assert_eq!(
+                conf_written(&runner).as_deref(),
+                Some("remote_addrs = 192.0.2.2\n")
+            );
+            assert_eq!(runner.spawn_specs.lock().unwrap().len(), 1);
+
+            // Confirmed once: later initiates do not ask again.
+            let asked = |r: &MockCommandRunner| {
+                r.run_calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|c| c.contains(&"--list-conns".to_string()))
+                    .count()
+            };
+            let before = asked(&runner);
+            engine.cancel_initiate(&runner);
+            engine.reinitiate(&runner);
+            assert_eq!(asked(&runner), before);
+        }
+
+        #[test]
+        fn a_confirmed_move_never_asks_charon_again_before_an_initiate() {
+            let runner = MockCommandRunner::new();
+            runner.set_run_output(LOAD_ALL_KEY, swanctl_out(0, LOADED_STDOUT, ""));
+            runner.set_run_output(LIST_CONNS_KEY, list_conns_with("192.0.2.2"));
+            let engine = engine_on_epdg(&["192.0.2.1", "192.0.2.2"]);
+            engine.move_off_silent_epdg(&runner);
+            engine.reinitiate(&runner);
+            let calls = runner.run_calls.lock().unwrap();
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|c| c.contains(&"--list-conns".to_string()))
+                    .count(),
+                1,
+                "only the move's own read-back"
+            );
+            assert_eq!(runner.spawn_specs.lock().unwrap().len(), 1);
         }
 
         #[test]

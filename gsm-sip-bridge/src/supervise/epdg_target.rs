@@ -121,6 +121,10 @@ pub struct EpdgTarget {
     conf_path: PathBuf,
     /// Its contents with [`EPDG_IP_PLACEHOLDER`] left in.
     conf: String,
+    /// Set when a move could not be confirmed against charon, so `current`
+    /// may not be what charon runs to; every initiate waits until charon
+    /// answers again.
+    unconfirmed: bool,
 }
 
 impl EpdgTarget {
@@ -135,6 +139,7 @@ impl EpdgTarget {
             silences: 0,
             conf_path,
             conf,
+            unconfirmed: false,
         }
     }
 
@@ -212,6 +217,16 @@ impl EpdgTarget {
     /// still names what charon runs to.
     pub fn revert_to(&mut self, addr: &str) {
         self.current = addr.to_string();
+    }
+
+    /// Whether charon has to be asked which address it has before the next
+    /// initiate.
+    pub fn unconfirmed(&self) -> bool {
+        self.unconfirmed
+    }
+
+    pub fn set_unconfirmed(&mut self, unconfirmed: bool) {
+        self.unconfirmed = unconfirmed;
     }
 }
 

@@ -16,7 +16,9 @@
 3. **Action** (`TunnelEngine::move_off_silent_epdg`, default no-op):
    strongswan resolves again, writes the file atomically, `load_all`, then
    reads back from `--list-conns` which `remote_addrs` charon has and follows
-   it; if charon cannot be asked, the old file is written back and loaded.
+   it; if charon cannot be asked, the old file is written back and loaded,
+   and if charon still cannot say, `initiate` is held (`epdg_confirmed`)
+   until it can, and the line follows what it then reports.
    (Greptile on #279: a load that timed out may still have been applied, and
    a plain overwrite can be read half-written by a sibling's `--load-all`.) Called between `terminate` and `reinitiate` in the two
    stuck branches (`establish_cadence_tick`, `tick_half_open`).
