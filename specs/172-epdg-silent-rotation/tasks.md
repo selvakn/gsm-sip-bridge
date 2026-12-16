@@ -9,7 +9,7 @@
 - [x] T007 Docs: `operations.md` (new section), `configuration.md`, `observability.md`
 - [x] T008 Release note under `## Unreleased`
 - [x] T009 `make format`, `make lint`, `make test`
-- [ ] T010 Live verification: on the Jio Pi, point a line at an address that does not answer IKE by black-holing the first resolved ePDG (nsenter + /32 route to the veth peer, never a blackhole route), and confirm the move and registration within ~5 min; record in `live-verification.md`
+- [x] T010 Live verification: on the Jio Pi, point a line at an address that does not answer IKE by black-holing the first resolved ePDG (nsenter + /32 route to the veth peer, never a blackhole route), and confirm the move and registration within ~5 min; record in `live-verification.md`
 
 ## Deviations from #278
 

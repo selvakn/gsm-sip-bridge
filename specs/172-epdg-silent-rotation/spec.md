@@ -2,7 +2,7 @@
 
 **Feature Branch**: `172-epdg-silent-rotation`
 **Created**: 2026-12-16
-**Status**: Implemented, not yet live-verified
+**Status**: Implemented, startup path live-verified 2026-12-16
 **Input**: GitHub #278, "VoWiFi line stays down forever when the pinned ePDG stops answering IKE"
 
 ## Background
