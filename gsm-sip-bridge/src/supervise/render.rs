@@ -471,6 +471,26 @@ after
         insta::assert_snapshot!(strip_comments(&rendered));
     }
 
+    #[test]
+    fn rendering_the_epdg_address_later_gives_the_same_file() {
+        // #278: a line's connection file is rendered once with the ePDG
+        // address left as its placeholder, and the address is filled in by
+        // `EpdgTarget`, again whenever the line moves. That must be the file a
+        // direct render gives, comments included, for every address.
+        use crate::supervise::epdg_target::EPDG_IP_PLACEHOLDER;
+        let params = real_template_params();
+        let later = render_swanctl_epdg(
+            REAL_EPDG_TEMPLATE,
+            &SwanctlEpdgParams {
+                epdg_ip: EPDG_IP_PLACEHOLDER,
+                ..real_template_params()
+            },
+        )
+        .replace(EPDG_IP_PLACEHOLDER, params.epdg_ip);
+        assert_eq!(later, render_swanctl_epdg(REAL_EPDG_TEMPLATE, &params));
+        assert!(!later.contains(EPDG_IP_PLACEHOLDER));
+    }
+
     fn render_family(conn_name: &'static str, family: TunnelAddressFamily) -> String {
         render_swanctl_epdg(
             REAL_EPDG_TEMPLATE,

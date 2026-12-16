@@ -1,5 +1,12 @@
 # Release Notes
 
+<!-- Rename this "## Unreleased" heading to the real "## vX.Y.Z" at release
+     time — publish.yml's notes extractor matches ^## v${TAG}$ exactly, so an
+     "Unreleased" heading is not picked up for the GitHub release. -->
+## Unreleased
+
+- **A VoWiFi line moves off an ePDG that stops answering** -- A line's ePDG address was resolved once when the line started, so an address that never answered IKE kept the line down until the container was restarted: 7.5 hours on Jio on 2026-12-15. The supervisor also counted charon's own retransmits as the ePDG being busy, so it never declared such an attempt stuck. Now only messages from the ePDG count, a half-open IKE_SA with nothing from it for 200 seconds is rebuilt, and the rebuild resolves the ePDG name again and moves the line to an address that has not gone silent (`ePDG <old> is not answering; moved to <new>`). Once the line has been up, the underlay guard still holds that rebuild for up to 15 minutes while the ePDG is silent. A configured `[vowifi].epdg_ip` is never moved. See `docs/operations.md`. Covered by tests only; not yet verified live (#278).
+
 ## v8.28.0
 
 - **VoWiFi modem SIM-drop recovery** -- When a modem-backed VoWiFi line's SIM falls off the modem's bus, its agent exits with `did not answer its sync` (or, when the modem still answers, `AT+CIMI failed`) in a 5-second loop that nothing ended, because the existing `AT+CSIM` recovery does not count those exits. With the new `sim_drop_recovery` option on (globally under `[vowifi]`, or per `[[vowifi.line]]`, which wins either way), the supervisor now stops the line's `vowifi-usim-bridge`, confirms with `AT+CPIN?` that the SIM is not ready, cycles the radio (`AT+CFUN=0`, then `1`), waits for SIM ready and a network attach, and lets the bridge and agent restart. It waits for a call to end first, never cycles a modem whose USB node is gone, spaces attempts by a doubling backoff, caps them per window, and raises a `module_lifecycle` alert (unit `<line>:sim-drop`) on a failed attempt or at the cap, cleared when the line registers. Off by default, per deployment, taking effect when the container is recreated; the always-on `AT+CSIM` / stall recovery is unchanged. Tuning keys `sim_drop_fail_threshold`, `sim_drop_radio_off_sec`, `sim_drop_ready_timeout_sec`, `sim_drop_max_attempts`, `sim_drop_window_sec`, `sim_drop_backoff_sec` and `sim_drop_idle_wait_sec` are in `docs/configuration.md`. Covered by tests only; not yet verified on hardware (#272).

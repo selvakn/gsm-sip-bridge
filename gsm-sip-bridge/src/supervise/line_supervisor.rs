@@ -104,10 +104,11 @@ pub enum DegradeReason {
     /// [`Self::PcscfUnreachable`], decided from the agent's own verdict instead
     /// of a TCP probe of the unprotected port.
     PcscfPoolExhausted,
-    /// A half-open IKE_SA showed no IKE activity for [`HALF_OPEN_STUCK_AFTER`],
-    /// so charon is no longer working on it; terminated and re-initiated
-    /// (specs/100 US3). The new IKE_SA brings a new VIP and P-CSCF pool, so
-    /// the agent restarts, as for [`Self::ChildSaStuck`].
+    /// A half-open IKE_SA heard nothing from the ePDG for
+    /// [`HALF_OPEN_STUCK_AFTER`]; terminated and re-initiated (specs/100 US3),
+    /// to another ePDG address when the name gives one (#278). The new IKE_SA
+    /// brings a new VIP and P-CSCF pool, so the agent restarts, as for
+    /// [`Self::ChildSaStuck`].
     IkeSaNegotiationStuck,
 }
 
@@ -398,6 +399,14 @@ pub trait TunnelEngine {
     /// (strongswan: `swanctl --initiate --child <this line's connection>`;
     /// swu: no-op, matching `terminate`). Scoped for the same reason.
     fn reinitiate(&self, runner: &dyn CommandRunner);
+    /// Points this line at another ePDG address after the current one has
+    /// left a half-open IKE_SA unanswered for [`HALF_OPEN_STUCK_AFTER`]
+    /// (#278). Called between [`Self::terminate`] and [`Self::reinitiate`],
+    /// so the new negotiation goes to the new address. strongswan: resolves
+    /// the ePDG name again and rewrites and reloads the connection
+    /// ([`super::epdg_target`]); a configured `[vowifi].epdg_ip` stays.
+    /// Default: nothing to move.
+    fn move_off_silent_epdg(&self, _runner: &dyn CommandRunner) {}
     /// Reaps any initiate client this engine still has outstanding, so none
     /// outlives the line (#139). Default: nothing to cancel.
     fn cancel_initiate(&self, _runner: &dyn CommandRunner) {}
@@ -437,7 +446,8 @@ pub trait TunnelEngine {
     }
     /// The ePDG address this line's tunnel runs to, for the underlay guard's
     /// route check (specs/100). `None` for an engine that has none (swu).
-    fn epdg_addr(&self) -> Option<&str> {
+    /// Owned, because [`Self::move_off_silent_epdg`] can change it.
+    fn epdg_addr(&self) -> Option<String> {
         None
     }
     /// Does the host have a usable route to the ePDG? `true` when the engine
@@ -450,8 +460,8 @@ pub trait TunnelEngine {
     fn ike_header(&self) -> Option<(u32, IkeHeaderState)> {
         None
     }
-    /// A fingerprint of the IKE traffic charon has logged for this connection:
-    /// messages generated, parsed or retransmitted (specs/100 R6).
+    /// A fingerprint of the IKE messages charon has logged receiving from the
+    /// ePDG for this connection (specs/100 R6, #278).
     fn ike_activity(&self, _runner: &dyn CommandRunner) -> Option<IkeActivity> {
         None
     }
@@ -652,12 +662,13 @@ fn establish_cadence_tick(
                 observe_half_open(engine, runner, &mut tracking.half_open, ike_id);
             if idle > HALF_OPEN_STUCK_AFTER {
                 println!(
-                    "{} IKE_SA #{ike_id} half-open with no IKE activity for {}s; terminating and re-initiating",
+                    "{} IKE_SA #{ike_id} half-open with nothing from the ePDG for {}s; terminating and re-initiating",
                     engine.log_prefix(),
                     idle.as_secs()
                 );
                 tracking.half_open = None;
                 engine.terminate(runner);
+                engine.move_off_silent_epdg(runner);
                 engine.reinitiate(runner);
             } else {
                 tracking.half_open = Some(half_open);
@@ -775,13 +786,18 @@ pub enum SteadyOutcome {
     },
 }
 
-/// How long a half-open IKE_SA may show no IKE activity before it is declared
-/// stuck (specs/100 R6).
+/// How long a half-open IKE_SA may go without a message from the ePDG before
+/// it is declared stuck (specs/100 R6, #278).
 ///
-/// charon's retransmit gaps are 4, 7.2, 13, 23.3, 42 and 75.6s, so its longest
-/// silence while it is still retrying is ~76s. 200s is more than 2.5 times that
-/// and more than a 30s tick plus the gap. Age alone says nothing: with
-/// `keyingtries = 0` charon keeps one half-open `#N` alive for a whole outage.
+/// Only what the ePDG sends counts. charon's own `generating` and
+/// `retransmit` lines used to count too, and charon writes them every time it
+/// resends, so an ePDG that never answered was never stuck: on 2026-12-15 a
+/// line waited 7.5 hours on one (#278). charon's retransmit gaps are 4, 7.2,
+/// 13, 23.3, 42 and 75.6s, about 165s for a whole cycle, so 200s without a
+/// reply is a full cycle of unanswered retransmits plus a 30s tick. Age alone
+/// says nothing: with `keyingtries = 0` charon keeps one half-open `#N` alive
+/// for a whole outage, and an outage of the uplink is still held off by the
+/// underlay guard in steady state before this counts (specs/100 FR-007).
 pub const HALF_OPEN_STUCK_AFTER: Duration = Duration::from_secs(200);
 
 /// The half-open IKE_SA a line is currently waiting on (specs/100).
@@ -2078,12 +2094,13 @@ fn tick_half_open(
             return outcome;
         }
         println!(
-            "{} IKE_SA #{ike_id} half-open with no IKE activity for {}s; terminating and re-initiating",
+            "{} IKE_SA #{ike_id} half-open with nothing from the ePDG for {}s; terminating and re-initiating",
             engine.log_prefix(),
             idle.as_secs()
         );
         tracking.half_open = None;
         engine.terminate(runner);
+        engine.move_off_silent_epdg(runner);
         engine.reinitiate(runner);
         return SteadyOutcome::Recovered {
             reason: DegradeReason::IkeSaNegotiationStuck,
@@ -2559,6 +2576,9 @@ mod tests {
             *self.reinitiate_calls.borrow_mut() += 1;
             self.call_order.borrow_mut().push("reinitiate");
         }
+        fn move_off_silent_epdg(&self, _runner: &dyn CommandRunner) {
+            self.call_order.borrow_mut().push("move_off_silent_epdg");
+        }
         fn ike_sa_loss_cause(&self, _runner: &dyn CommandRunner) -> IkeSaLossCause {
             self.call_order.borrow_mut().push("loss_cause");
             *self.loss_cause.borrow()
@@ -2806,7 +2826,55 @@ mod tests {
         run_cadences(&engine, &mut tracking, 1);
         assert_eq!(*engine.terminate_calls.borrow(), 1);
         assert_eq!(*engine.reinitiate_calls.borrow(), 1);
+        assert_eq!(
+            *engine.call_order.borrow(),
+            vec!["terminate", "move_off_silent_epdg", "reinitiate"],
+            "the next attempt goes to another ePDG address (#278)"
+        );
         assert!(tracking.half_open.is_none(), "the record is reset");
+    }
+
+    #[test]
+    fn a_half_open_ike_sa_the_epdg_never_answers_is_stuck_after_200s_at_startup() {
+        // #278: the establish loop, where the 2026-12-15 line sat for 7.5h.
+        // charon's own retransmits no longer reach the fingerprint, so a
+        // silent ePDG leaves it unchanged and the idle clock runs out.
+        let engine = FakeEngine {
+            probe: RefCell::new(EstablishProbe::Connecting { ike_id: 7 }),
+            activity: RefCell::new(None),
+            ..Default::default()
+        };
+        let mut tracking = EstablishTracking::default();
+        run_cadences(&engine, &mut tracking, 1);
+        assert_eq!(*engine.terminate_calls.borrow(), 0, "first sighting");
+        tracking.half_open.as_mut().unwrap().active_at -=
+            HALF_OPEN_STUCK_AFTER - Duration::from_secs(10);
+        run_cadences(&engine, &mut tracking, 1);
+        assert_eq!(*engine.terminate_calls.borrow(), 0, "200s is not yet over");
+        tracking.half_open.as_mut().unwrap().active_at -= Duration::from_secs(11);
+        run_cadences(&engine, &mut tracking, 1);
+        assert_eq!(
+            *engine.call_order.borrow(),
+            vec!["terminate", "move_off_silent_epdg", "reinitiate"]
+        );
+    }
+
+    #[test]
+    fn a_half_open_ike_sa_that_hears_from_the_epdg_is_left_to_charon() {
+        let engine = FakeEngine {
+            probe: RefCell::new(EstablishProbe::Connecting { ike_id: 7 }),
+            ..Default::default()
+        };
+        let mut tracking = EstablishTracking::default();
+        for n in 0..20 {
+            *engine.activity.borrow_mut() = Some(IkeActivity {
+                lines: n,
+                last: format!("parsed IKE_AUTH response {n} [ EAP/REQ/AKA ]"),
+            });
+            run_cadences(&engine, &mut tracking, 1);
+            tracking.half_open.as_mut().unwrap().active_at -= Duration::from_secs(150);
+        }
+        assert!(engine.call_order.borrow().is_empty());
     }
 
     #[test]
@@ -5000,7 +5068,7 @@ mod tests {
     fn busy() -> Option<IkeActivity> {
         Some(IkeActivity {
             lines: 5,
-            last: "retransmit 2 of request with message ID 0".to_string(),
+            last: "parsed IKE_AUTH response 2 [ EAP/REQ/AKA ]".to_string(),
         })
     }
 
@@ -5083,8 +5151,8 @@ mod tests {
         assert_eq!(*engine.reinitiate_calls.borrow(), 1);
         assert_eq!(
             *engine.call_order.borrow(),
-            vec!["terminate", "reinitiate"],
-            "terminate before reinitiate"
+            vec!["terminate", "move_off_silent_epdg", "reinitiate"],
+            "terminate, move off the silent ePDG (#278), then reinitiate"
         );
         assert!(tracking.half_open.is_none());
         assert!(recovery_restarts_agent(

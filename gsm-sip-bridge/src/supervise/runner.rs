@@ -401,7 +401,7 @@ pub trait CommandRunner: Send + Sync {
     /// shell-out that used to back ePDG resolution, so the runtime image no
     /// longer needs `bind-tools` (specs/033-slim-optional-swu-image). Routed
     /// through the runner like every other real-world effect so
-    /// `resolve_epdg_ip` stays testable without real DNS.
+    /// `epdg_target::resolve_epdg` stays testable without real DNS.
     ///
     /// Deliberately NOT a byte-for-byte replacement for `dig +short A` — the
     /// documented behavioural deltas (all benign for ePDG selection, since any
@@ -409,7 +409,7 @@ pub trait CommandRunner: Send + Sync {
     /// - **Address order.** getaddrinfo is `AF_UNSPEC` and applies RFC 6724
     ///   destination-address sorting; `dig +short A` returned records in server
     ///   order. When a name has multiple A records the *first* address — the
-    ///   one `resolve_epdg_ip` picks — can therefore differ from what `dig`
+    ///   one `epdg_target::resolve_epdg` starts on — can therefore differ from what `dig`
     ///   would have picked.
     /// - **Literal IPs.** If `host` is already a literal IPv4 string,
     ///   getaddrinfo returns it as-is; the old `dig` path returned nothing
@@ -417,9 +417,10 @@ pub trait CommandRunner: Send + Sync {
     /// - **Timeout.** getaddrinfo blocks per `/etc/resolv.conf` (musl's default
     ///   is ~5s × 2 attempts) on the calling thread, with no flag to bound it —
     ///   comparable to `dig`'s own default, just no longer tunable via a CLI
-    ///   flag. `resolve_epdg_ip` calls this from a *per-line* supervision thread
-    ///   (one per VoWiFi line), so a slow resolver blocks only that one line's
-    ///   bring-up, not process startup.
+    ///   flag. `epdg_target::resolve_epdg` calls this from a *per-line*
+    ///   supervision thread (one per VoWiFi line), so a slow resolver blocks
+    ///   only that one line's bring-up, not process startup; so does a move
+    ///   off a silent ePDG (#278), which blocks only that line's own tick.
     fn resolve_host(&self, host: &str) -> io::Result<Vec<std::net::Ipv4Addr>>;
 }
 
@@ -2268,7 +2269,8 @@ mod mock {
             // For hostnames: seeded addresses, else `Ok(vec![])` ("resolved,
             // no A record"). The real impl instead returns `Err` when
             // resolution *fails* entirely; both the empty-Ok and the Err paths
-            // collapse to `None` in `resolve_epdg_ip`, so no caller can tell
+            // collapse to `None` in `epdg_target::resolve_epdg` (and to "use the
+            // addresses known before" in a move off a silent ePDG), so no caller can tell
             // them apart today. A test needing the resolver-error path
             // specifically is out of this mock's scope by design.
             Ok(self

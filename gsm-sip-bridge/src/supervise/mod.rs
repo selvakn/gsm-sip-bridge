@@ -20,6 +20,7 @@
 //! | strongSwan/vpcd config asset rendering | [`render`] |
 //! | Per-line tunnel state machine and recovery | [`line_supervisor`] |
 //! | Uplink verdict and hold bookkeeping (specs/100) | [`underlay`] |
+//! | Which ePDG address a line runs to, and moving off a silent one (#278) | [`epdg_target`] |
 //! | SIM power-cycle recovery | [`sim_recovery`] |
 //! | Radio cycle for a modem that lost its SIM (specs/171) | [`sim_drop`] |
 //! | Pacing while a card-reader SIM is out of reach | [`card_outage`] |
@@ -33,6 +34,7 @@ pub mod card_outage;
 pub mod daemon_supervisor;
 pub mod engines;
 pub mod epdg_iface;
+pub mod epdg_target;
 pub mod line_supervisor;
 pub mod modem_lease;
 pub mod orchestrate;
