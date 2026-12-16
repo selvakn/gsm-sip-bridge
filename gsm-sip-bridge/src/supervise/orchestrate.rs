@@ -352,6 +352,12 @@ fn start_vowifi_subsystem(
         "{}",
         underlay_guard_log_line(&config.vowifi)
     );
+    // And whether an ePDG's message-ID restart is answered with a rekey.
+    tracing::info!(
+        epdg_msgid_reset_rekey = config.vowifi.epdg_msgid_reset_rekey,
+        "{}",
+        msgid_reset_rekey_log_line(&config.vowifi)
+    );
 
     // Note: the swu-on-slim payload check is NOT here — it is an image
     // property, not a line-table one, so `run` performs it before discovery
@@ -2300,6 +2306,14 @@ fn start_vowifi_line_strongswan(
     // Whether the agent restart a held initiation owes was owed by a card
     // hold's paced initiation rather than an uplink hold's, for its log line.
     let mut owed_by_card = false;
+    // Follows the charon log between ticks for the ePDG restarting its message
+    // IDs, when `[vowifi].epdg_msgid_reset_rekey` is on. Primed here, so
+    // nothing logged before supervision began is acted on.
+    let mut msgid_watch = ctx.config.vowifi.epdg_msgid_reset_rekey.then(|| {
+        let mut watch = super::msgid_reset::MsgIdResetWatch::new();
+        poll_msgid_reset(&mut watch, &engine, runner.as_ref());
+        watch
+    });
     loop {
         // Quicker while a hold is on, so the path coming back is noticed within
         // seconds instead of up to a whole tick later (specs/100 SC-003), and
@@ -2309,7 +2323,17 @@ fn start_vowifi_line_strongswan(
             .is_some_and(|o| o.lock().unwrap().is_out());
         let pause =
             card_outage::steady_pause(underlay.poll_after(std::time::Instant::now()), card_out);
-        runner.sleep(pause);
+        match msgid_watch.as_mut() {
+            // The same pause, in slices, so a message-ID restart is acted on
+            // within seconds while the ePDG still answers (msgid_reset).
+            Some(watch) => super::msgid_reset::sleep_watching(
+                &|d| runner.sleep(d),
+                pause,
+                &|| *shutting_down.read().unwrap(),
+                || poll_msgid_reset(watch, &engine, runner.as_ref()),
+            ),
+            None => runner.sleep(pause),
+        }
         // Held across the whole tick_steady_state call, not just a one-off
         // check before it: Greptile P1 (round 2) caught that a plain
         // check-then-call still lets a Recovered outcome's respawn
@@ -3918,6 +3942,37 @@ fn dpd_log_line(v: &crate::config::VowifiConfig) -> String {
     }
 }
 
+/// One look at the charon log for line `engine`'s ePDG restarting its message
+/// IDs, rekeying the IKE_SA it happened on and printing what was done.
+fn poll_msgid_reset(
+    watch: &mut super::msgid_reset::MsgIdResetWatch,
+    engine: &StrongswanEngine,
+    runner: &dyn CommandRunner,
+) {
+    for line in watch.poll(
+        &engine.conn_name,
+        engine.idx,
+        engine.shared.generation(),
+        &|offset| engine.read_charon_log_from(runner, offset),
+        &|ike_id| engine.rekey_ike_sa(runner, ike_id),
+        std::time::Instant::now(),
+    ) {
+        println!("{line}");
+    }
+}
+
+/// The startup line saying whether a strongSwan line rekeys an IKE_SA whose
+/// ePDG restarted its message IDs, or that the swu engine ignores it.
+fn msgid_reset_rekey_log_line(v: &crate::config::VowifiConfig) -> String {
+    match (v.tunnel_engine.as_str(), v.epdg_msgid_reset_rekey) {
+        ("strongswan", true) => {
+            "ePDG message-ID restart rekey on ([vowifi].epdg_msgid_reset_rekey = true)".to_string()
+        }
+        ("strongswan", false) => "ePDG message-ID restart rekey off".to_string(),
+        _ => "ePDG message-ID restart rekey ignored by the swu engine".to_string(),
+    }
+}
+
 /// The startup line saying whether the underlay guard runs (specs/100
 /// contracts/config.md), or that the swu engine ignores it.
 fn underlay_guard_log_line(v: &crate::config::VowifiConfig) -> String {
@@ -4377,6 +4432,32 @@ mod tests {
         assert!(probe_disabled(&v));
         v.supervisor_pcscf_probe = true;
         assert!(!probe_disabled(&v));
+    }
+
+    #[test]
+    fn the_startup_msgid_reset_rekey_line_says_on_off_or_ignored() {
+        let default = crate::config::VowifiConfig::default();
+        assert_eq!(
+            msgid_reset_rekey_log_line(&default),
+            "ePDG message-ID restart rekey off"
+        );
+        let on = crate::config::VowifiConfig {
+            epdg_msgid_reset_rekey: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            msgid_reset_rekey_log_line(&on),
+            "ePDG message-ID restart rekey on ([vowifi].epdg_msgid_reset_rekey = true)"
+        );
+        let swu = crate::config::VowifiConfig {
+            tunnel_engine: "swu".to_string(),
+            epdg_msgid_reset_rekey: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            msgid_reset_rekey_log_line(&swu),
+            "ePDG message-ID restart rekey ignored by the swu engine"
+        );
     }
 
     #[test]

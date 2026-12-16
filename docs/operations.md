@@ -492,6 +492,37 @@ logs `gives no other address; trying it again`, and a configured
 it`). The address a line started on is logged at startup as `line N: ePDG
 <addr> (<name>)`. ICMP says nothing here: a working ePDG drops ping too.
 
+### An ePDG that restarts its IKE message IDs (strongSwan engine)
+
+Some ePDGs start numbering their own requests on a live IKE_SA from 0 again.
+charon ignores those requests (`received message ID 0, expected N, ignored` in
+`/tmp/charon.log`), the ePDG's dead-peer detection hears nothing, and about 40s
+after its first such request it drops the SA without a DELETE. It answers
+charon's next request with an unencrypted `INVALID_IKE_SPI` notify (a 36-byte
+reply), which charon rejects (`integrity check failed`), so charon retransmits
+for 165s before giving up, and the line is down for about 4 minutes until the
+tunnel is rebuilt and the agent re-registers.
+
+With `[vowifi].epdg_msgid_reset_rekey = true` (off by default) the supervisor
+follows the charon log every 2s and, at the first such request, asks charon for
+an IKE rekey of that IKE_SA (`swanctl --rekey --ike-id N`) while the ePDG still
+answers. A completed rekey starts message IDs at 0 on both sides and keeps the
+CHILD_SAs, so the tunnel address and the registration stay. Each attempt and
+its outcome are logged:
+
+```
+[supervise] line 0: the ePDG restarted its IKE message IDs on ims0[30] (sent 0, expected 302); rekeying the IKE_SA before it is lost ([vowifi].epdg_msgid_reset_rekey)
+[supervise] line 0: ims0[30] rekeyed to ims0[31] 1s after the ePDG's message-ID restart; tunnel kept
+```
+
+or, when the ePDG did not take the rekey, `was not rekeyed within 30s ...; the
+ordinary recovery follows`, after which the line recovers exactly as with the
+setting off. Each IKE_SA is rekeyed at most once per incident: the next
+IKE_SA (after a scheduled rekey, a rebuild or a charon restart, which numbers
+them from 1 again) gets its own attempt. Startup logs whether it is on.
+Whether a given ePDG accepts the rekey in that state is what the setting is
+there to find out.
+
 ### Is this line actually reachable right now?
 
 Three surfaces, which must now agree:

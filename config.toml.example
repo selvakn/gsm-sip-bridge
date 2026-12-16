@@ -485,6 +485,13 @@ apn = "ims"
 # false restores the pre-guard behaviour. Default true. Applies when the
 # container is recreated.
 # underlay_guard = true
+# strongswan engine only: when the ePDG restarts its own IKE message IDs on a
+# live IKE_SA (charon logs "received message ID 0, expected N, ignored"), ask
+# charon for an IKE rekey of it at once, before the ePDG deletes the SA and the
+# line is down for some 4 minutes. A completed rekey keeps the tunnel and the
+# registration; otherwise the ordinary recovery follows. Default false.
+# Applies when the container is recreated.
+# epdg_msgid_reset_rekey = false
 # ePDG tunnel engine: "strongswan" (proper IKE rekeying/re-auth/DPD/MOBIKE,
 # netns survives reconnects — the default) or "swu" (the original SWu-IKEv2
 # Python dialer, kept as an explicit fallback until strongswan is proven
