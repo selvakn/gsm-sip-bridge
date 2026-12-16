@@ -14,8 +14,11 @@
    silences, and the line's connection file with `@EPDG_IP@` unsubstituted.
    `after_silence` is pure and table-tested.
 3. **Action** (`TunnelEngine::move_off_silent_epdg`, default no-op):
-   strongswan resolves again, writes the file, `load_all` + `conn_loaded`,
-   undoes on failure. Called between `terminate` and `reinitiate` in the two
+   strongswan resolves again, writes the file atomically, `load_all`, then
+   reads back from `--list-conns` which `remote_addrs` charon has and follows
+   it; if charon cannot be asked, the old file is written back and loaded.
+   (Greptile on #279: a load that timed out may still have been applied, and
+   a plain overwrite can be read half-written by a sibling's `--load-all`.) Called between `terminate` and `reinitiate` in the two
    stuck branches (`establish_cadence_tick`, `tick_half_open`).
 4. **Plumbing** (`orchestrate.rs`): the connection is rendered with the
    placeholder and written through the target; `establish_line_tunnel` hands
@@ -65,7 +68,15 @@ seeded `--load-all` / `--list-conns`).
 - `resolve_host` blocks that thread for at most the resolver timeout (~10s);
   `load_all` is bounded as on its other paths. No dispatch loop is involved.
 - charon restart (`restart_process`, `recover_wedged_control`) reloads from the
-  files, which always name `current` (a failed move writes the old file back).
+  files, which name `current` after every move outcome.
+- Every line's `--load-all` reads the whole shared `conf.d`, at startup
+  concurrently. Both writes of a line's `epdg-N.conf` (startup in
+  `establish_line_tunnel`, and the move) go through `write_file_atomic`
+  (`<path>.tmp` + rename, outside the `*.conf` include glob). The other
+  `write_file` sites in `supervise/` were checked: the shared strongSwan,
+  swanctl and P-CSCF plugin confs (orchestrate.rs `run`, orchestrate_prime.rs
+  `render_shared_charon_assets`) are written before any line starts, and the
+  updown script is written before its line's first load.
 - Shutdown terminates by connection name; the file path does not change.
 
 ### After the transition, what does the next request carry?

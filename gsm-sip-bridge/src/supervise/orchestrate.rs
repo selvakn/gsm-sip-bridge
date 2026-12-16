@@ -1887,7 +1887,10 @@ pub(super) fn establish_line_tunnel(
         epdg.current(),
         epdg.fqdn().map(|f| format!(" ({f})")).unwrap_or_default()
     );
-    let _ = runner.write_file(epdg.conf_path(), &epdg.conf_for_current());
+    // Atomic: lines start concurrently and each loads the whole conf.d, so
+    // a sibling's `--load-all` must never read this file half-written. The
+    // `.tmp` name is outside the `*.conf` include glob.
+    let _ = runner.write_file_atomic(epdg.conf_path(), &epdg.conf_for_current());
 
     // vowifi-usim-bridge, supervised on its own thread (so a crash/restart
     // never blocks this line's establish/steady-state loops below). Not

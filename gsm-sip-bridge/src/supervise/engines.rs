@@ -265,6 +265,37 @@ fn list_conns_has_conn(output: &str, conn_name: &str) -> bool {
     })
 }
 
+/// The `remote_addrs` charon has loaded for `conn_name`, from `swanctl
+/// --list-conns` output (#278): the `  remote:` line directly under the
+/// connection's column-0 header, before its first child or auth round. `None`
+/// when the connection is not listed.
+///
+/// ```text
+/// ims0: IKEv2, no reauthentication, rekeying every 14400s, dpd delay 120s
+///   local:  %any
+///   remote: 192.0.2.250
+///   local EAP_AKA authentication:
+/// ```
+fn list_conns_remote_addrs(output: &str, conn_name: &str) -> Option<String> {
+    let mut lines = output.lines();
+    lines.find(|l| {
+        l.strip_prefix(conn_name)
+            .is_some_and(|r| r.starts_with(':'))
+    })?;
+    for line in lines {
+        // Column 0 is the next connection.
+        let rest = line.strip_prefix("  ")?;
+        if let Some(addrs) = rest.strip_prefix("remote:") {
+            return Some(addrs.trim().to_string());
+        }
+        if !rest.starts_with("local:") {
+            // An auth round or the child header: past the address lines.
+            return None;
+        }
+    }
+    None
+}
+
 /// swanctl's own `--timeout` on an initiate: how long the client (and the
 /// charon worker thread serving it) waits for the IKE_SA to establish before
 /// detaching. charon keeps negotiating after it detaches. Without it a silent
@@ -1264,6 +1295,40 @@ impl StrongswanEngine {
         }
     }
 
+    /// The `remote_addrs` charon has loaded for this line's connection, or
+    /// `None` when it could not be asked or does not list it (#278).
+    fn charon_remote_addrs(&self, runner: &dyn CommandRunner) -> Option<String> {
+        let env = self.env_prefix();
+        let secs = STEADY_LIST_SAS_TIMEOUT_SECS.to_string();
+        match runner.run(&["timeout", &secs, "env", &env, "swanctl", "--list-conns"]) {
+            Ok(out) if out.status.success() => {
+                list_conns_remote_addrs(&String::from_utf8_lossy(&out.stdout), &self.conn_name)
+            }
+            _ => None,
+        }
+    }
+
+    /// Makes `addr` this line's ePDG and its connection file, without a
+    /// load: used when charon already runs to `addr`, or before the load that
+    /// puts it back (#278).
+    fn follow_charon(
+        &self,
+        runner: &dyn CommandRunner,
+        target: &RefCell<EpdgTarget>,
+        path: &std::path::Path,
+        addr: &str,
+    ) {
+        target.borrow_mut().revert_to(addr);
+        let conf = target.borrow().conf_for_current();
+        if let Err(e) = runner.write_file_atomic(path, &conf) {
+            eprintln!(
+                "{} could not write {} back to ePDG {addr} ({e})",
+                self.log_prefix(),
+                path.display()
+            );
+        }
+    }
+
     /// Loads the shared `conf.d`, then checks this line's connection really
     /// arrived. A load can succeed and still not include it (#177): nothing
     /// else would say so, and every initiate would then fail.
@@ -1572,10 +1637,14 @@ impl TunnelEngine for StrongswanEngine {
     /// reloads (#278). The IKE_SA has just been terminated, so nothing is
     /// running on the old definition.
     ///
-    /// A move that cannot be applied is undone: a file that could not be
-    /// written leaves charon on the old address, and so does a load that
-    /// failed, after which the old file is written back so a later load or a
-    /// charon restart reads the address charon is running to. The resolver
+    /// The file is written atomically, so a failed write keeps the old one
+    /// and leaves charon on the old address. After the load, what charon runs
+    /// to is read back from `--list-conns`, never inferred from the load's
+    /// exit status (a load that timed out may still have been applied): the
+    /// line and its file follow whatever charon reports. If charon cannot be
+    /// asked, the old file is written back and loaded, so the file, charon and
+    /// [`TunnelEngine::epdg_addr`] agree again, or at worst the next load or
+    /// charon restart applies the file. The resolver
     /// call blocks this line's thread only, for at most the resolver's own
     /// timeout (see [`CommandRunner::resolve_host`]); a failed lookup rotates
     /// over the addresses already known.
@@ -1612,10 +1681,13 @@ impl TunnelEngine for StrongswanEngine {
             Rotation::Moved { from, to } => (from, to),
         };
         // Bound first: a borrow taken in the `if let` would live through its
-        // body, where the revert needs the target mutably.
+        // body, where the revert needs the target mutably. Written atomically
+        // (`.tmp` then rename; the include glob is `*.conf`, so the temporary
+        // is never loaded): another line's `--load-all` can read the
+        // directory at any moment, and a failed write keeps the old file.
         let path = target.borrow().conf_path().to_path_buf();
         let conf = target.borrow().conf_for_current();
-        if let Err(e) = runner.write_file(&path, &conf) {
+        if let Err(e) = runner.write_file_atomic(&path, &conf) {
             eprintln!(
                 "{prefix} could not write {} to move from ePDG {from} to {to} ({e}); staying on {from}",
                 path.display()
@@ -1623,17 +1695,44 @@ impl TunnelEngine for StrongswanEngine {
             target.borrow_mut().revert_to(&from);
             return;
         }
-        if !self.shared.load_all(runner) || self.conn_loaded(runner) == Some(false) {
-            eprintln!("{prefix} did not load after moving to ePDG {to}; staying on {from}");
-            target.borrow_mut().revert_to(&from);
-            let old_conf = target.borrow().conf_for_current();
-            let _ = runner.write_file(&path, &old_conf);
-            return;
+        // What charon runs to is what it reports, not what the load's exit
+        // said: a load that timed out may still have been applied.
+        let loaded = self.shared.load_all(runner);
+        match self.charon_remote_addrs(runner) {
+            Some(addr) if addr == to => {
+                println!(
+                    "{prefix} ePDG {from} is not answering; moved to {to} ({})",
+                    fqdn.as_deref().unwrap_or_default()
+                );
+                if !loaded {
+                    println!("{prefix} the load reported a failure, but charon has {to}");
+                }
+            }
+            Some(addr) => {
+                eprintln!("{prefix} charon kept ePDG {addr} after the move to {to} was loaded; staying on {addr}");
+                self.follow_charon(runner, target, &path, &addr);
+            }
+            None => {
+                // Cannot tell what charon has: put the old definition back
+                // and load it, so the file, charon and `current` agree again.
+                eprintln!(
+                    "{prefix} could not confirm charon loaded ePDG {to}; putting {from} back"
+                );
+                self.follow_charon(runner, target, &path, &from);
+                self.shared.load_all(runner);
+                match self.charon_remote_addrs(runner) {
+                    Some(addr) if addr == from => {}
+                    Some(addr) => {
+                        eprintln!("{prefix} charon has ePDG {addr} after putting {from} back; staying on {addr}");
+                        self.follow_charon(runner, target, &path, &addr);
+                    }
+                    None => eprintln!(
+                        "{prefix} still cannot tell which ePDG charon has; {} names {from}, which the next load or charon restart applies",
+                        path.display()
+                    ),
+                }
+            }
         }
-        println!(
-            "{prefix} ePDG {from} is not answering; moved to {to} ({})",
-            fqdn.as_deref().unwrap_or_default()
-        );
     }
 
     fn ike_header(&self) -> Option<(u32, IkeHeaderState)> {
@@ -3466,7 +3565,6 @@ ims10: IKEv2, no reauthentication, rekeying every 14400s
 
         const EPDG_FQDN: &str = "epdg.epc.mnc874.mcc405.pub.3gppnetwork.org";
         const EPDG_CONF: &str = "/etc/swanctl/conf.d/epdg-0.conf";
-        const LIST_CONNS_IMS0: &str = "ims0: IKEv2, no reauthentication, rekeying every 14400s\n";
 
         /// A line started on `first` of `addrs`, resolved from [`EPDG_FQDN`].
         fn engine_on_epdg(addrs: &[&str]) -> StrongswanEngine {
@@ -3492,13 +3590,45 @@ ims10: IKEv2, no reauthentication, rekeying every 14400s
                 .cloned()
         }
 
+        /// `--list-conns` as charon prints it with ims0 loaded on `remote`.
+        fn list_conns_with(remote: &str) -> std::process::Output {
+            swanctl_out(
+                0,
+                &format!(
+                    "ims0: IKEv2, no reauthentication, rekeying every 14400s, dpd delay 120s\n  local:  %any\n  remote: {remote}\n  local EAP_AKA authentication:\n    id: 0001010000000000@nai.epc.mnc001.mcc001.3gppnetwork.org\n  ims0: TUNNEL, rekeying every 3600s, dpd action is clear\n    local:  dynamic\n    remote: 0.0.0.0/0 ::/0\n"
+                ),
+                "",
+            )
+        }
+
+        #[test]
+        fn list_conns_remote_addrs_reads_the_connections_own_remote_line() {
+            let out = String::from_utf8(list_conns_with("192.0.2.250").stdout).unwrap();
+            assert_eq!(
+                list_conns_remote_addrs(&out, "ims0").as_deref(),
+                Some("192.0.2.250")
+            );
+            assert_eq!(list_conns_remote_addrs(&out, "ims1"), None);
+            assert_eq!(list_conns_remote_addrs(&out, "ims"), None);
+            // A child's `remote:` is its traffic selector, never the address.
+            let no_addr = "ims0: IKEv2\n  local EAP_AKA authentication:\n  ims0: TUNNEL\n    remote: 0.0.0.0/0\n";
+            assert_eq!(list_conns_remote_addrs(no_addr, "ims0"), None);
+            // The next connection's address is not this one's.
+            let two = "ims0: IKEv2\nims1: IKEv2\n  local:  %any\n  remote: 192.0.2.9\n";
+            assert_eq!(list_conns_remote_addrs(two, "ims0"), None);
+            assert_eq!(
+                list_conns_remote_addrs(two, "ims1").as_deref(),
+                Some("192.0.2.9")
+            );
+        }
+
         #[test]
         fn a_silent_epdg_is_replaced_by_the_address_dns_now_gives_and_reloaded() {
             // #278: .243 never answered; a fresh lookup gives .250.
             let runner = MockCommandRunner::new();
             runner.set_resolve_host(EPDG_FQDN, vec![std::net::Ipv4Addr::new(49, 44, 190, 250)]);
             runner.set_run_output(LOAD_ALL_KEY, swanctl_out(0, LOADED_STDOUT, ""));
-            runner.set_run_output(LIST_CONNS_KEY, swanctl_out(0, LIST_CONNS_IMS0, ""));
+            runner.set_run_output(LIST_CONNS_KEY, list_conns_with("49.44.190.250"));
             let engine = engine_on_epdg(&["49.44.190.243"]);
             engine.move_off_silent_epdg(&runner);
             assert_eq!(engine.epdg_addr().as_deref(), Some("49.44.190.250"));
@@ -3509,6 +3639,7 @@ ims10: IKEv2, no reauthentication, rekeying every 14400s
             let calls = runner.run_calls.lock().unwrap();
             assert!(calls[0].contains(&"--load-all".to_string()));
             assert!(calls[1].contains(&"--list-conns".to_string()));
+            assert_eq!(calls.len(), 2, "one load, one read-back");
             assert!(
                 runner.spawn_specs.lock().unwrap().is_empty(),
                 "the caller initiates"
@@ -3516,11 +3647,72 @@ ims10: IKEv2, no reauthentication, rekeying every 14400s
         }
 
         #[test]
-        fn a_move_charon_did_not_load_is_undone_and_the_old_file_written_back() {
+        fn a_load_that_reported_failure_but_was_applied_keeps_the_new_address() {
+            // Greptile on #279: a load that timed out after charon took the
+            // new definition. Rolling back the file alone would split them.
+            let runner = MockCommandRunner::new();
+            runner.set_run_output(LOAD_ALL_KEY, swanctl_out(124, "", ""));
+            runner.set_run_output(LIST_CONNS_KEY, list_conns_with("192.0.2.2"));
+            let engine = engine_on_epdg(&["192.0.2.1", "192.0.2.2"]);
+            engine.move_off_silent_epdg(&runner);
+            assert_eq!(engine.epdg_addr().as_deref(), Some("192.0.2.2"));
+            assert_eq!(
+                conf_written(&runner).as_deref(),
+                Some("remote_addrs = 192.0.2.2\n")
+            );
+        }
+
+        #[test]
+        fn a_move_charon_did_not_take_follows_the_address_charon_reports() {
             let runner = MockCommandRunner::new();
             runner.set_run_output(LOAD_ALL_KEY, swanctl_out(0, LOADED_STDOUT, ""));
-            // Loaded, but this line's connection is not in it (#177).
-            runner.set_run_output(LIST_CONNS_KEY, swanctl_out(0, LIST_CONNS_IMS1_IMS10, ""));
+            runner.set_run_output(LIST_CONNS_KEY, list_conns_with("192.0.2.1"));
+            let engine = engine_on_epdg(&["192.0.2.1", "192.0.2.2"]);
+            engine.move_off_silent_epdg(&runner);
+            assert_eq!(engine.epdg_addr().as_deref(), Some("192.0.2.1"));
+            assert_eq!(
+                conf_written(&runner).as_deref(),
+                Some("remote_addrs = 192.0.2.1\n")
+            );
+            assert_eq!(
+                load_attempts(&runner),
+                1,
+                "charon already has it: no reload"
+            );
+        }
+
+        #[test]
+        fn a_move_charon_cannot_confirm_is_put_back_and_reloaded() {
+            // Loaded, but this line's connection is not listed (#177), then
+            // listed on the old address once the old file is loaded again.
+            let runner = MockCommandRunner::new();
+            runner.set_run_output(LOAD_ALL_KEY, swanctl_out(0, LOADED_STDOUT, ""));
+            runner.set_run_output_sequence(
+                LIST_CONNS_KEY,
+                vec![
+                    swanctl_out(0, LIST_CONNS_IMS1_IMS10, ""),
+                    list_conns_with("192.0.2.1"),
+                ],
+            );
+            let engine = engine_on_epdg(&["192.0.2.1", "192.0.2.2"]);
+            engine.move_off_silent_epdg(&runner);
+            assert_eq!(engine.epdg_addr().as_deref(), Some("192.0.2.1"));
+            assert_eq!(
+                conf_written(&runner).as_deref(),
+                Some("remote_addrs = 192.0.2.1\n")
+            );
+            assert_eq!(
+                load_attempts(&runner),
+                2,
+                "the old definition is loaded back"
+            );
+        }
+
+        #[test]
+        fn a_charon_that_never_answers_leaves_the_file_on_the_old_address() {
+            let runner = MockCommandRunner::new();
+            runner.set_run_output(LOAD_ALL_KEY, swanctl_out(124, "", ""));
+            runner.set_run_output(LIST_CONNS_KEY, swanctl_out(124, "", ""));
             let engine = engine_on_epdg(&["192.0.2.1", "192.0.2.2"]);
             engine.move_off_silent_epdg(&runner);
             assert_eq!(engine.epdg_addr().as_deref(), Some("192.0.2.1"));
