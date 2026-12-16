@@ -490,6 +490,7 @@ apn = "ims"
 # charon for an IKE rekey of it at once, before the ePDG deletes the SA and the
 # line is down for some 4 minutes. A completed rekey keeps the tunnel and the
 # registration; otherwise the ordinary recovery follows. Default false.
+# Applies when the container is recreated.
 # epdg_msgid_reset_rekey = false
 # ePDG tunnel engine: "strongswan" (proper IKE rekeying/re-auth/DPD/MOBIKE,
 # netns survives reconnects — the default) or "swu" (the original SWu-IKEv2
