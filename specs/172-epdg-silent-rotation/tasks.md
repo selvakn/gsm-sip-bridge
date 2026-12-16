@@ -21,5 +21,5 @@
   `tunnel_failure` alert covers the line. Agreed by the maintainer, 2026-12-16.
 - **Steady state still waits for the underlay hold** (at most 15 minutes)
   before moving, because a silent ePDG and a dead uplink look the same from one
-  address. Startup, the #278 case, has no hold. Needs the maintainer's
-  agreement.
+  address. Startup, the #278 case, has no hold. Agreed by the maintainer,
+  2026-12-16.
