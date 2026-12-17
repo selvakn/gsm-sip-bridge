@@ -27,8 +27,20 @@
 //! remembers about an IKE_SA is forgotten whenever charon is seen starting
 //! over: the supervisor began a new log (its generation changed), the log
 //! shrank, or it logged `Starting IKE charon daemon`.
+//!
+//! The log is only read between ticks, so a tick that runs long (a slow
+//! control interface, a tunnel being rebuilt) leaves lines to be read late.
+//! A reset read [`STALE_RESET_AFTER`] or more after the ePDG's first request
+//! numbered 0 is too late to rekey: the ePDG has dropped the SA or is about
+//! to. It is logged and left to the ordinary recovery, instead of a rekey whose
+//! failure would be logged as if it had just happened (#280). How late is
+//! measured on the log's own clock: from that request's timestamp to the
+//! newest one read with it.
 
 use std::time::{Duration, Instant};
+
+use jiff::civil::DateTime;
+use jiff::tz::TimeZone;
 
 /// How often the charon log is read while the supervisor sleeps.
 pub const WATCH_SLICE: Duration = Duration::from_secs(2);
@@ -38,12 +50,26 @@ pub const WATCH_SLICE: Duration = Duration::from_secs(2);
 /// ordinary recovery takes, so its outcome is logged before that starts.
 pub const REKEY_OUTCOME_WAIT: Duration = Duration::from_secs(30);
 
+/// How long after the ePDG's first request numbered 0 a rekey is still asked
+/// for. The ePDG dropped the SA 37 to 39 seconds after that request every
+/// time it was seen, and a rekey needs a round trip before then.
+pub const STALE_RESET_AFTER: Duration = Duration::from_secs(30);
+
+/// charon's `time_format` in the rendered `strongswan.conf`, which starts
+/// every line of its log.
+const LOG_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
+
 /// What the watch looks for in one line's part of the charon log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogEvent {
     /// `<conn|ID> received message ID 0, expected N, ignored`: the ePDG sent a
-    /// request numbered 0 on the IKE_SA charon knows as `ID`.
-    MsgIdReset { ike_id: u32, expected: u64 },
+    /// request numbered 0 on the IKE_SA charon knows as `ID`, at `logged_at`
+    /// when the line starts with charon's timestamp.
+    MsgIdReset {
+        ike_id: u32,
+        expected: u64,
+        logged_at: Option<DateTime>,
+    },
     /// `<conn|OLD> IKE_SA conn[NEW] rekeyed between ...`: the IKE_SA `OLD` was
     /// replaced by `NEW`.
     IkeRekeyed { old_id: u32, new_id: u32 },
@@ -79,6 +105,7 @@ pub fn scan(chunk: &str, conn: &str) -> Vec<LogEvent> {
                 return Some(LogEvent::MsgIdReset {
                     ike_id,
                     expected: expected.parse().ok()?,
+                    logged_at: logged_at(line),
                 });
             }
             let tail = rest.strip_prefix(rekeyed_prefix.as_str())?;
@@ -92,6 +119,32 @@ pub fn scan(chunk: &str, conn: &str) -> Vec<LogEvent> {
         .collect()
 }
 
+/// The timestamp charon starts `line` with, if it does.
+fn logged_at(line: &str) -> Option<DateTime> {
+    DateTime::strptime(LOG_TIME_FORMAT, line.get(..19)?).ok()
+}
+
+/// The newest timestamp among the lines of `chunk`, whichever connection
+/// they belong to.
+fn newest_logged_at(chunk: &str) -> Option<DateTime> {
+    chunk.lines().filter_map(logged_at).max()
+}
+
+/// How long before `newest` the ePDG's request logged at `first` was, in
+/// this host's time zone, which charon's log is written in. A time that does
+/// not convert, or a `newest` before `first`, counts as no time at all: the
+/// reset is then acted on, as it was before the age was checked.
+fn reset_age(first: DateTime, newest: DateTime, tz: &TimeZone) -> Duration {
+    let (Ok(first), Ok(newest)) = (
+        tz.to_ambiguous_timestamp(first).compatible(),
+        tz.to_ambiguous_timestamp(newest).compatible(),
+    ) else {
+        return Duration::ZERO;
+    };
+    let secs = newest.as_second() - first.as_second();
+    Duration::from_secs(u64::try_from(secs).unwrap_or(0))
+}
+
 /// A rekey asked for and not yet seen to complete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Pending {
@@ -101,7 +154,7 @@ struct Pending {
 
 /// Follows the charon log for one line and rekeys an IKE_SA once when its
 /// ePDG is seen restarting its message IDs.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct MsgIdResetWatch {
     /// Where the next read starts; `None` until the end of the log has been
     /// read once, so what was logged before the watch began is never acted
@@ -112,16 +165,38 @@ pub struct MsgIdResetWatch {
     /// The end of the last read when it fell inside a line, kept until the
     /// rest of the line arrives.
     partial: String,
-    /// The last IKE_SA a rekey was asked for. Each is asked once: the ePDG
-    /// sends several requests numbered 0, and a rekeyed SA has a new ID.
-    /// Forgotten when charon starts over and reuses the IDs.
+    /// The last IKE_SA whose reset was acted on: rekeyed, or found too late
+    /// to rekey. Each is acted on once: the ePDG sends several requests
+    /// numbered 0, and a rekeyed SA has a new ID. Forgotten when charon
+    /// starts over and reuses the IDs.
     asked: Option<u32>,
     pending: Option<Pending>,
+    /// The time zone charon's log timestamps are in, to tell how late a reset
+    /// was read across a daylight-saving change.
+    tz: TimeZone,
+}
+
+impl Default for MsgIdResetWatch {
+    fn default() -> Self {
+        Self::with_time_zone(TimeZone::system())
+    }
 }
 
 impl MsgIdResetWatch {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A watch that reads charon's log timestamps in `tz`.
+    pub fn with_time_zone(tz: TimeZone) -> Self {
+        Self {
+            offset: None,
+            generation: 0,
+            partial: String::new(),
+            asked: None,
+            pending: None,
+            tz,
+        }
     }
 
     /// Reads what the log gained since the last call and acts on it; returns
@@ -187,14 +262,31 @@ impl MsgIdResetWatch {
             }
             None => String::new(),
         };
+        let newest = newest_logged_at(&complete);
         for event in scan(&complete, conn) {
             match event {
-                LogEvent::MsgIdReset { ike_id, expected } => {
+                LogEvent::MsgIdReset {
+                    ike_id,
+                    expected,
+                    logged_at,
+                } => {
                     if self.asked == Some(ike_id) {
                         continue;
                     }
                     self.asked = Some(ike_id);
-                    if rekey(ike_id) {
+                    let age = match (logged_at, newest) {
+                        (Some(first), Some(newest)) => reset_age(first, newest, &self.tz),
+                        _ => Duration::ZERO,
+                    };
+                    if age >= STALE_RESET_AFTER {
+                        out.push(format!(
+                            "[supervise] line {idx}: the ePDG restarted its IKE message IDs on \
+                             {conn}[{ike_id}] (sent 0, expected {expected}), but the charon log \
+                             was read {}s later; too late for a rekey to keep the tunnel, none \
+                             asked for",
+                            age.as_secs()
+                        ));
+                    } else if rekey(ike_id) {
                         self.pending = Some(Pending { ike_id, since: now });
                         out.push(format!(
                             "[supervise] line {idx}: the ePDG restarted its IKE message IDs on \
@@ -290,7 +382,7 @@ mod tests {
         192.0.2.9[001010000000001@nai.epc.mnc001.mcc001.3gppnetwork.org]...198.51.100.190\
         [epdg.epc.mnc001.mcc001.pub.3gppnetwork.org]\n";
 
-    const DAEMON_START: &str = "2026-12-12 06:00:00 00[DMN] Starting IKE charon daemon \
+    const DAEMON_START: &str = "2026-12-12 05:11:00 00[DMN] Starting IKE charon daemon \
         (strongSwan 5.9.3, Linux 7.0.0-48-generic, x86_64)\n";
 
     /// A log in memory that the test appends to, read as `read_file_from`
@@ -331,7 +423,7 @@ mod tests {
                 rekeys: RefCell::new(Vec::new()),
                 accept: Cell::new(true),
                 generation: 0,
-                watch: MsgIdResetWatch::new(),
+                watch: MsgIdResetWatch::with_time_zone(TimeZone::UTC),
                 t0: Instant::now(),
             };
             assert!(rig.poll(0).is_empty());
@@ -369,7 +461,8 @@ mod tests {
             vec![
                 LogEvent::MsgIdReset {
                     ike_id: 30,
-                    expected: 302
+                    expected: 302,
+                    logged_at: Some(jiff::civil::date(2026, 12, 12).at(5, 11, 22, 0)),
                 },
                 LogEvent::IkeRekeyed {
                     old_id: 30,
@@ -415,7 +508,7 @@ mod tests {
         rig.generation = 1;
         *rig.log.0.borrow_mut() = format!(
             "{DAEMON_START}{}{RESET}",
-            "2026-12-12 06:00:00 00[DMN] filler\n".repeat(20)
+            "2026-12-12 05:11:00 00[DMN] filler\n".repeat(20)
         );
         let lines = rig.poll(40);
         assert!(
@@ -617,5 +710,91 @@ mod tests {
             || polls.set(polls.get() + 1),
         );
         assert_eq!((slept.get(), polls.get()), (2, 1));
+    }
+
+    /// An `ims1` line logged `secs` after [`RESET`], read with it.
+    fn later_line(secs: u32) -> String {
+        format!(
+            "2026-12-12 05:{:02}:{:02} 11[IKE] <ims1|7> sending keep alive\n",
+            11 + (22 + secs) / 60,
+            (22 + secs) % 60
+        )
+    }
+
+    #[test]
+    fn a_reset_read_too_late_is_logged_once_and_not_rekeyed() {
+        // A tick that ran long: the reset is read together with a line of
+        // another connection logged 30 s after it.
+        let mut rig = Rig::new("");
+        rig.log
+            .push(&format!("{RESET}{RESET_AGAIN}{}", later_line(30)));
+        let lines = rig.poll(2);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0]
+                .contains("ims0[30] (sent 0, expected 302), but the charon log was read 30s later")
+                && lines[0].contains("none asked for"),
+            "{lines:?}"
+        );
+        assert!(rig.rekeys.borrow().is_empty());
+        // The ePDG's next request numbered 0 on the same SA says nothing new,
+        // and nothing waits on an outcome.
+        rig.log.push(RESET_AGAIN);
+        assert!(rig.poll(4).is_empty());
+        assert!(rig.poll(REKEY_OUTCOME_WAIT.as_secs() + 4).is_empty());
+        assert!(rig.rekeys.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_reset_read_just_in_time_is_rekeyed() {
+        let mut rig = Rig::new("");
+        rig.log.push(&format!("{RESET}{}", later_line(29)));
+        let lines = rig.poll(2);
+        assert!(lines[0].contains("rekeying the IKE_SA"), "{lines:?}");
+        assert_eq!(*rig.rekeys.borrow(), vec![30]);
+    }
+
+    #[test]
+    fn a_reset_whose_time_cannot_be_read_is_rekeyed() {
+        // No timestamp on the reset: its age is unknown, and it is acted on
+        // as before the age was checked.
+        let mut rig = Rig::new("");
+        rig.log.push(&format!(
+            "<ims0|30> received message ID 0, expected 302, ignored\n{}",
+            later_line(120)
+        ));
+        rig.poll(2);
+        assert_eq!(*rig.rekeys.borrow(), vec![30]);
+        // Nor does a newest line that is older than the reset make it stale.
+        let mut rig = Rig::new("");
+        rig.log.push(&format!(
+            "{RESET}2026-12-12 05:10:00 11[IKE] <ims1|7> sending keep alive\n"
+        ));
+        rig.poll(2);
+        assert_eq!(*rig.rekeys.borrow(), vec![30]);
+    }
+
+    #[test]
+    fn lateness_is_measured_across_a_daylight_saving_change() {
+        // Clocks go forward at 01:00 on 2026-03-29 in this zone: 00:59:50 to
+        // 02:00:05 on the log's clock is 15 s, not an hour and 15 s.
+        let tz = TimeZone::posix("WET0WEST,M3.5.0/1,M10.5.0").unwrap();
+        let mut rig = Rig::new("");
+        rig.watch = MsgIdResetWatch::with_time_zone(tz.clone());
+        assert!(rig.poll(0).is_empty());
+        rig.log.push(
+            "2026-03-29 00:59:50 08[IKE] <ims0|30> received message ID 0, expected 302, ignored\n\
+             2026-03-29 02:00:05 11[IKE] <ims1|7> sending keep alive\n",
+        );
+        rig.poll(2);
+        assert_eq!(*rig.rekeys.borrow(), vec![30]);
+        // The same 15 s on the log's clock in UTC is an hour and 15 s.
+        let first = jiff::civil::date(2026, 3, 29).at(0, 59, 50, 0);
+        let newest = jiff::civil::date(2026, 3, 29).at(2, 0, 5, 0);
+        assert_eq!(reset_age(first, newest, &tz), Duration::from_secs(15));
+        assert_eq!(
+            reset_age(first, newest, &TimeZone::UTC),
+            Duration::from_secs(3615)
+        );
     }
 }

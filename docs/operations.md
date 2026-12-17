@@ -523,6 +523,15 @@ them from 1 again) gets its own attempt. Startup logs whether it is on.
 Whether a given ePDG accepts the rekey in that state is what the setting is
 there to find out.
 
+The log is read between the supervisor's ticks, so a tick that runs long can
+leave a reset to be read late. One read 30s or more after the ePDG's first
+request numbered 0 is too late to keep the tunnel (the ePDG dropped the SA
+37-39s after that request every time it was seen), and is logged instead of
+rekeyed: `... (sent 0, expected N), but the charon log was read 34s later; too
+late for a rekey to keep the tunnel, none asked for`. The line then recovers as
+with the setting off. How late is measured on the charon log's own timestamps,
+from the reset to the newest line read with it.
+
 ### Is this line actually reachable right now?
 
 Three surfaces, which must now agree:
