@@ -530,7 +530,9 @@ request numbered 0 is too late to keep the tunnel (the ePDG dropped the SA
 rekeyed: `... (sent 0, expected N), but the charon log was read 34s later; too
 late for a rekey to keep the tunnel, none asked for`. The line then recovers as
 with the setting off. How late is measured on the charon log's own timestamps,
-from the reset to the newest line read with it.
+from the reset to the newest line read with it. During the hour that repeats
+when clocks go back, those timestamps do not say which of the two hours a line
+is from, so a reset whose lateness depends on one is rekeyed as before.
 
 ### Is this line actually reachable right now?
 

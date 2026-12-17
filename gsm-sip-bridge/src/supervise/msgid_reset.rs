@@ -35,7 +35,9 @@
 //! to. It is logged and left to the ordinary recovery, instead of a rekey whose
 //! failure would be logged as if it had just happened (#280). How late is
 //! measured on the log's own clock: from that request's timestamp to the
-//! newest one read with it.
+//! newest one read with it. A timestamp in the hour repeated when clocks go
+//! back names no single instant, so lateness that depends on one is unknown
+//! and the reset is rekeyed as before.
 
 use std::time::{Duration, Instant};
 
@@ -134,10 +136,18 @@ fn newest_logged_at(chunk: &str) -> Option<DateTime> {
 /// this host's time zone, which charon's log is written in. A time that does
 /// not convert, or a `newest` before `first`, counts as no time at all: the
 /// reset is then acted on, as it was before the age was checked.
+///
+/// So does a time that names no single instant. When clocks go back, an hour
+/// of local times happens twice, and charon's log does not say which time a
+/// line is from: picking one would age a 15-second-old reset by an hour and
+/// skip the rekey it needs. A time skipped when clocks go forward is refused
+/// too, as charon never writes one. The newest time of a read, taken as the
+/// latest local time, is only wrong when it falls in the repeated hour, so
+/// refusing ambiguous times covers that as well.
 fn reset_age(first: DateTime, newest: DateTime, tz: &TimeZone) -> Duration {
     let (Ok(first), Ok(newest)) = (
-        tz.to_ambiguous_timestamp(first).compatible(),
-        tz.to_ambiguous_timestamp(newest).compatible(),
+        tz.to_ambiguous_timestamp(first).unambiguous(),
+        tz.to_ambiguous_timestamp(newest).unambiguous(),
     ) else {
         return Duration::ZERO;
     };
@@ -795,6 +805,33 @@ mod tests {
         assert_eq!(
             reset_age(first, newest, &TimeZone::UTC),
             Duration::from_secs(3615)
+        );
+    }
+
+    #[test]
+    fn a_reset_in_the_hour_repeated_when_clocks_go_back_is_rekeyed() {
+        // Clocks go back from 02:00 to 01:00 on 2026-10-25 in this zone, so
+        // 01:59:50 happens twice. Read as the second one, the reset below is
+        // 15 s old; read as the first, an hour and 15 s.
+        let tz = TimeZone::posix("WET0WEST,M3.5.0/1,M10.5.0").unwrap();
+        let mut rig = Rig::new("");
+        rig.watch = MsgIdResetWatch::with_time_zone(tz.clone());
+        assert!(rig.poll(0).is_empty());
+        rig.log.push(
+            "2026-10-25 01:59:50 08[IKE] <ims0|30> received message ID 0, expected 302, ignored\n\
+             2026-10-25 02:00:05 11[IKE] <ims1|7> sending keep alive\n",
+        );
+        rig.poll(2);
+        assert_eq!(*rig.rekeys.borrow(), vec![30]);
+        let at = |h, m, s| jiff::civil::date(2026, 10, 25).at(h, m, s, 0);
+        assert_eq!(reset_age(at(1, 59, 50), at(2, 0, 5), &tz), Duration::ZERO);
+        // A newest time in the repeated hour is just as unknown.
+        assert_eq!(reset_age(at(0, 59, 50), at(1, 0, 10), &tz), Duration::ZERO);
+        // Times either side of that hour are still measured across it:
+        // 00:59:50 summer time to 02:00:05 winter time is two hours and 15 s.
+        assert_eq!(
+            reset_age(at(0, 59, 50), at(2, 0, 5), &tz),
+            Duration::from_secs(7215)
         );
     }
 }
