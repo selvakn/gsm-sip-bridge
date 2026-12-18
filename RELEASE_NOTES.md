@@ -1,9 +1,6 @@
 # Release Notes
 
-<!-- Rename this "## Unreleased" heading to the real "## vX.Y.Z" at release
-     time — publish.yml's notes extractor matches ^## v${TAG}$ exactly, so an
-     "Unreleased" heading is not picked up for the GitHub release. -->
-## Unreleased
+## v8.29.0
 
 - **A VoWiFi line moves off an ePDG that stops answering** -- A line's ePDG address was resolved once when the line started, so an address that never answered IKE kept the line down until the container was restarted: 7.5 hours on Jio on 2026-12-15. The supervisor also counted charon's own retransmits as the ePDG being busy, so it never declared such an attempt stuck. Now only messages from the ePDG count, a half-open IKE_SA with nothing from it for 200 seconds is rebuilt, and the rebuild resolves the ePDG name again and moves the line to an address that has not gone silent (`ePDG <old> is not answering; moved to <new>`). Once the line has been up, the underlay guard still holds that rebuild for up to 15 minutes while the ePDG is silent. A configured `[vowifi].epdg_ip` is never moved. See `docs/operations.md`. Verified live on the Jio Pi: started on an ePDG address that never answers, the line moved to the working one 210 seconds in and registered 4 minutes after start, with no restart. The steady-state path (behind the underlay hold) is covered by tests only (#278).
 - **Optional: a VoWiFi line rekeys its IKE_SA when the ePDG restarts its message IDs** -- Some ePDGs start numbering their requests on a live IKE_SA from 0 again; charon ignores them, the ePDG drops the SA about 40 seconds later without telling us, and the line was down for some 4 minutes while charon retransmitted and the tunnel was rebuilt. With the new `[vowifi].epdg_msgid_reset_rekey = true` (off by default, strongSwan engine only) the supervisor follows charon's log every 2 seconds and asks for an IKE rekey at the first such request, while the ePDG still answers; a completed rekey keeps the tunnel, its address and the registration. The attempt and its outcome are logged, and a rekey the ePDG does not take is followed by the ordinary recovery.
