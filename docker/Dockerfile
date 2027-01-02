@@ -37,10 +37,11 @@ ARG INCLUDE_SWU=false
 
 # Stage 1: build PJSIP as static libraries.
 #
-# Only PJSIP itself ends up statically linked (--disable-shared
-# --enable-static below); OpenSSL, ALSA, libuuid, and libudev stay ordinary
-# dynamic Alpine runtime packages — see pjsua-sys/build.rs's `system_libs`
-# set, which force-dynamic-links exactly those even when PJSUA_SYS_STATIC=1.
+# Only PJSIP itself ends up statically linked (--disable-shared below; its
+# configure has no --enable-static, static archives are always built); OpenSSL,
+# ALSA, libuuid, and libudev stay ordinary dynamic Alpine runtime packages —
+# see pjsua-sys/build.rs's `system_libs` set, which force-dynamic-links exactly
+# those even when PJSUA_SYS_STATIC=1.
 FROM alpine:${ALPINE_VERSION} AS pjsip-builder
 ARG PJSIP_VERSION
 RUN apk add --no-cache \
@@ -62,7 +63,7 @@ RUN wget -q "https://github.com/pjsip/pjproject/archive/refs/tags/${PJSIP_VERSIO
     tar xzf "${PJSIP_VERSION}.tar.gz" && \
     cd "pjproject-${PJSIP_VERSION}" && \
     cp /tmp/config_site.h pjlib/include/pj/config_site.h && \
-    ./configure --prefix=/usr/local --disable-shared --enable-static \
+    ./configure --prefix=/usr/local --disable-shared \
         --disable-video --disable-v4l2 --with-external-pa=no \
         --with-opencore-amr=/usr --with-opencore-amrwbenc=/usr --with-opus=/usr \
         CFLAGS="-fPIC" && \
@@ -129,9 +130,9 @@ RUN sed -i 's/\r$//' SWu-IKEv2/swu_emulator.py \
     && rm /tmp/0001-ec200u-at-csim-fixes.patch
 
 # Python deps. Use pyserial (NOT the 'serial' PyPI pkg) to provide `import serial`.
-RUN pip install --no-cache-dir --target=/opt/pydeps \
+RUN pip install --root-user-action=ignore --no-cache-dir --target=/opt/pydeps \
         wheel pyserial requests cryptography pycryptodome pyscard \
-    && pip install --no-cache-dir --target=/opt/pydeps \
+    && pip install --root-user-action=ignore --no-cache-dir --target=/opt/pydeps \
         git+https://github.com/mitshell/CryptoMobile.git
 
 # Stage 4: assemble the SWu/Python payload the runtime stage COPYs, selected by
