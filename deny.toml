@@ -12,6 +12,16 @@
 # RUSTSEC id to `ignore` (with a comment saying why), not by lowering a
 # severity knob.
 
+# Linux only, on the architectures that are built and published: crates that
+# exist only in another platform's dependency graph are never compiled here.
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-unknown-linux-musl",
+]
+
 [advisories]
 yanked = "warn"
 ignore = []
@@ -21,27 +31,22 @@ ignore = []
 allow = [
     "MIT",
     "Apache-2.0",
-    "BSD-2-Clause",
     "BSD-3-Clause",
     "ISC",
-    "Unicode-DFS-2016",
     "Unicode-3.0",
     "Zlib",
-    "OpenSSL",
     "CC0-1.0",
     "BSL-1.0",
     "MPL-2.0",
-    # Mozilla's root CA bundle (`webpki-roots`), reached through reqwest's
-    # rustls-tls. A *data* license rather than a code one — the crate ships the
-    # trust store itself — and permissive with no copyleft or attribution
-    # burden. It appeared when the dependency refresh moved webpki-roots to
-    # 1.x, which relicensed from MPL-2.0.
-    "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.8
 
 [bans]
 multiple-versions = "warn"
+skip = [
+    # serialport 4 -> nix 0.26; everything else is on bitflags 2.
+    { crate = "bitflags@1.3.2", reason = "pulled in by serialport 4 via nix 0.26" },
+]
 wildcards = "allow"
 
 [sources]

@@ -7,7 +7,7 @@ For development or non-Docker deployments. Most users should prefer the
 
 - Rust stable (pinned by `rust-toolchain.toml`)
 - System packages: `build-essential`, `pkg-config`, `clang`, `libclang-dev`
-- Libraries: `libasound2-dev`, `libusb-1.0-0-dev`, `libpjproject-dev` (>= 2.14), `uuid-dev`
+- Libraries: `libasound2-dev`, `libpjproject-dev` (>= 2.14), `uuid-dev`
 - Hardware: One or more Quectel EC20 USB modems with active SIM cards
   (see [supported-hardware.md](supported-hardware.md) for one-time module prep)
 - SIP server account (Asterisk, FreePBX, MikoPBX, etc.)
@@ -16,7 +16,7 @@ Install build dependencies:
 
 ```bash
 sudo apt install build-essential pkg-config clang libclang-dev \
-  libasound2-dev libusb-1.0-0-dev libpjproject-dev uuid-dev libssl-dev
+  libasound2-dev libpjproject-dev uuid-dev libssl-dev
 ```
 
 ## Build and run

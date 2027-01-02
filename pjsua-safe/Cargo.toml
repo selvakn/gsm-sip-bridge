@@ -5,9 +5,14 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-pjsip-linked = []
+pjsip-linked = ["dep:pjsua-sys"]
 
 [dependencies]
-pjsua-sys = { path = "../pjsua-sys" }
+pjsua-sys = { path = "../pjsua-sys", optional = true }
 tracing = "0.1"
 libc = "0.2"
+
+[dev-dependencies]
+# Not optional here: unit tests check the event-name mapping against the real
+# PJSIP constants in the default (unlinked) build too.
+pjsua-sys = { path = "../pjsua-sys" }

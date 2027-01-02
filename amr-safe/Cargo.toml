@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-amr-linked = []
+amr-linked = ["dep:amr-sys"]
 
 [dependencies]
-amr-sys = { path = "../amr-sys" }
+amr-sys = { path = "../amr-sys", optional = true }

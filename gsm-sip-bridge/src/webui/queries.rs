@@ -184,7 +184,7 @@ impl CallCounts {
 
     fn finish(mut self) -> Self {
         self.avg_answered_seconds =
-            (self.answered > 0).then(|| self.answered_seconds / self.answered as f64);
+            (self.answered > 0).then_some(self.answered_seconds / self.answered as f64);
         self
     }
 }

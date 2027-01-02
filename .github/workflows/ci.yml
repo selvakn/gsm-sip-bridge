@@ -29,16 +29,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config clang libclang-dev \
-            libasound2-dev libssl-dev libusb-1.0-0-dev libudev-dev uuid-dev socat wget \
-            libpcsclite-dev
+            libasound2-dev libssl-dev libudev-dev uuid-dev socat wget \
+            libpcsclite-dev \
+            libopencore-amrnb-dev libopencore-amrwb-dev libvo-amrwbenc-dev
 
       - name: Install Rust toolchain
-        # Same reasoning, and `stable` is a *branch* — it moves on every
-        # toolchain release. Pinning the action does not pin the toolchain:
-        # it still resolves stable Rust at run time.
-        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
-        with:
-          components: rustfmt, clippy
+        # No argument: rustup installs exactly what rust-toolchain.toml pins,
+        # components included, so CI cannot drift from local builds.
+        run: rustup toolchain install
 
       # `make lint` runs cargo-deny only `if command -v cargo-deny`, and
       # `make test` prefers cargo-nextest when present. Installing both here is
@@ -91,6 +89,13 @@ jobs:
         run: |
           echo "PKG_CONFIG_PATH=$HOME/pjsip/lib/pkgconfig" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=$HOME/pjsip/lib" >> "$GITHUB_ENV"
+          # The distro libclang pjsua-sys/build.rs would pick, stated explicitly.
+          libclang=$(find /usr/lib/llvm-*/lib -maxdepth 1 -name 'libclang-[0-9]*.so*' | sort -V | tail -n 1)
+          if [ -z "$libclang" ]; then
+            echo "::error::no distro libclang found under /usr/lib/llvm-*/lib"
+            exit 1
+          fi
+          echo "LIBCLANG_PATH=$(dirname "$libclang")" >> "$GITHUB_ENV"
 
       - name: Build
         run: make build
@@ -113,11 +118,14 @@ jobs:
             exit 1
           fi
 
-      - name: Verify Docker build context
+      - name: Validate the compose files
+        # docker/.env is the operator's own file and is not in the repo, but
+        # compose refuses to parse without it.
         run: |
-          if ! docker compose -f docker/docker-compose.yml config --quiet 2>/dev/null; then
-            echo "::warning::docker-compose.yml validation skipped (docker compose not available)"
-          fi
+          touch docker/.env
+          docker compose -f docker/docker-compose.yml config --quiet
+          docker compose -f docker/docker-compose.yml \
+            -f docker/docker-compose.cellular-internet.yml config --quiet
 
   # specs/033: the SWu/Python payload (python-builder stage) is only built
   # on-demand by publish-swu.yml. Its `pip install git+.../CryptoMobile` pulls
